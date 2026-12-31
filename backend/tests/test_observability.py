@@ -373,6 +373,154 @@ def test_alerts_engine_mutes_and_legacy(
     assert muted_entry.mute_reason == "Intentional isolated hyper tube"
 
 
+def test_alerts_actionable_enrichment_real_save(
+    latest_sav_path: Path, tmp_path: Path
+) -> None:
+    """Every alert on latest.sav populates data-backed diagnosis and recommended_actions."""
+    settings = Settings(data_dir=tmp_path / "actionable_alerts_data")
+    rt = AppRuntime(settings=settings)
+    rt.ingest_save(latest_sav_path, filename="latest.sav")
+
+    res = rt.get_alerts(hide_legacy=False, include_muted=True)
+    assert len(res.alerts) > 20
+
+    categories_seen = {a.category for a in res.alerts}
+    assert {"power", "factory", "train", "rail"}.issubset(categories_seen)
+
+    for alert in res.alerts:
+        assert alert.diagnosis is not None and len(alert.diagnosis.strip()) > 15, (
+            f"Missing diagnosis on {alert.category}/{alert.code}: {alert.title}"
+        )
+        assert len(alert.recommended_actions) >= 1, (
+            f"Missing recommended_actions on {alert.category}/{alert.code}: {alert.title}"
+        )
+        assert "\u2014" not in alert.diagnosis
+        assert all("\u2014" not in step for step in alert.recommended_actions)
+
+    # Power deficit alert populates related_circuit_id and MW numbers
+    power_deficit = next(a for a in res.alerts if a.code == "POWER_DEFICIT_INFERRED")
+    assert power_deficit.related_circuit_id == 3
+    assert "MW" in (power_deficit.diagnosis or "")
+
+    # Starving and back-pressured factory alerts populate highlight_item_class + related_factory_id
+    starving_alerts = [a for a in res.alerts if a.code == "FACTORY_STARVING"]
+    assert len(starving_alerts) >= 1
+    assert all(a.related_factory_id == a.entity_id for a in starving_alerts)
+    assert any(a.highlight_item_class and a.highlight_item_name for a in starving_alerts)
+
+    bp_alerts = [a for a in res.alerts if a.code == "FACTORY_BACK_PRESSURED"]
+    assert len(bp_alerts) >= 1
+    assert all(a.related_factory_id == a.entity_id for a in bp_alerts)
+    assert any(a.highlight_item_class and a.highlight_item_name for a in bp_alerts)
+
+    # Train flipped platform alert attaches safe 1-click PatchOpFlipPlatformMode
+    flipped_alerts = [a for a in res.alerts if a.code == "FLIPPED_PLATFORM_MODE"]
+    assert len(flipped_alerts) >= 1
+    flipped = flipped_alerts[0]
+    assert flipped.related_train_id == flipped.entity_id
+    assert flipped.quick_fix_op is not None
+    assert flipped.quick_fix_op.op == "flip_platform_mode"
+    assert flipped.quick_fix_label is not None and "Flip" in flipped.quick_fix_label
+
+    # Backtracking loop alerts quote exact km savings
+    loop_alerts = [a for a in res.alerts if a.code == "BACKTRACKING_LOOP"]
+    assert len(loop_alerts) >= 1
+    assert all("km" in (a.diagnosis or "") for a in loop_alerts)
+
+    # Rail signal audit gives concrete in-game placement instructions
+    rail_alerts = [a for a in res.alerts if a.category == "rail"]
+    assert len(rail_alerts) >= 1
+    assert any("Path Signal" in " ".join(a.recommended_actions) for a in rail_alerts)
+
+    # Safety check: fluid or docked platforms MUST NEVER attach quick_fix_op
+    from app.schemas import TrainDiagnostic
+
+    @dataclass
+    class _FakeTrainsGuard:
+        trains: list[TrainDetail]
+        stations: list[StationDetail]
+
+    st_unsafe = StationDetail(
+        station_id="st-unsafe",
+        actor_id="st-unsafe",
+        identifier_path="st-unsafe",
+        name="Unsafe Station",
+        pos_m=Vec3M(x=0.0, y=0.0, z=0.0),
+        heading_deg=0.0,
+        platforms=[
+            PlatformBayDetail(
+                bay_index=1,
+                actor_id="plat-fluid",
+                class_name="Build_TrainDockingStationLiquid_C",
+                platform_kind="fluid",
+                is_load_mode=True,
+                can_flip_safely=False,
+                flip_block_reason="Fluid platform flip blocked.",
+            ),
+            PlatformBayDetail(
+                bay_index=2,
+                actor_id="plat-docked",
+                class_name="Build_TrainDockingStation_C",
+                platform_kind="freight",
+                is_load_mode=False,
+                has_docked_actor=True,
+                can_flip_safely=False,
+                flip_block_reason="Platform has a docked vehicle.",
+            ),
+        ],
+    )
+    tr_unsafe = TrainDetail(
+        train_id="tr-guard",
+        actor_id="tr-guard",
+        name="Guard Train",
+        consist="L-W-W",
+        loco_count=1,
+        wagon_count=2,
+        self_driving_enabled=False,
+        stop_count=2,
+        est_loop_min=5.0,
+        pos_m=Vec3M(x=0.0, y=0.0, z=0.0),
+        diagnostics=[
+            TrainDiagnostic(
+                code="FLIPPED_PLATFORM_MODE",
+                severity="critical",
+                message="Fluid bay mismatch",
+                stop_index=0,
+                station_id="st-unsafe",
+                platform_actor_id="plat-fluid",
+                slot_index=1,
+            ),
+            TrainDiagnostic(
+                code="FLIPPED_PLATFORM_MODE",
+                severity="critical",
+                message="Docked freight bay mismatch",
+                stop_index=0,
+                station_id="st-unsafe",
+                platform_actor_id="plat-docked",
+                slot_index=2,
+            ),
+            TrainDiagnostic(
+                code="SELF_DRIVING_DISABLED",
+                severity="warning",
+                message="Self-driving off",
+            ),
+        ],
+    )
+    guard_res = analyze_alerts(
+        snapshot_id=1,
+        save_hash="guard",
+        trains_result=_FakeTrainsGuard(trains=[tr_unsafe], stations=[st_unsafe]),
+    )
+    guard_flips = [a for a in guard_res.alerts if a.code == "FLIPPED_PLATFORM_MODE"]
+    assert len(guard_flips) == 2
+    assert all(a.quick_fix_op is None for a in guard_flips)
+
+    sd_alert = next(a for a in guard_res.alerts if a.code == "SELF_DRIVING_DISABLED")
+    assert sd_alert.quick_fix_op is not None
+    assert sd_alert.quick_fix_op.op == "set_self_driving"
+    assert sd_alert.quick_fix_op.enabled is True
+
+
 # ---------------------------------------------------------------------------
 # 5. Snapshot Trends & Save-to-Save Diff (real older.sav -> latest.sav)
 # ---------------------------------------------------------------------------

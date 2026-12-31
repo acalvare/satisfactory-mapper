@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  Compass,
   Database,
   Eye,
   EyeOff,
@@ -45,14 +46,18 @@ interface NormalizedCalibration {
   p2_world_m: { x: number; y: number };
 }
 
-const DEFAULT_CALIBRATION: NormalizedCalibration = {
-  enabled: true,
-  image_url: null,
-  opacity: 0.55,
+const OFFICIAL_MAP_BOUNDS = {
   p1_img: { x: 0, y: 0 },
   p1_world_m: { x: -3246, y: -3750 },
   p2_img: { x: 1, y: 1 },
   p2_world_m: { x: 4253, y: 3750 },
+};
+
+const DEFAULT_CALIBRATION: NormalizedCalibration = {
+  enabled: true,
+  image_url: null,
+  opacity: 0.55,
+  ...OFFICIAL_MAP_BOUNDS,
 };
 
 function normalizeCalibration(raw?: TerrainCalibration | null): NormalizedCalibration {
@@ -239,6 +244,21 @@ export function SettingsView() {
     } finally {
       setUploadingSlot(null);
     }
+  };
+
+  const handleApplyOfficialBounds = () => {
+    setCalibration((prev) => ({
+      ...prev,
+      p1_img: { ...OFFICIAL_MAP_BOUNDS.p1_img },
+      p1_world_m: { ...OFFICIAL_MAP_BOUNDS.p1_world_m },
+      p2_img: { ...OFFICIAL_MAP_BOUNDS.p2_img },
+      p2_world_m: { ...OFFICIAL_MAP_BOUNDS.p2_world_m },
+    }));
+    setTerrainFeedback({
+      kind: 'success',
+      message:
+        'Applied official Satisfactory 1.0/1.2 map bounds: (0, 0) -> (-3246, -3750) m and (1, 1) -> (4253, 3750) m. Click Save Settings to persist.',
+    });
   };
 
   const handleResetTerrainMap = async () => {
@@ -704,6 +724,14 @@ export function SettingsView() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleApplyOfficialBounds}
+                    className="inline-flex items-center gap-1.5 rounded border border-emerald-500/45 bg-emerald-500/10 px-3 py-1.5 font-mono text-xs text-emerald-200 hover:bg-emerald-500/20"
+                  >
+                    <Compass className="h-3.5 w-3.5" />
+                    Apply Official 1.0/1.2 Map Bounds
+                  </button>
                   {calibration.image_url && (
                     <button
                       type="button"
@@ -738,6 +766,17 @@ export function SettingsView() {
                     />
                   </label>
                 </div>
+              </div>
+
+              <div className="mt-3 rounded border border-[#1e2a3d] bg-[#0a1019] px-3 py-2 text-xs text-slate-400">
+                <span className="font-mono text-[11px] font-semibold text-sky-300">Tip:</span>{' '}
+                Run{' '}
+                <code className="font-mono text-[11px] text-slate-200">
+                  python3 scripts/fetch_wiki_map.py --out data/docker-dev/terrain_map.png
+                </code>{' '}
+                to download the official high-resolution Satisfactory wiki terrain map into your
+                local data directory (auto-discovered with official 1.0/1.2 bounds on load), or
+                upload a custom PNG, JPEG, or WebP above.
               </div>
 
               {renderFeedback(terrainFeedback)}

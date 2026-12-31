@@ -16,13 +16,11 @@ import type {
 } from '../../store/slices/view3dSlice';
 import {
   buildSplineCurve,
-  getBuildingSilhouette,
   getCategory3DHex,
   getFlowSpeedMetersPerSec,
   getHealth3DHex,
   inferSplineFlowState,
   type BuildingInstance3D,
-  type BuildingSilhouette,
   type CubicHermitePathCurve,
   type FactoryLayout3D,
   type FloorLevel3D,
@@ -31,6 +29,12 @@ import {
   type LiftFlow3D,
   type SplineFlow3D,
 } from './geometry3d';
+import {
+  ALL_ARCHETYPES,
+  buildArchetypeGeometry,
+  classifyBuildingArchetype,
+  type ArchetypeKey,
+} from './buildingGeometries';
 
 export interface FactoryScene3DProps {
   layout: FactoryLayout3D;
@@ -79,14 +83,14 @@ function computeSceneBounds(layout: FactoryLayout3D): SceneBoundsInfo {
 }
 
 function InstancedBuildingGroup({
-  silhouette,
+  archetype,
   buildings,
   colorMode,
   dimmed,
   selectedActorId,
   onSelect,
 }: {
-  silhouette: BuildingSilhouette;
+  archetype: ArchetypeKey;
   buildings: BuildingInstance3D[];
   colorMode: ColorMode3D;
   dimmed: boolean;
@@ -96,21 +100,17 @@ function InstancedBuildingGroup({
   const meshRef = useRef<THREE.InstancedMesh | null>(null);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  const geometry = useMemo(() => {
-    if (silhouette === 'cylinder') {
-      return new THREE.CylinderGeometry(0.46, 0.48, 1, 18);
-    }
-    if (silhouette === 'compact') {
-      return new THREE.BoxGeometry(0.92, 0.92, 0.92);
-    }
-    return new THREE.BoxGeometry(1, 1, 1);
-  }, [silhouette]);
+  const geometry = useMemo(() => buildArchetypeGeometry(archetype), [archetype]);
 
   useEffect(() => {
     return () => {
       geometry.dispose();
     };
   }, [geometry]);
+
+  useEffect(() => {
+    setHoveredIdx(null);
+  }, [buildings]);
 
   useLayoutEffect(() => {
     const mesh = meshRef.current;
@@ -127,7 +127,8 @@ function InstancedBuildingGroup({
       const sy = Math.max(1.0, b.size_m[1] || 4);
       const sz = Math.max(1.0, b.size_m[2] || 4);
 
-      dummy.position.set(b.pos_m[0], b.pos_m[1] + sy * 0.5, b.pos_m[2]);
+      // Archetype geometries are normalized to X/Z in [-0.5..0.5] and Y in [0..1]
+      dummy.position.set(b.pos_m[0], b.pos_m[1], b.pos_m[2]);
       dummy.quaternion.set(
         b.quat[0] || 0,
         b.quat[1] || 0,
@@ -139,7 +140,7 @@ function InstancedBuildingGroup({
       } else {
         dummy.quaternion.normalize();
       }
-      dummy.scale.set(sx * 0.94, sy * 0.94, sz * 0.94);
+      dummy.scale.set(sx * 0.94, sy * 0.96, sz * 0.94);
       dummy.updateMatrix();
       mesh.setMatrixAt(i, dummy.matrix);
 
@@ -190,7 +191,7 @@ function InstancedBuildingGroup({
 
   return (
     <instancedMesh
-      key={`${silhouette}-${dimmed ? 'dim' : 'lit'}-${buildings.length}`}
+      key={`${archetype}-${dimmed ? 'dim' : 'lit'}-${buildings.length}`}
       ref={meshRef}
       args={[geometry, undefined, buildings.length]}
       onClick={handleClick}
@@ -201,10 +202,10 @@ function InstancedBuildingGroup({
     >
       <meshStandardMaterial
         color="#ffffff"
-        roughness={dimmed ? 0.85 : 0.48}
-        metalness={dimmed ? 0.1 : 0.28}
+        roughness={dimmed ? 0.85 : 0.44}
+        metalness={dimmed ? 0.1 : 0.30}
         transparent={dimmed}
-        opacity={dimmed ? 0.18 : 0.94}
+        opacity={dimmed ? 0.18 : 0.96}
         depthWrite={!dimmed}
       />
     </instancedMesh>
@@ -786,25 +787,28 @@ function SceneContents({
 }: FactoryScene3DProps) {
   const bounds = useMemo(() => computeSceneBounds(layout), [layout]);
 
-  // Partition buildings into silhouettes x (lit vs dimmed) for GPU instancing
+  // Partition buildings into procedural archetypes x (lit vs dimmed) for GPU instancing
   const buildingBuckets = useMemo(() => {
-    const groups: Record<
-      BuildingSilhouette,
+    const groups = {} as Record<
+      ArchetypeKey,
       { lit: BuildingInstance3D[]; dim: BuildingInstance3D[] }
-    > = {
-      box: { lit: [], dim: [] },
-      cylinder: { lit: [], dim: [] },
-      compact: { lit: [], dim: [] },
-    };
+    >;
+    for (const arch of ALL_ARCHETYPES) {
+      groups[arch] = { lit: [], dim: [] };
+    }
 
     for (const inst of visibleBuildings) {
-      const sil = getBuildingSilhouette(inst);
+      const arch = classifyBuildingArchetype(
+        inst.building_class,
+        inst.category,
+        inst.building_name,
+      );
       const isDimmed =
         highlightSets !== null && !highlightSets.buildingIds.has(inst.actor_id);
       if (isDimmed) {
-        groups[sil].dim.push(inst);
+        groups[arch].dim.push(inst);
       } else {
-        groups[sil].lit.push(inst);
+        groups[arch].lit.push(inst);
       }
     }
     return groups;
@@ -932,27 +936,35 @@ function SceneContents({
         <FloorSlabsLayer floors={visibleFloors} bounds={bounds} />
       )}
 
-      {/* GPU-instanced stylized buildings grouped by silhouette */}
-      {(['box', 'cylinder', 'compact'] as const).map((sil) => (
-        <group key={sil}>
-          <InstancedBuildingGroup
-            silhouette={sil}
-            buildings={buildingBuckets[sil].lit}
-            colorMode={colorMode}
-            dimmed={false}
-            selectedActorId={selectedBuildingActorId}
-            onSelect={(actorId) => onSelectEntity({ kind: 'building', actorId })}
-          />
-          <InstancedBuildingGroup
-            silhouette={sil}
-            buildings={buildingBuckets[sil].dim}
-            colorMode={colorMode}
-            dimmed
-            selectedActorId={selectedBuildingActorId}
-            onSelect={(actorId) => onSelectEntity({ kind: 'building', actorId })}
-          />
-        </group>
-      ))}
+      {/* GPU-instanced stylized buildings grouped by procedural archetype */}
+      {ALL_ARCHETYPES.map((arch) => {
+        const bucket = buildingBuckets[arch];
+        if (bucket.lit.length === 0 && bucket.dim.length === 0) return null;
+        return (
+          <group key={arch}>
+            {bucket.lit.length > 0 && (
+              <InstancedBuildingGroup
+                archetype={arch}
+                buildings={bucket.lit}
+                colorMode={colorMode}
+                dimmed={false}
+                selectedActorId={selectedBuildingActorId}
+                onSelect={(actorId) => onSelectEntity({ kind: 'building', actorId })}
+              />
+            )}
+            {bucket.dim.length > 0 && (
+              <InstancedBuildingGroup
+                archetype={arch}
+                buildings={bucket.dim}
+                colorMode={colorMode}
+                dimmed
+                selectedActorId={selectedBuildingActorId}
+                onSelect={(actorId) => onSelectEntity({ kind: 'building', actorId })}
+              />
+            )}
+          </group>
+        );
+      })}
 
       {/* Subtle inferred wireframe cap on unpowered buildings */}
       {colorMode === 'health' && <UnpoweredInferredRings buildings={visibleBuildings} />}

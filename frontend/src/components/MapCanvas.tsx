@@ -112,6 +112,15 @@ function pointInPolygon(px: number, py: number, poly: Array<{ x: number; y: numb
   return inside;
 }
 
+function polygonArea(poly: Array<{ x: number; y: number }> | null | undefined): number {
+  if (!poly || poly.length < 3) return 0;
+  let sum = 0;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    sum += poly[j].x * poly[i].y - poly[i].x * poly[j].y;
+  }
+  return Math.abs(sum) * 0.5;
+}
+
 function chooseGridSpacing(zoom: number): number {
   const targetPx = 90;
   const rawMeters = targetPx / Math.max(zoom, 0.001);
@@ -354,6 +363,13 @@ export function MapCanvas() {
     return hideLegacy ? all.filter((f) => !f.is_legacy) : all;
   }, [worldMap?.factories, hideLegacy]);
 
+  // Draw largest-area factories first so smaller microfactories render on top
+  const renderOrderedFactories = useMemo(() => {
+    return [...visibleFactories].sort(
+      (a, b) => polygonArea(b.polygon_m) - polygonArea(a.polygon_m),
+    );
+  }, [visibleFactories]);
+
   const railTracks = worldMap?.rail_tracks ?? [];
   const railSignals = worldMap?.rail_signals ?? [];
   const stations = worldMap?.stations ?? [];
@@ -418,17 +434,47 @@ export function MapCanvas() {
         }
       }
 
-      // 3. Factories (polygon hit or centroid badge hit)
+      // 3. Factories (centroid badges first by nearest screen distance, then smallest containing polygon)
       if (layers.factories) {
-        const w = screenToWorld(sx, sy);
+        let bestBadgeFac: MapFactoryFootprint | null = null;
+        let bestBadgeDist = Number.POSITIVE_INFINITY;
         for (const fac of visibleFactories) {
-          if (fac.polygon_m && fac.polygon_m.length >= 3 && pointInPolygon(w.x, w.y, fac.polygon_m)) {
-            return { kind: 'factory', data: fac };
-          }
           const c = toScreen(fac.centroid_m.x, fac.centroid_m.y);
-          if (Math.hypot(c.x - sx, c.y - sy) <= 18) {
-            return { kind: 'factory', data: fac };
+          const dist = Math.hypot(c.x - sx, c.y - sy);
+          if (dist <= 22 && dist < bestBadgeDist) {
+            bestBadgeDist = dist;
+            bestBadgeFac = fac;
           }
+        }
+        if (bestBadgeFac) {
+          return { kind: 'factory', data: bestBadgeFac };
+        }
+
+        const w = screenToWorld(sx, sy);
+        let bestPolyFac: MapFactoryFootprint | null = null;
+        let bestPolyArea = Number.POSITIVE_INFINITY;
+        let bestPolyCentroidDist = Number.POSITIVE_INFINITY;
+        for (const fac of visibleFactories) {
+          if (
+            fac.polygon_m &&
+            fac.polygon_m.length >= 3 &&
+            pointInPolygon(w.x, w.y, fac.polygon_m)
+          ) {
+            const area = polygonArea(fac.polygon_m);
+            const c = toScreen(fac.centroid_m.x, fac.centroid_m.y);
+            const cDist = Math.hypot(c.x - sx, c.y - sy);
+            if (
+              area < bestPolyArea - 1e-6 ||
+              (Math.abs(area - bestPolyArea) <= 1e-6 && cDist < bestPolyCentroidDist)
+            ) {
+              bestPolyArea = area;
+              bestPolyCentroidDist = cDist;
+              bestPolyFac = fac;
+            }
+          }
+        }
+        if (bestPolyFac) {
+          return { kind: 'factory', data: bestPolyFac };
         }
       }
 
@@ -704,9 +750,9 @@ export function MapCanvas() {
         }
       }
 
-      // 5. Factory footprints & health badges layer
+      // 5. Factory footprints & health badges layer (largest first so smaller factories draw on top)
       if (layers.factories) {
-        for (const fac of visibleFactories) {
+        for (const fac of renderOrderedFactories) {
           const style = getHealthStyle(fac.health_status);
           const isSelected = fac.factory_id === selectedFactoryId;
           const isHovered =
@@ -1100,7 +1146,7 @@ export function MapCanvas() {
     worldMap,
     layers,
     terrainOpacity,
-    visibleFactories,
+    renderOrderedFactories,
     railTracks,
     railSignals,
     stations,

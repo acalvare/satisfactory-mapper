@@ -571,6 +571,22 @@ async def upload_docs_json(file: UploadFile = File(...)) -> CatalogUploadRespons
     )
 
 
+def _detect_image_media_type(path: Path) -> str:
+    """Detect real image MIME type from file magic bytes (PNG, JPEG, WebP)."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(16)
+    except OSError:
+        return "application/octet-stream"
+    if header.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if header.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(header) >= 12 and header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/png"
+
+
 @router.post(
     "/settings/terrain-map",
     response_model=TerrainMapUploadResponse,
@@ -581,13 +597,32 @@ async def upload_terrain_map(file: UploadFile = File(...)) -> TerrainMapUploadRe
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty terrain map image upload.")
+    saved_raw = rt.db.get_setting("terrain_calibration")
     rt.terrain_image_path.parent.mkdir(parents=True, exist_ok=True)
     rt.terrain_image_path.write_bytes(raw)
-    current = rt.get_terrain_calibration()
     image_url = f"/api/settings/terrain-map/image?v={int(time.time() * 1000)}"
-    cal = current.model_copy(
-        update={"enabled": True, "image_url": image_url}
-    )
+
+    cal: TerrainCalibration | None = None
+    if isinstance(saved_raw, dict):
+        try:
+            existing = TerrainCalibration.model_validate(saved_raw)
+            if rt._has_valid_bounds(existing):
+                cal = existing.model_copy(
+                    update={"enabled": True, "image_url": image_url}
+                )
+        except Exception:
+            cal = None
+
+    if cal is None:
+        cal = TerrainCalibration(
+            enabled=True,
+            image_url=image_url,
+            p1_img=Vec2M(x=0.0, y=0.0),
+            p1_world_m=Vec2M(x=-3246.0, y=-3750.0),
+            p2_img=Vec2M(x=1.0, y=1.0),
+            p2_world_m=Vec2M(x=4253.0, y=3750.0),
+        )
+
     rt.set_terrain_calibration(cal)
     return TerrainMapUploadResponse(image_url=image_url, calibration=cal)
 
@@ -614,6 +649,7 @@ async def get_terrain_map_image() -> FileResponse:
         raise HTTPException(status_code=404, detail="No terrain map image uploaded.")
     return FileResponse(
         str(rt.terrain_image_path),
+        media_type=_detect_image_media_type(rt.terrain_image_path),
         headers={"Cache-Control": "no-store"},
     )
 

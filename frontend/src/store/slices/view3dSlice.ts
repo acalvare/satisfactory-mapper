@@ -27,7 +27,11 @@ export interface View3DSlice {
   macroTransportFilter: MacroTransportFilter;
   macroShowBottlenecksOnly: boolean;
   macroSearchQuery: string;
-  openFactory3D: (factoryId: string, mode?: FactoryInspectMode) => void;
+  openFactory3D: (
+    factoryId: string,
+    mode?: FactoryInspectMode,
+    initialHighlightItem?: string | null,
+  ) => void;
   closeFactory3D: () => void;
   setInspectMode: (mode: FactoryInspectMode) => void;
   setActiveFloorIndex: (floor: number | null) => void;
@@ -63,13 +67,13 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
   macroTransportFilter: 'all',
   macroShowBottlenecksOnly: false,
   macroSearchQuery: '',
-  openFactory3D: (factoryId, mode = '3d') =>
+  openFactory3D: (factoryId, mode = '3d', initialHighlightItem = null) =>
     set((state) => ({
       inspect3DFactoryId: factoryId,
       inspectMode: mode,
       activeFloorIndex: null,
       floorRange3D: null,
-      highlightedItemClass: null,
+      highlightedItemClass: initialHighlightItem ?? null,
       selectedActorId3D: null,
       selectedEntity3D: null,
       cameraPreset3D: 'isometric',
@@ -78,6 +82,9 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
   closeFactory3D: () =>
     set({
       inspect3DFactoryId: null,
+      activeFloorIndex: null,
+      floorRange3D: null,
+      highlightedItemClass: null,
       selectedActorId3D: null,
       selectedEntity3D: null,
     }),

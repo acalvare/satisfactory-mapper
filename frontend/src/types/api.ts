@@ -543,7 +543,8 @@ export interface paths {
         put?: never;
         /** Upload Terrain Map */
         post: operations["upload_terrain_map_api_settings_terrain_map_post"];
-        delete?: never;
+        /** Delete Terrain Map */
+        delete: operations["delete_terrain_map_api_settings_terrain_map_delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -704,6 +705,24 @@ export interface components {
             pos_m?: components["schemas"]["Vec3M"] | null;
             /** Deep Link */
             deep_link?: string | null;
+            /** Diagnosis */
+            diagnosis?: string | null;
+            /** Recommended Actions */
+            recommended_actions?: string[];
+            /** Highlight Item Class */
+            highlight_item_class?: string | null;
+            /** Highlight Item Name */
+            highlight_item_name?: string | null;
+            /** Quick Fix Op */
+            quick_fix_op?: (components["schemas"]["PatchOpSetTimetable"] | components["schemas"]["PatchOpCloneTimetable"] | components["schemas"]["PatchOpFlipPlatformMode"] | components["schemas"]["PatchOpRenameTrain"] | components["schemas"]["PatchOpRenameStation"] | components["schemas"]["PatchOpSetSelfDriving"]) | null;
+            /** Quick Fix Label */
+            quick_fix_label?: string | null;
+            /** Related Factory Id */
+            related_factory_id?: string | null;
+            /** Related Train Id */
+            related_train_id?: string | null;
+            /** Related Circuit Id */
+            related_circuit_id?: number | null;
         };
         /** AlertListResponse */
         AlertListResponse: {
@@ -3381,14 +3400,14 @@ export interface components {
         TerrainCalibration: {
             /**
              * Enabled
-             * @default false
+             * @default true
              */
             enabled: boolean;
             /** Image Url */
             image_url?: string | null;
             /**
              * Opacity
-             * @default 0.45
+             * @default 0.55
              */
             opacity: number;
             p1_img?: components["schemas"]["Vec2M"];
@@ -4750,6 +4769,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TerrainMapUploadResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_terrain_map_api_settings_terrain_map_delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TerrainCalibration"];
                 };
             };
             /** @description Validation Error */

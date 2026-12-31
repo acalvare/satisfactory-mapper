@@ -1219,6 +1219,15 @@ class AlertItem(BaseModel):
     entity_id: str | None = None
     pos_m: Vec3M | None = None
     deep_link: str | None = None
+    diagnosis: str | None = None
+    recommended_actions: list[str] = Field(default_factory=list)
+    highlight_item_class: str | None = None
+    highlight_item_name: str | None = None
+    quick_fix_op: PatchOperation | None = None
+    quick_fix_label: str | None = None
+    related_factory_id: str | None = None
+    related_train_id: str | None = None
+    related_circuit_id: int | None = None
 
 
 class AlertListResponse(BaseModel):

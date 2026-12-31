@@ -5,22 +5,42 @@ import {
   BellOff,
   BellRing,
   Box,
+  ChevronDown,
+  ChevronRight,
   Clock,
   EyeOff,
   Info,
+  ListChecks,
   MapPin,
   RefreshCw,
   Search,
+  Sparkles,
+  Stethoscope,
   TrainFront,
   Volume2,
+  Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import { api, type AlertItem, type AlertListResponse } from '../api/client';
 import { useAppStore } from '../store';
+import type { StagedPatchOperation } from '../store/slices/trainsSlice';
 import { getViewById } from '../views/registry';
 import { InferredBadge, LegacyBadge, SeverityBadge } from './telemetry';
 
 type AlertCategory = AlertItem['category'] | 'all';
+
+type ActionableAlertItem = AlertItem & {
+  diagnosis?: string | null;
+  recommended_actions?: string[];
+  highlight_item_class?: string | null;
+  highlight_item_name?: string | null;
+  quick_fix_op?: StagedPatchOperation | null;
+  quick_fix_label?: string | null;
+  related_factory_id?: string | null;
+  related_train_id?: string | null;
+  related_circuit_id?: number | null;
+};
 
 const CATEGORIES: AlertCategory[] = [
   'all',
@@ -47,7 +67,12 @@ export function AlertCenter() {
   const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
   const setSelectedStationId = useAppStore((s) => s.setSelectedStationId);
   const openFactory3D = useAppStore((s) => s.openFactory3D);
+  const setHighlightedItemClass = useAppStore((s) => s.setHighlightedItemClass);
   const setActiveView = useAppStore((s) => s.setActiveView);
+  const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
+  const stageOperation = useAppStore((s) => s.stageOperation);
+  const setPatchReviewOpen = useAppStore((s) => s.setPatchReviewOpen);
+  const setSelectedPowerCircuitId = useAppStore((s) => s.setSelectedPowerCircuitId);
   const dataVersion = useAppStore((s) => s.dataVersion);
   const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
 
@@ -56,6 +81,7 @@ export function AlertCenter() {
   const [error, setError] = useState<string | null>(null);
   const [category, setCategory] = useState<AlertCategory>('all');
   const [query, setQuery] = useState('');
+  const [expandedFingerprints, setExpandedFingerprints] = useState<Record<string, boolean>>({});
   const [mutingFingerprint, setMutingFingerprint] = useState<string | null>(null);
   const [reasonDraftFor, setReasonDraftFor] = useState<string | null>(null);
   const [muteReason, setMuteReason] = useState('');
@@ -95,12 +121,12 @@ export function AlertCenter() {
   }, [fetchAlerts, dataVersion]);
 
   const filteredAlerts = useMemo(() => {
-    const all = data?.alerts ?? [];
+    const all = (data?.alerts ?? []) as ActionableAlertItem[];
     const q = query.trim().toLowerCase();
     return all.filter((al) => {
       if (category !== 'all' && al.category !== category) return false;
       if (q) {
-        const hay = `${al.title} ${al.detail} ${al.code} ${al.category} ${al.entity_id ?? ''}`.toLowerCase();
+        const hay = `${al.title} ${al.detail} ${al.diagnosis ?? ''} ${al.highlight_item_name ?? ''} ${al.code} ${al.category} ${al.entity_id ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -108,7 +134,7 @@ export function AlertCenter() {
   }, [data?.alerts, category, query]);
 
   const grouped = useMemo(() => {
-    const groups: Record<AlertItem['severity'], AlertItem[]> = {
+    const groups: Record<AlertItem['severity'], ActionableAlertItem[]> = {
       critical: [],
       warning: [],
       info: [],
@@ -118,6 +144,13 @@ export function AlertCenter() {
     }
     return groups;
   }, [filteredAlerts]);
+
+  const toggleExpanded = (fingerprint: string) => {
+    setExpandedFingerprints((prev) => ({
+      ...prev,
+      [fingerprint]: !prev[fingerprint],
+    }));
+  };
 
   const handleMuteAction = async (
     fingerprint: string,
@@ -143,11 +176,16 @@ export function AlertCenter() {
     }
   };
 
-  const handleShowOnMap = (alert: AlertItem) => {
-    if (alert.entity_type === 'factory' && alert.entity_id) {
-      setSelectedFactoryId(alert.entity_id);
-    } else if (alert.entity_type === 'train' && alert.entity_id) {
-      setSelectedTrainId(alert.entity_id);
+  const handleShowOnMap = (alert: ActionableAlertItem) => {
+    const factoryId =
+      alert.related_factory_id ?? (alert.entity_type === 'factory' ? alert.entity_id : null);
+    const trainId =
+      alert.related_train_id ?? (alert.entity_type === 'train' ? alert.entity_id : null);
+
+    if (factoryId && alert.entity_type === 'factory') {
+      setSelectedFactoryId(factoryId);
+    } else if (trainId && alert.entity_type === 'train') {
+      setSelectedTrainId(trainId);
     } else if (alert.entity_type === 'station' && alert.entity_id) {
       setSelectedStationId(alert.entity_id);
     }
@@ -175,15 +213,16 @@ export function AlertCenter() {
     setAlertDrawerOpen(false);
   };
 
-  const handleOpen3D = (alert: AlertItem) => {
-    if (!alert.entity_id) return;
-    openFactory3D(alert.entity_id, '3d');
+  const handleOpen3D = (factoryId: string, highlightItemClass?: string | null) => {
+    openFactory3D(factoryId, '3d');
+    if (highlightItemClass) {
+      setHighlightedItemClass(highlightItemClass);
+    }
     setAlertDrawerOpen(false);
   };
 
-  const handleInspectTrain = (alert: AlertItem) => {
-    if (!alert.entity_id) return;
-    setSelectedTrainId(alert.entity_id);
+  const handleInspectTrain = (alert: ActionableAlertItem, trainId: string) => {
+    setSelectedTrainId(trainId);
     if (getViewById('trains')) {
       setActiveView('trains');
     } else if (alert.pos_m) {
@@ -193,11 +232,32 @@ export function AlertCenter() {
           y: alert.pos_m.y,
           zoom: 0.55,
           entityType: 'train',
-          entityId: alert.entity_id,
+          entityId: trainId,
           label: alert.title,
         },
         true,
       );
+    } else {
+      setActiveView('map');
+    }
+    setAlertDrawerOpen(false);
+  };
+
+  const handleStageQuickFix = (op: StagedPatchOperation) => {
+    const snapId = activeSnapshotId ?? data?.snapshot_id ?? null;
+    if (snapId === null) {
+      setError('No active snapshot available to stage patch operation.');
+      return;
+    }
+    stageOperation(snapId, op);
+    setPatchReviewOpen(true);
+    setAlertDrawerOpen(false);
+  };
+
+  const handleInspectCircuit = (circuitId: number) => {
+    setSelectedPowerCircuitId(circuitId);
+    if (getViewById('power')) {
+      setActiveView('power');
     } else {
       setActiveView('map');
     }
@@ -234,6 +294,8 @@ export function AlertCenter() {
                   </span>
                   <span className="text-slate-600">|</span>
                   <span className="cad-num text-sky-300">{data?.info_count ?? 0} info</span>
+                  <span className="text-slate-600">|</span>
+                  <span className="text-slate-400">Click any alert for diagnosis</span>
                 </div>
               </div>
             </div>
@@ -266,7 +328,7 @@ export function AlertCenter() {
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Filter by code, entity, or message..."
+                placeholder="Filter by code, item, entity, or diagnosis..."
                 className="w-full rounded border border-[#243349] bg-[#080c12] py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
               />
             </div>
@@ -379,26 +441,49 @@ export function AlertCenter() {
                 <div className="space-y-2">
                   {list.map((alert) => {
                     const isBusy = mutingFingerprint === alert.fingerprint;
+                    const isExpanded = Boolean(expandedFingerprints[alert.fingerprint]);
                     const showReasonBox = reasonDraftFor === alert.fingerprint;
+
+                    const factoryId =
+                      alert.related_factory_id ??
+                      (alert.entity_type === 'factory' ? alert.entity_id : null);
+                    const trainId =
+                      alert.related_train_id ??
+                      (alert.entity_type === 'train' ? alert.entity_id : null);
+                    const circuitId =
+                      alert.related_circuit_id !== null &&
+                      alert.related_circuit_id !== undefined
+                        ? alert.related_circuit_id
+                        : null;
+
                     const canShowOnMap = Boolean(
                       alert.pos_m ||
                         alert.entity_type === 'factory' ||
                         alert.entity_type === 'train' ||
                         alert.entity_type === 'station',
                     );
-                    const canOpen3D =
-                      alert.entity_type === 'factory' && Boolean(alert.entity_id);
-                    const canInspectTrain =
-                      alert.entity_type === 'train' && Boolean(alert.entity_id);
+                    const canOpen3D = Boolean(factoryId);
+                    const canInspectTrain = Boolean(trainId);
+                    const canHighlightItemIn3D = Boolean(
+                      alert.highlight_item_class && factoryId,
+                    );
+                    const hasQuickFix = Boolean(alert.quick_fix_op);
+                    const recommendedActions = alert.recommended_actions ?? [];
+                    const diagnosisText =
+                      alert.diagnosis && alert.diagnosis.trim().length > 0
+                        ? alert.diagnosis
+                        : alert.detail;
 
                     return (
                       <article
                         key={alert.fingerprint}
-                        className={`cad-surface rounded-md border-l-2 p-3.5 ${borderAccent} ${
-                          alert.muted ? 'opacity-65' : ''
-                        }`}
+                        onClick={() => toggleExpanded(alert.fingerprint)}
+                        className={`cad-surface cursor-pointer rounded-md border-l-2 p-3.5 transition-colors hover:border-[#2c3f5c] ${borderAccent} ${
+                          isExpanded ? 'ring-1 ring-[#2a3c58]' : ''
+                        } ${alert.muted ? 'opacity-65' : ''}`}
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
+                        {/* Top Header & Badges */}
+                        <div className="flex items-start justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <SeverityBadge severity={alert.severity} />
                             <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
@@ -409,6 +494,12 @@ export function AlertCenter() {
                             </span>
                             {alert.inferred && <InferredBadge />}
                             {alert.is_legacy && <LegacyBadge />}
+                            {hasQuickFix && (
+                              <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
+                                <Wrench className="h-2.5 w-2.5" />
+                                1-CLICK FIX
+                              </span>
+                            )}
                             {alert.muted && (
                               <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                                 <BellOff className="h-2.5 w-2.5" />
@@ -416,6 +507,29 @@ export function AlertCenter() {
                               </span>
                             )}
                           </div>
+
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleExpanded(alert.fingerprint);
+                            }}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white"
+                            aria-expanded={isExpanded}
+                            title={isExpanded ? 'Collapse diagnosis' : 'Expand diagnosis and actions'}
+                          >
+                            {isExpanded ? (
+                              <>
+                                <ChevronDown className="h-3 w-3 text-cyan-300" />
+                                Hide
+                              </>
+                            ) : (
+                              <>
+                                <ChevronRight className="h-3 w-3 text-slate-400" />
+                                Diagnose
+                              </>
+                            )}
+                          </button>
                         </div>
 
                         <h3 className="mt-2 text-xs font-semibold text-slate-100">
@@ -432,8 +546,93 @@ export function AlertCenter() {
                           </div>
                         )}
 
+                        {/* Expanded Actionable Diagnosis & Remediation Panel */}
+                        {isExpanded && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-3 space-y-3 rounded-md border border-[#243349] bg-[#080d15] p-3"
+                          >
+                            {/* Root-cause Diagnosis callout */}
+                            <div className="rounded border border-cyan-500/25 border-l-2 border-l-cyan-400 bg-[#0c1421] px-3 py-2.5">
+                              <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                                <Stethoscope className="h-3.5 w-3.5" />
+                                Root-Cause Diagnosis
+                              </div>
+                              <p className="mt-1.5 text-xs leading-relaxed text-slate-200">
+                                {diagnosisText}
+                              </p>
+                            </div>
+
+                            {/* Numbered Recommended Actions checklist */}
+                            {recommendedActions.length > 0 && (
+                              <div>
+                                <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                                  <ListChecks className="h-3.5 w-3.5" />
+                                  Recommended Actions
+                                </div>
+                                <ol className="mt-2 space-y-1.5">
+                                  {recommendedActions.map((step, idx) => (
+                                    <li
+                                      key={`${alert.fingerprint}-step-${idx}`}
+                                      className="flex items-start gap-2 rounded border border-[#1a2536] bg-[#0b111c] px-2.5 py-2 text-xs leading-relaxed text-slate-300"
+                                    >
+                                      <span className="cad-num mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-amber-500/40 bg-amber-500/10 font-mono text-[10px] font-semibold text-amber-200">
+                                        {idx + 1}
+                                      </span>
+                                      <span>{step}</span>
+                                    </li>
+                                  ))}
+                                </ol>
+                              </div>
+                            )}
+
+                            {/* Direct Contextual Action Buttons inside Expanded Panel */}
+                            {(canHighlightItemIn3D || hasQuickFix || circuitId !== null) && (
+                              <div className="flex flex-wrap items-center gap-2 border-t border-[#1a2536] pt-2.5">
+                                {canHighlightItemIn3D && factoryId && alert.highlight_item_class && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleOpen3D(factoryId, alert.highlight_item_class)
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-cyan-100 hover:bg-cyan-500/25"
+                                  >
+                                    <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
+                                    Highlight {alert.highlight_item_name || alert.highlight_item_class} in 3D
+                                  </button>
+                                )}
+
+                                {hasQuickFix && alert.quick_fix_op && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStageQuickFix(alert.quick_fix_op!)}
+                                    className="inline-flex items-center gap-1.5 rounded border border-emerald-400/55 bg-emerald-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25"
+                                  >
+                                    <Wrench className="h-3.5 w-3.5 text-emerald-300" />
+                                    {alert.quick_fix_label || 'Stage Fix in Patcher'}
+                                  </button>
+                                )}
+
+                                {circuitId !== null && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleInspectCircuit(circuitId)}
+                                    className="inline-flex items-center gap-1.5 rounded border border-amber-400/50 bg-amber-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-amber-100 hover:bg-amber-500/25"
+                                  >
+                                    <Zap className="h-3.5 w-3.5 text-amber-300" />
+                                    Inspect Circuit #{circuitId} in Power Grid
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
                         {/* Deep-link jump buttons + Snooze / Mute controls */}
-                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] pt-2.5">
+                        <div
+                          onClick={(e) => e.stopPropagation()}
+                          className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] pt-2.5"
+                        >
                           <div className="flex flex-wrap items-center gap-1.5">
                             {canShowOnMap && (
                               <button
@@ -445,20 +644,20 @@ export function AlertCenter() {
                                 Show on Map
                               </button>
                             )}
-                            {canOpen3D && (
+                            {canOpen3D && factoryId && (
                               <button
                                 type="button"
-                                onClick={() => handleOpen3D(alert)}
+                                onClick={() => handleOpen3D(factoryId)}
                                 className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20"
                               >
                                 <Box className="h-3 w-3" />
                                 Open 3D
                               </button>
                             )}
-                            {canInspectTrain && (
+                            {canInspectTrain && trainId && (
                               <button
                                 type="button"
-                                onClick={() => handleInspectTrain(alert)}
+                                onClick={() => handleInspectTrain(alert, trainId)}
                                 className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 font-mono text-[11px] text-sky-200 hover:bg-sky-500/20"
                               >
                                 <TrainFront className="h-3 w-3" />
@@ -517,7 +716,10 @@ export function AlertCenter() {
                         </div>
 
                         {showReasonBox && (
-                          <div className="mt-2.5 flex items-center gap-2 border-t border-[#1e2a3d] pt-2.5">
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-2.5 flex items-center gap-2 border-t border-[#1e2a3d] pt-2.5"
+                          >
                             <input
                               type="text"
                               value={muteReason}

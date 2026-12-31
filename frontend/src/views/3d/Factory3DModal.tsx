@@ -40,6 +40,10 @@ import {
 import { FactoryFlow2D } from './FactoryFlow2D';
 import { FactoryScene3D } from './FactoryScene3D';
 import {
+  classifyBuildingArchetype,
+  getArchetypeLabel,
+} from './buildingGeometries';
+import {
   CATEGORY_3D_COLORS,
   HEALTH_3D_COLORS,
   computeItemPathSets,
@@ -244,13 +248,22 @@ function InspectorSidePanel({
 }) {
   if (!building && !spline && !lift) return null;
 
+  const buildingArchetype = building
+    ? classifyBuildingArchetype(
+        building.building_class,
+        building.category,
+        building.building_name,
+      )
+    : null;
+  const archetypeLabel = buildingArchetype ? getArchetypeLabel(buildingArchetype) : null;
+
   return (
     <aside className="cad-panel flex h-full w-80 shrink-0 flex-col border-l border-[#1e2a3d] bg-[#0b1019]/95">
       <div className="flex items-center justify-between border-b border-[#1e2a3d] px-4 py-3">
         <div className="min-w-0">
           <div className="font-mono text-[10px] uppercase tracking-wider text-sky-400">
             {building
-              ? building.category.replace(/_/g, ' ')
+              ? `${building.category.replace(/_/g, ' ')} / ${archetypeLabel}`
               : spline
                 ? spline.kind === 'pipe'
                   ? 'Pipeline Segment'
@@ -444,6 +457,12 @@ function InspectorSidePanel({
             </div>
 
             <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[10px] text-slate-400">
+              {archetypeLabel && (
+                <div className="flex justify-between gap-2">
+                  <span>Archetype</span>
+                  <span className="truncate text-right text-sky-300">{archetypeLabel}</span>
+                </div>
+              )}
               <div className="flex justify-between">
                 <span>Floor Index</span>
                 <span className="text-slate-200">Floor {building.floor_index + 1}</span>
@@ -661,10 +680,26 @@ export function Factory3DModal() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [factoryId, closeFactory3D]);
 
+  // Reset stale factory state immediately whenever factoryId changes
+  useEffect(() => {
+    setLayout(null);
+    setDetail(null);
+    setError(null);
+    setFloorRange3D(null);
+    setSelectedEntity3D(null);
+  }, [factoryId, setFloorRange3D, setSelectedEntity3D]);
+
   // Fetch layout3d and detail in parallel
   useEffect(() => {
-    if (!factoryId) return;
+    if (!factoryId) {
+      setLayout(null);
+      setDetail(null);
+      setLoading(false);
+      return;
+    }
     const ctrl = new AbortController();
+    setLayout(null);
+    setDetail(null);
     setLoading(true);
     setError(null);
 
@@ -690,7 +725,10 @@ export function Factory3DModal() {
     return () => ctrl.abort();
   }, [factoryId, reloadNonce]);
 
-  const floors = useMemo(() => layout?.floors ?? [], [layout]);
+  const activeLayout = layout && layout.factory_id === factoryId ? layout : null;
+  const activeDetail = detail && detail.factory_id === factoryId ? detail : null;
+
+  const floors = useMemo(() => activeLayout?.floors ?? [], [activeLayout]);
 
   const elevationBounds = useMemo(
     () => getFloorRangeElevationBounds(floors, floorRange3D),
@@ -705,29 +743,29 @@ export function Factory3DModal() {
   }, [floors, floorRange3D]);
 
   const visibleBuildings = useMemo(() => {
-    return (layout?.instances ?? []).filter((inst) =>
+    return (activeLayout?.instances ?? []).filter((inst) =>
       isBuildingInFloorRange(inst, floorRange3D),
     );
-  }, [layout, floorRange3D]);
+  }, [activeLayout, floorRange3D]);
 
   const visibleSplines = useMemo(() => {
-    return (layout?.splines ?? []).filter((s) =>
+    return (activeLayout?.splines ?? []).filter((s) =>
       isSplineInFloorRange(s, elevationBounds),
     );
-  }, [layout, elevationBounds]);
+  }, [activeLayout, elevationBounds]);
 
   const visibleLifts = useMemo(() => {
-    return (layout?.lifts ?? []).filter((l) => isLiftInFloorRange(l, elevationBounds));
-  }, [layout, elevationBounds]);
+    return (activeLayout?.lifts ?? []).filter((l) => isLiftInFloorRange(l, elevationBounds));
+  }, [activeLayout, elevationBounds]);
 
   // Combine legend items with any traced items present on splines/lifts
   const itemChips = useMemo<ItemColorLegend[]>(() => {
-    if (!layout) return [];
+    if (!activeLayout) return [];
     const map = new Map<string, ItemColorLegend>();
-    for (const entry of layout.item_legend ?? []) {
+    for (const entry of activeLayout.item_legend ?? []) {
       map.set(entry.item_class, entry);
     }
-    for (const s of layout.splines ?? []) {
+    for (const s of activeLayout.splines ?? []) {
       if (s.traced_item_class && !map.has(s.traced_item_class)) {
         map.set(s.traced_item_class, {
           item_class: s.traced_item_class,
@@ -737,7 +775,7 @@ export function Factory3DModal() {
         });
       }
     }
-    for (const l of layout.lifts ?? []) {
+    for (const l of activeLayout.lifts ?? []) {
       if (l.traced_item_class && !map.has(l.traced_item_class)) {
         map.set(l.traced_item_class, {
           item_class: l.traced_item_class,
@@ -750,28 +788,28 @@ export function Factory3DModal() {
     return Array.from(map.values()).sort((a, b) =>
       a.display_name.localeCompare(b.display_name),
     );
-  }, [layout]);
+  }, [activeLayout]);
 
   const highlightSets = useMemo(() => {
-    if (!layout) return null;
-    return computeItemPathSets(layout, detail, highlightedItemClass);
-  }, [layout, detail, highlightedItemClass]);
+    if (!activeLayout) return null;
+    return computeItemPathSets(activeLayout, activeDetail, highlightedItemClass);
+  }, [activeLayout, activeDetail, highlightedItemClass]);
 
   const machineMap = useMemo(() => {
     const map = new Map<string, MachineDetail>();
-    for (const m of detail?.machines ?? []) {
+    for (const m of activeDetail?.machines ?? []) {
       map.set(m.actor_id, m);
     }
     return map;
-  }, [detail]);
+  }, [activeDetail]);
 
   const selectedBuilding = useMemo(() => {
-    if (!layout || selectedEntity3D?.kind !== 'building') return null;
+    if (!activeLayout || selectedEntity3D?.kind !== 'building') return null;
     return (
-      (layout.instances ?? []).find((b) => b.actor_id === selectedEntity3D.actorId) ??
+      (activeLayout.instances ?? []).find((b) => b.actor_id === selectedEntity3D.actorId) ??
       null
     );
-  }, [layout, selectedEntity3D]);
+  }, [activeLayout, selectedEntity3D]);
 
   const selectedMachineDetail = useMemo(() => {
     if (!selectedBuilding) return null;
@@ -779,18 +817,18 @@ export function Factory3DModal() {
   }, [selectedBuilding, machineMap]);
 
   const selectedSpline = useMemo(() => {
-    if (!layout || selectedEntity3D?.kind !== 'spline') return null;
+    if (!activeLayout || selectedEntity3D?.kind !== 'spline') return null;
     return (
-      (layout.splines ?? []).find((s) => s.actor_id === selectedEntity3D.actorId) ?? null
+      (activeLayout.splines ?? []).find((s) => s.actor_id === selectedEntity3D.actorId) ?? null
     );
-  }, [layout, selectedEntity3D]);
+  }, [activeLayout, selectedEntity3D]);
 
   const selectedLift = useMemo(() => {
-    if (!layout || selectedEntity3D?.kind !== 'lift') return null;
+    if (!activeLayout || selectedEntity3D?.kind !== 'lift') return null;
     return (
-      (layout.lifts ?? []).find((l) => l.actor_id === selectedEntity3D.actorId) ?? null
+      (activeLayout.lifts ?? []).find((l) => l.actor_id === selectedEntity3D.actorId) ?? null
     );
-  }, [layout, selectedEntity3D]);
+  }, [activeLayout, selectedEntity3D]);
 
   // Active categories present in visible buildings for the category legend
   const activeCategories = useMemo(() => {
@@ -826,29 +864,29 @@ export function Factory3DModal() {
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <h2 className="truncate text-sm font-semibold text-slate-100">
-                {layout?.factory_name ?? detail?.name ?? factoryId}
+                {activeLayout?.factory_name ?? activeDetail?.name ?? factoryId}
               </h2>
-              {detail && <HealthBadge status={detail.health_status} compact />}
+              {activeDetail && <HealthBadge status={activeDetail.health_status} compact />}
             </div>
             <div className="flex flex-wrap items-center gap-x-3 font-mono text-[10px] text-slate-400">
               <span className="cad-num">
-                {visibleBuildings.length} / {layout?.instances?.length ?? 0} buildings
+                {visibleBuildings.length} / {activeLayout?.instances?.length ?? 0} buildings
               </span>
               <span className="cad-num">
                 {visibleSplines.length} belts/pipes, {visibleLifts.length} lifts
               </span>
-              {detail && (
+              {activeDetail && (
                 <>
                   <span className="cad-num text-emerald-300">
-                    Eff {formatNumber(detail.avg_efficiency, 1)}%
+                    Eff {formatNumber(activeDetail.avg_efficiency, 1)}%
                   </span>
-                  <span className="cad-num text-sky-300">{formatMw(detail.power_mw)}</span>
+                  <span className="cad-num text-sky-300">{formatMw(activeDetail.power_mw)}</span>
                 </>
               )}
-              {layout && (
+              {activeLayout && (
                 <span className="cad-num text-slate-500">
-                  Origin ({Math.round(layout.origin_m.x)}, {Math.round(layout.origin_m.y)},{' '}
-                  {Math.round(layout.origin_m.z)}m)
+                  Origin ({Math.round(activeLayout.origin_m.x)}, {Math.round(activeLayout.origin_m.y)},{' '}
+                  {Math.round(activeLayout.origin_m.z)}m)
                 </span>
               )}
             </div>
@@ -1009,7 +1047,7 @@ export function Factory3DModal() {
       </header>
 
       {/* Item Path Highlighter Strip (3D Mode) */}
-      {inspectMode === '3d' && layout && itemChips.length > 0 && (
+      {inspectMode === '3d' && activeLayout && itemChips.length > 0 && (
         <div className="flex items-center gap-2 overflow-x-auto border-b border-[#1e2a3d] bg-[#090e17] px-4 py-2">
           <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
             <Sparkles className="h-3.5 w-3.5 text-amber-400" />
@@ -1062,7 +1100,7 @@ export function Factory3DModal() {
       {/* Main Viewport Body */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {inspectMode === 'flow2d' ? (
-          <FactoryFlow2D factoryId={factoryId} factoryDetail={detail} />
+          <FactoryFlow2D factoryId={factoryId} factoryDetail={activeDetail} />
         ) : (
           <>
             <div className="relative min-w-0 flex-1">
@@ -1128,13 +1166,13 @@ export function Factory3DModal() {
                 </div>
               )}
 
-              {!loading && !error && !webglFallbackReason && layout && (
+              {!loading && !error && !webglFallbackReason && activeLayout && (
                 <>
                   <SceneErrorBoundary
                     onError={(msg) => setWebglFallbackReason(msg)}
                   >
                     <FactoryScene3D
-                      layout={layout}
+                      layout={activeLayout}
                       visibleBuildings={visibleBuildings}
                       visibleSplines={visibleSplines}
                       visibleLifts={visibleLifts}
@@ -1210,13 +1248,13 @@ export function Factory3DModal() {
             </div>
 
             {/* Click-to-Inspect Side Panel */}
-            {layout && (selectedBuilding || selectedSpline || selectedLift) && (
+            {activeLayout && (selectedBuilding || selectedSpline || selectedLift) && (
               <InspectorSidePanel
                 building={selectedBuilding}
                 machineDetail={selectedMachineDetail}
                 spline={selectedSpline}
                 lift={selectedLift}
-                layout={layout}
+                layout={activeLayout}
                 highlightedItemClass={highlightedItemClass}
                 onHighlightItem={setHighlightedItemClass}
                 onClose={() => setSelectedEntity3D(null)}

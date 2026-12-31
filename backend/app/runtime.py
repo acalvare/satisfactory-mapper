@@ -60,6 +60,7 @@ from app.schemas import (
     RailDiagnosticsResponse,
     ResourcesAuditResponse,
     TerrainCalibration,
+    Vec2M,
 )
 
 logger = logging.getLogger(__name__)
@@ -877,9 +878,33 @@ class AppRuntime:
     # Terrain Calibration & Settings Persistence Helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _official_terrain_bounds() -> dict[str, Vec2M]:
+        return {
+            "p1_img": Vec2M(x=0.0, y=0.0),
+            "p1_world_m": Vec2M(x=-3246.0, y=-3750.0),
+            "p2_img": Vec2M(x=1.0, y=1.0),
+            "p2_world_m": Vec2M(x=4253.0, y=3750.0),
+        }
+
+    @staticmethod
+    def _has_valid_bounds(cal: TerrainCalibration) -> bool:
+        return (
+            abs(cal.p2_img.x - cal.p1_img.x) > 1e-6
+            and abs(cal.p2_img.y - cal.p1_img.y) > 1e-6
+            and abs(cal.p2_world_m.x - cal.p1_world_m.x) > 1e-3
+            and abs(cal.p2_world_m.y - cal.p1_world_m.y) > 1e-3
+        )
+
     def get_terrain_calibration(self) -> TerrainCalibration:
         raw = self.db.get_setting("terrain_calibration")
         has_file = self.terrain_image_path.is_file()
+        auto_url: str | None = None
+        mtime_ms: int | None = None
+        if has_file:
+            mtime_ms = int(self.terrain_image_path.stat().st_mtime * 1000)
+            auto_url = f"/api/settings/terrain-map/image?v={mtime_ms}"
+
         if isinstance(raw, dict):
             try:
                 cal = TerrainCalibration.model_validate(raw)
@@ -889,16 +914,37 @@ class AppRuntime:
                     and not has_file
                 ):
                     return cal.model_copy(update={"image_url": None})
+
+                if has_file and auto_url is not None:
+                    # Auto-discover terrain_map.png when not explicitly disabled or when image_url is missing
+                    explicitly_disabled = raw.get("enabled") is False
+                    updates: dict[str, Any] = {}
+                    if not cal.image_url and not explicitly_disabled:
+                        updates["enabled"] = True
+                        updates["image_url"] = auto_url
+                        if not self._has_valid_bounds(cal):
+                            updates.update(self._official_terrain_bounds())
+                    elif (
+                        cal.image_url
+                        and cal.image_url.startswith("/api/settings/terrain-map/image?v=")
+                        and mtime_ms is not None
+                    ):
+                        try:
+                            saved_v = int(cal.image_url.split("?v=", 1)[1].split("&", 1)[0])
+                        except ValueError:
+                            saved_v = 0
+                        if mtime_ms > saved_v:
+                            updates["image_url"] = auto_url
+                    if updates:
+                        return cal.model_copy(update=updates)
                 return cal
             except Exception:
                 pass
-        default_url: str | None = None
-        if has_file:
-            mtime_ms = int(self.terrain_image_path.stat().st_mtime * 1000)
-            default_url = f"/api/settings/terrain-map/image?v={mtime_ms}"
+
         return TerrainCalibration(
             enabled=True,
-            image_url=default_url,
+            image_url=auto_url,
+            **self._official_terrain_bounds(),
         )
 
     def set_terrain_calibration(self, cal: TerrainCalibration) -> TerrainCalibration:

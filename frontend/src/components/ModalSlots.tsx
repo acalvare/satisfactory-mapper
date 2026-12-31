@@ -362,7 +362,11 @@ export function ModalSlotHost() {
   return (
     <>
       {inspect3DFactoryId !== null &&
-        (CustomFactory3DModal ? <CustomFactory3DModal /> : <FallbackFactory3DModal />)}
+        (CustomFactory3DModal ? (
+          <CustomFactory3DModal key={inspect3DFactoryId} />
+        ) : (
+          <FallbackFactory3DModal key={inspect3DFactoryId} />
+        ))}
       {patchReviewOpen &&
         (CustomPatchReviewModal ? <CustomPatchReviewModal /> : <FallbackPatchReviewModal />)}
       {alertDrawerOpen && RegisteredAlertCenter && <RegisteredAlertCenter />}
