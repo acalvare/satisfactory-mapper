@@ -1,5 +1,9 @@
+import { lazy } from 'react';
 import { registerView } from '../registry';
-import { RailSignalsView } from './RailSignalsView';
+
+const RailSignalsView = lazy(() =>
+  import('./RailSignalsView').then((m) => ({ default: m.RailSignalsView })),
+);
 
 registerView({
   id: 'signals',

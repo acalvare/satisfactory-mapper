@@ -16,10 +16,45 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.api import register_routes
 from app.config import SecretRedactingFilter, get_settings
 from app.runtime import get_runtime
+
+
+class SelectiveGZipMiddleware:
+    """Apply GZip compression while bypassing Server-Sent Events streams.
+
+    Starlette's GZipMiddleware buffers streaming chunks for compression, which
+    would stall `/api/events`. Bypassing `/api/events` keeps SSE instant while
+    compressing large JSON API payloads and static SPA bundles over the wire.
+    """
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        minimum_size: int = 1024,
+        compresslevel: int = 6,
+        excluded_prefixes: tuple[str, ...] = ("/api/events",),
+    ) -> None:
+        self.app = app
+        self.excluded_prefixes = excluded_prefixes
+        self.gzip_middleware = GZipMiddleware(
+            app,
+            minimum_size=minimum_size,
+            compresslevel=compresslevel,
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") == "http":
+            path = scope.get("path", "")
+            if any(path.startswith(prefix) for prefix in self.excluded_prefixes):
+                await self.app(scope, receive, send)
+                return
+        await self.gzip_middleware(scope, receive, send)
 
 
 @asynccontextmanager
@@ -47,6 +82,12 @@ def create_app() -> FastAPI:
             "3D factory deep-dive, rail optimizer, and surgical .sav patcher."
         ),
         lifespan=_lifespan,
+    )
+
+    app.add_middleware(
+        SelectiveGZipMiddleware,
+        minimum_size=1024,
+        excluded_prefixes=("/api/events",),
     )
 
     cors_origins = os.getenv(

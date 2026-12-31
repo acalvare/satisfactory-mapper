@@ -1,5 +1,9 @@
+import { lazy } from 'react';
 import { registerView } from '../registry';
-import { MacroLogisticsView } from './MacroLogisticsView';
+
+const MacroLogisticsView = lazy(() =>
+  import('./MacroLogisticsView').then((m) => ({ default: m.MacroLogisticsView })),
+);
 
 registerView({
   id: 'macro',

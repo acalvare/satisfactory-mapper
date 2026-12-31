@@ -1,10 +1,24 @@
+import { lazy } from 'react';
 import { registerView } from '../registry';
-import { BalanceSheetView } from './BalanceSheetView';
-import { HistoryDiffView } from './HistoryDiffView';
-import { PlanCompareView } from './PlanCompareView';
-import { PowerGridView } from './PowerGridView';
-import { ResourcesView } from './ResourcesView';
-import { SettingsView } from './SettingsView';
+
+const BalanceSheetView = lazy(() =>
+  import('./BalanceSheetView').then((m) => ({ default: m.BalanceSheetView })),
+);
+const PowerGridView = lazy(() =>
+  import('./PowerGridView').then((m) => ({ default: m.PowerGridView })),
+);
+const HistoryDiffView = lazy(() =>
+  import('./HistoryDiffView').then((m) => ({ default: m.HistoryDiffView })),
+);
+const ResourcesView = lazy(() =>
+  import('./ResourcesView').then((m) => ({ default: m.ResourcesView })),
+);
+const PlanCompareView = lazy(() =>
+  import('./PlanCompareView').then((m) => ({ default: m.PlanCompareView })),
+);
+const SettingsView = lazy(() =>
+  import('./SettingsView').then((m) => ({ default: m.SettingsView })),
+);
 
 registerView({
   id: 'balance',

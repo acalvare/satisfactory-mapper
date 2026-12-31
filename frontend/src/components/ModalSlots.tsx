@@ -1,4 +1,4 @@
-import { useEffect, useState, type ComponentType } from 'react';
+import { Suspense, useEffect, useState, type ComponentType } from 'react';
 import {
   AlertTriangle,
   Box,
@@ -350,6 +350,21 @@ function FallbackPatchReviewModal() {
   );
 }
 
+function ModalLoadingFallback({ label }: { label: string }) {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-6 backdrop-blur-sm"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="cad-panel flex items-center gap-3 rounded-lg px-5 py-4 shadow-2xl">
+        <div className="h-5 w-5 animate-spin rounded-full border-2 border-amber-500/30 border-t-amber-400" />
+        <span className="font-mono text-xs text-slate-200">Loading {label}...</span>
+      </div>
+    </div>
+  );
+}
+
 export function ModalSlotHost() {
   const inspect3DFactoryId = useAppStore((s) => s.inspect3DFactoryId);
   const patchReviewOpen = useAppStore((s) => s.patchReviewOpen);
@@ -361,15 +376,25 @@ export function ModalSlotHost() {
 
   return (
     <>
-      {inspect3DFactoryId !== null &&
-        (CustomFactory3DModal ? (
-          <CustomFactory3DModal key={inspect3DFactoryId} />
-        ) : (
-          <FallbackFactory3DModal key={inspect3DFactoryId} />
-        ))}
-      {patchReviewOpen &&
-        (CustomPatchReviewModal ? <CustomPatchReviewModal /> : <FallbackPatchReviewModal />)}
-      {alertDrawerOpen && RegisteredAlertCenter && <RegisteredAlertCenter />}
+      {inspect3DFactoryId !== null && (
+        <Suspense fallback={<ModalLoadingFallback label="3D Factory Inspector" />}>
+          {CustomFactory3DModal ? (
+            <CustomFactory3DModal key={inspect3DFactoryId} />
+          ) : (
+            <FallbackFactory3DModal key={inspect3DFactoryId} />
+          )}
+        </Suspense>
+      )}
+      {patchReviewOpen && (
+        <Suspense fallback={<ModalLoadingFallback label="Patch Review" />}>
+          {CustomPatchReviewModal ? <CustomPatchReviewModal /> : <FallbackPatchReviewModal />}
+        </Suspense>
+      )}
+      {alertDrawerOpen && RegisteredAlertCenter && (
+        <Suspense fallback={<ModalLoadingFallback label="Alert Center" />}>
+          <RegisteredAlertCenter />
+        </Suspense>
+      )}
     </>
   );
 }

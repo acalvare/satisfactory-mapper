@@ -21,6 +21,7 @@ import {
   KeyRound,
   Map as MapIcon,
   MapPin,
+  Menu,
   Package,
   Radio,
   RefreshCw,
@@ -132,6 +133,7 @@ export function Layout({ children }: { children: ReactNode }) {
   const setBalanceSearchQuery = useAppStore((s) => s.setBalanceSearchQuery);
 
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]);
   const [rescanning, setRescanning] = useState(false);
   const [apiKeyRequired, setApiKeyRequired] = useState(false);
@@ -234,13 +236,14 @@ export function Layout({ children }: { children: ReactNode }) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchOpen((prev) => !prev);
-      } else if (e.key === 'Escape' && searchOpen) {
-        setSearchOpen(false);
+      } else if (e.key === 'Escape') {
+        if (searchOpen) setSearchOpen(false);
+        if (mobileNavOpen) setMobileNavOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [searchOpen]);
+  }, [searchOpen, mobileNavOpen]);
 
   // Populate quick-search index when opened
   useEffect(() => {
@@ -465,10 +468,27 @@ export function Layout({ children }: { children: ReactNode }) {
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#080c12] text-slate-100">
       {/* Top Telemetry Bar */}
-      <header className="z-30 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[#1e2a3d] bg-[#0b1019] px-3">
-        {/* Left: Brand + Snapshot Selector + Freshness + SSE */}
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex items-center gap-2 pr-1">
+      <header className="z-30 flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-[#1e2a3d] bg-[#0b1019] px-2.5 py-1.5 md:h-12 md:flex-nowrap md:gap-3 md:px-3 md:py-0">
+        {/* Left: Mobile Nav Toggle + Brand + Snapshot Selector + Freshness + SSE */}
+        <div className="flex min-w-0 items-center gap-2 md:gap-2.5">
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen((prev) => !prev)}
+            className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded border border-[#243349] bg-[#0e141f] text-slate-300 hover:border-slate-500 hover:text-slate-100 md:hidden"
+            aria-label={mobileNavOpen ? 'Close navigation menu' : 'Open navigation menu'}
+            aria-expanded={mobileNavOpen}
+          >
+            {mobileNavOpen ? <X className="h-4 w-4" /> : <Menu className="h-4 w-4" />}
+            {(alertCounts.critical > 0 || alertCounts.warning > 0) && !mobileNavOpen && (
+              <span
+                className={`absolute -right-1 -top-1 h-2.5 w-2.5 rounded-full border border-[#0b1019] ${
+                  alertCounts.critical > 0 ? 'bg-rose-500' : 'bg-amber-400'
+                }`}
+              />
+            )}
+          </button>
+
+          <div className="flex shrink-0 items-center gap-2 pr-0.5 md:pr-1">
             <div className="flex h-7 w-7 items-center justify-center rounded border border-amber-500/45 bg-amber-500/15 font-mono text-xs font-bold text-amber-300">
               SM
             </div>
@@ -482,10 +502,10 @@ export function Layout({ children }: { children: ReactNode }) {
             </div>
           </div>
 
-          <div className="h-5 w-px bg-[#1e2a3d]" />
+          <div className="hidden h-5 w-px bg-[#1e2a3d] sm:block" />
 
           {/* Snapshot selector + Rescan */}
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <select
               aria-label="Active snapshot selector"
               value={activeSnapshot?.id ?? ''}
@@ -497,7 +517,7 @@ export function Layout({ children }: { children: ReactNode }) {
                   bumpDataVersion();
                 }
               }}
-              className="max-w-[190px] rounded border border-[#243349] bg-[#0e141f] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-400 focus:outline-none"
+              className="max-w-[135px] truncate rounded border border-[#243349] bg-[#0e141f] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-400 focus:outline-none sm:max-w-[190px]"
             >
               {snapshots.length === 0 ? (
                 <option value="">No snapshots ingested</option>
@@ -552,16 +572,40 @@ export function Layout({ children }: { children: ReactNode }) {
           </div>
         </div>
 
-        {/* Right: Quick Search, Hide Legacy, Staged Patches Pill, API Key */}
-        <div className="flex items-center gap-2">
+        {/* Right: Mobile Alerts, Quick Search, Hide Legacy, Staged Patches Pill, API Key */}
+        <div className="flex max-w-full items-center gap-1.5 overflow-x-auto pb-0.5 sm:gap-2 md:overflow-visible md:pb-0">
+          <button
+            type="button"
+            onClick={() => setAlertDrawerOpen(!alertDrawerOpen)}
+            className={`inline-flex shrink-0 items-center gap-1 rounded border px-2 py-1 font-mono text-[11px] transition md:hidden ${
+              alertDrawerOpen
+                ? 'border-rose-500/50 bg-rose-500/15 text-rose-200'
+                : alertCounts.critical > 0
+                  ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                  : alertCounts.warning > 0
+                    ? 'border-amber-500/35 bg-amber-500/15 text-amber-200'
+                    : 'border-[#243349] bg-[#0e141f] text-slate-400'
+            }`}
+            title="Open Alert Center"
+            aria-label="Open Alert Center"
+          >
+            <Bell className="h-3.5 w-3.5" />
+            {(alertCounts.critical > 0 || alertCounts.warning > 0) && (
+              <span className="cad-num text-[10px] font-semibold">
+                {alertCounts.critical > 0 ? alertCounts.critical : alertCounts.warning}
+              </span>
+            )}
+          </button>
+
           <button
             type="button"
             onClick={() => setSearchOpen(true)}
-            className="flex items-center gap-2 rounded border border-[#243349] bg-[#0e141f] px-2.5 py-1 text-xs text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
+            className="flex shrink-0 items-center gap-2 rounded border border-[#243349] bg-[#0e141f] px-2 py-1 text-xs text-slate-400 transition hover:border-slate-500 hover:text-slate-200 sm:px-2.5"
+            aria-label="Open quick search"
           >
             <Search className="h-3.5 w-3.5 text-slate-400" />
             <span className="hidden md:inline">Jump to factory, item, station, train...</span>
-            <kbd className="rounded border border-[#243349] bg-[#080c12] px-1 py-0.5 font-mono text-[10px] text-slate-400">
+            <kbd className="hidden rounded border border-[#243349] bg-[#080c12] px-1 py-0.5 font-mono text-[10px] text-slate-400 sm:inline">
               Ctrl+K
             </kbd>
           </button>
@@ -569,7 +613,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => setHideLegacy(!hideLegacy)}
-            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition sm:px-2.5 ${
               hideLegacy
                 ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
                 : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
@@ -584,7 +628,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={toggleShowRawStationNames}
-            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition sm:px-2.5 ${
               showRawStationNames
                 ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
                 : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
@@ -600,7 +644,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => setPatchReviewOpen(true)}
-            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition sm:px-2.5 ${
               stagedOperations.length > 0
                 ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.18)]'
                 : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:border-slate-500 hover:text-slate-200'
@@ -693,10 +737,11 @@ export function Layout({ children }: { children: ReactNode }) {
         </div>
       </header>
 
-      {/* Main Workspace Area: Compact Left Nav Rail + Active View Content */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Main Workspace Area: Docked Desktop Rail + Mobile Slide-Over Drawer + Active View */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Desktop Permanent Docked Navigation Rail (md+) */}
         <aside
-          className={`flex shrink-0 flex-col border-r border-[#1e2a3d] bg-[#0b1019] transition-[width] duration-150 ${
+          className={`hidden shrink-0 flex-col border-r border-[#1e2a3d] bg-[#0b1019] transition-[width] duration-150 md:flex ${
             railCollapsed ? 'w-14' : 'w-52'
           }`}
         >
@@ -790,6 +835,119 @@ export function Layout({ children }: { children: ReactNode }) {
           </div>
         </aside>
 
+        {/* Mobile Slide-Over Navigation Drawer (< md) */}
+        {mobileNavOpen && (
+          <div
+            className="fixed inset-0 z-40 flex md:hidden"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Mobile navigation menu"
+          >
+            <div
+              className="fixed inset-0 bg-black/70 backdrop-blur-[1px]"
+              onClick={() => setMobileNavOpen(false)}
+            />
+            <aside className="relative z-10 flex h-full w-64 max-w-[82vw] flex-col border-r border-[#1e2a3d] bg-[#0b1019] shadow-2xl">
+              <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#1e2a3d] px-3">
+                <div className="flex items-center gap-2">
+                  <div className="flex h-7 w-7 items-center justify-center rounded border border-amber-500/45 bg-amber-500/15 font-mono text-xs font-bold text-amber-300">
+                    SM
+                  </div>
+                  <div>
+                    <div className="font-mono text-xs font-semibold tracking-wider text-slate-100">
+                      SATISFACTORY MAPPER
+                    </div>
+                    <div className="font-mono text-[9px] tracking-widest text-slate-500">
+                      {sseLabel}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMobileNavOpen(false)}
+                  className="rounded border border-[#243349] p-1 text-slate-400 hover:border-slate-500 hover:text-slate-100"
+                  aria-label="Close navigation menu"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <nav className="flex-1 space-y-4 overflow-y-auto px-2.5 py-3">
+                {GROUP_ORDER.map((group) => {
+                  const items = viewsByGroup.get(group) ?? [];
+                  if (items.length === 0) return null;
+                  return (
+                    <div key={group} className="space-y-1">
+                      <div className="px-2 font-mono text-[9px] font-semibold uppercase tracking-widest text-slate-500">
+                        {GROUP_LABELS[group]}
+                      </div>
+                      {items.map((view) => {
+                        const Icon = getViewIcon(view);
+                        const isActive = activeView === view.id;
+                        return (
+                          <button
+                            key={view.id}
+                            type="button"
+                            onClick={() => {
+                              setActiveView(view.id as ViewId);
+                              setMobileNavOpen(false);
+                            }}
+                            className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2.5 text-xs transition ${
+                              isActive
+                                ? 'border border-amber-500/40 bg-amber-500/15 font-medium text-amber-200'
+                                : 'border border-transparent text-slate-300 hover:bg-slate-800/60 hover:text-slate-100'
+                            }`}
+                          >
+                            <Icon className="h-4 w-4 shrink-0" />
+                            <span className="truncate">{view.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })}
+              </nav>
+
+              <div className="space-y-2 border-t border-[#1e2a3d] p-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAlertDrawerOpen(true);
+                    setMobileNavOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between rounded-md border px-2.5 py-2.5 text-xs transition ${
+                    alertCounts.critical > 0
+                      ? 'border-rose-500/35 bg-rose-500/10 text-rose-200 hover:bg-rose-500/15'
+                      : alertCounts.warning > 0
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/15'
+                        : 'border-[#1e2a3d] bg-[#0e141f] text-slate-300 hover:bg-slate-800/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Bell className="h-4 w-4 shrink-0" />
+                    <span>Alert Center</span>
+                  </span>
+                  <span className="flex items-center gap-1 font-mono text-[10px]">
+                    {alertCounts.critical > 0 && (
+                      <span className="cad-num rounded bg-rose-500 px-1.5 py-0.5 font-semibold text-white">
+                        {alertCounts.critical}
+                      </span>
+                    )}
+                    {alertCounts.warning > 0 && (
+                      <span className="cad-num rounded bg-amber-400 px-1.5 py-0.5 font-semibold text-slate-950">
+                        {alertCounts.warning}
+                      </span>
+                    )}
+                    {alertCounts.critical === 0 && alertCounts.warning === 0 && (
+                      <span className="cad-num text-slate-500">0</span>
+                    )}
+                  </span>
+                </button>
+              </div>
+            </aside>
+          </div>
+        )}
+
         {/* Active View Viewport */}
         <main className="relative min-w-0 flex-1 overflow-auto bg-[#080c12]">
           {children}
@@ -799,7 +957,7 @@ export function Layout({ children }: { children: ReactNode }) {
       {/* Global Quick-Search Command Palette */}
       {searchOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-20 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 px-3 pt-12 backdrop-blur-[2px] sm:pt-20"
           onClick={(e) => {
             if (e.target === e.currentTarget) setSearchOpen(false);
           }}

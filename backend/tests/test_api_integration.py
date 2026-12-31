@@ -597,3 +597,20 @@ def test_terrain_map_upload_cache_bust_and_delete(integrated_env: IntegratedEnv)
 
     r_img_404 = client.get("/api/settings/terrain-map/image")
     assert r_img_404.status_code == 404
+
+
+def test_selective_gzip_compresses_api_and_bypasses_sse(
+    integrated_env: IntegratedEnv,
+) -> None:
+    client = integrated_env.client
+
+    r_map = client.get("/api/world/map", headers={"Accept-Encoding": "gzip"})
+    assert r_map.status_code == 200, r_map.text
+    assert r_map.headers.get("content-encoding") == "gzip"
+    WorldMapResponse.model_validate(r_map.json())
+
+    r_sse = client.get("/api/events?once=true", headers={"Accept-Encoding": "gzip"})
+    assert r_sse.status_code == 200, r_sse.text
+    assert "content-encoding" not in r_sse.headers
+    assert "text/event-stream" in r_sse.headers.get("content-type", "")
+    assert "event: heartbeat" in r_sse.text
