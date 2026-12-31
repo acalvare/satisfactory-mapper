@@ -1,0 +1,41 @@
+# Standalone local-dev Docker Compose configuration (zero-config, loopback only).
+# Usage:
+#   docker compose -f docker-compose.dev.yml up -d --build
+#   # or: ./scripts/docker-dev.sh -d
+#
+# Binds strictly to 127.0.0.1 on the host so it is never exposed on the LAN.
+# Also safe to compose as an override (-f docker-compose.yml -f docker-compose.dev.yml)
+# because ports and volumes use !override.
+services:
+  satisfactory-mapper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: satisfactory-mapper-dev
+    restart: "no"
+    security_opt: !override
+      - no-new-privileges:true
+    ports: !override
+      - "127.0.0.1:${MAPPER_PORT:-8000}:8000"
+    volumes: !override
+      # Hard OS-level read-only mount for save files (defaults to bundled local test saves)
+      - "${HOST_SAVE_DIR:-./data/test-saves}:/saves:ro"
+      # Isolated local dev SQLite DB, cache, and exports directory
+      - "./data/docker-dev:/data:rw"
+    environment:
+      SAVE_DIR: /saves
+      DATA_DIR: /data
+      PLAN_PATH: "${PLAN_PATH:-}"
+      POLL_INTERVAL_SEC: "${POLL_INTERVAL_SEC:-15}"
+      # Inside the container uvicorn binds 0.0.0.0 so Docker's 127.0.0.1 host port map can reach it.
+      BIND_HOST: "0.0.0.0"
+      BIND_PORT: "8000"
+      # Safe here ONLY because host port publishing is restricted to 127.0.0.1 above.
+      ALLOW_UNAUTHENTICATED_LOCAL_DEV: "true"
+      # If set, MAPPER_API_KEY is still enforced even when ALLOW_UNAUTHENTICATED_LOCAL_DEV=true.
+      MAPPER_API_KEY: "${MAPPER_API_KEY:-}"
+      SERVER_API_URL: "${SERVER_API_URL:-}"
+      SERVER_API_TOKEN: "${SERVER_API_TOKEN:-}"
+      SERVER_API_TOKEN_FILE: "${SERVER_API_TOKEN_FILE:-}"
+      SERVER_TLS_FINGERPRINT: "${SERVER_TLS_FINGERPRINT:-}"
+      SERVER_UDP_PORT: "${SERVER_UDP_PORT:-7777}"

@@ -2,6 +2,34 @@
 
 Self-hosted save analyzer, spatial world map, 3D factory viewer, rail loop optimizer, and surgical `.sav` patcher for **Satisfactory 1.2.6 (Build 588266)**.
 
+## Quickest Dev Test (Docker, Zero Config)
+
+Run the full production-built UI and FastAPI backend locally in Docker with zero configuration. [`docker-compose.dev.yml`](docker-compose.dev.yml) binds strictly to loopback (`127.0.0.1:8000`), mounts local test saves read-only (`./data/test-saves:/saves:ro`), stores dev state in `./data/docker-dev`, and enables `ALLOW_UNAUTHENTICATED_LOCAL_DEV=true` so all UI actions work immediately without setting an API key:
+
+```bash
+mkdir -p data/docker-dev
+docker compose -f docker-compose.dev.yml up -d --build
+# Or foreground with automatic directory setup:
+./scripts/docker-dev.sh
+```
+
+Open `http://localhost:8000` in your browser once the container is healthy (`docker ps`).
+
+Stop and remove the dev container:
+
+```bash
+docker compose -f docker-compose.dev.yml down
+```
+
+Optional: inspect live Unraid server saves strictly **read-only** (never mounted writable):
+
+```bash
+HOST_SAVE_DIR=/mnt/unraid/satisfactory/.config/Epic/FactoryGame/Saved/SaveGames/server \
+  docker compose -f docker-compose.dev.yml up -d
+```
+
+See [`.env.example`](.env.example) for optional overrides (`MAPPER_PORT`, `MAPPER_API_KEY`, `PLAN_PATH`, `SERVER_API_*`). Production [`docker-compose.yml`](docker-compose.yml) remains secure by default and requires `MAPPER_API_KEY` when bound to `0.0.0.0`.
+
 ## Features Overview
 
 - **Read-only `.sav` Parser & Watcher**: Parses UE5.3 / Satisfactory 1.2.6 saves (headers, compressed chunks, actors, properties, and components) from a read-only save directory, tracks snapshots in SQLite (`DATA_DIR/mapper.db`), and broadcasts live updates over Server-Sent Events (`/api/events`).
@@ -62,7 +90,8 @@ Use [`docker-compose.yml`](docker-compose.yml) or map the same volumes in Unraid
 | `DATA_DIR` | Yes | Writable app data directory (`/data`). |
 | `BIND_HOST` / `BIND_PORT` | No | Defaults to `0.0.0.0` / `8000` in Docker (`127.0.0.1` in `dev.sh`). |
 | `POLL_INTERVAL_SEC` | No | Save directory polling interval in seconds (default `15`). |
-| `MAPPER_API_KEY` | **Yes on LAN / `0.0.0.0`** | Required for all mutating API endpoints whenever `BIND_HOST` is non-loopback or when set. Clients send `Authorization: Bearer <key>` or `X-API-Key: <key>`. |
+| `MAPPER_API_KEY` | **Yes on LAN / `0.0.0.0`** | Required for all mutating API endpoints whenever `BIND_HOST` is non-loopback (unless `ALLOW_UNAUTHENTICATED_LOCAL_DEV=true`) or whenever explicitly set. Clients send `Authorization: Bearer <key>` or `X-API-Key: <key>`. |
+| `ALLOW_UNAUTHENTICATED_LOCAL_DEV` | No (default `false`) | Local loopback-only Docker dev escape hatch (`docker-compose.dev.yml`). Allows unauthenticated mutating requests when `BIND_HOST=0.0.0.0` inside a container published only to `127.0.0.1` and `MAPPER_API_KEY` is empty. If `MAPPER_API_KEY` is set, it is always enforced. Never enable when exposing ports on a LAN. |
 | `SERVER_API_URL` | Optional | Dedicated Server HTTPS endpoint (e.g., `https://192.168.1.50:7777`). Must use `https://`. |
 | `SERVER_API_TOKEN` | Optional | Vanilla Dedicated Server application token generated via `server.GenerateAPIToken` (never admin passwords). Redacted from logs and reprs. |
 | `SERVER_API_TOKEN_FILE` | Optional | Path to a mounted secret file containing the Dedicated Server application token (preferred over plaintext env vars when using Docker/Unraid secrets). |

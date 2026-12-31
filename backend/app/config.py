@@ -37,6 +37,18 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = _env_str(name)
+    if raw is None:
+        return default
+    lowered = raw.lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    return default
+
+
 def _env_path(name: str, default: Path | None = None) -> Path | None:
     raw = _env_str(name)
     if raw is None:
@@ -61,6 +73,7 @@ class Settings(BaseModel):
     bind_host: str = "127.0.0.1"
     bind_port: int = Field(default=8000, ge=1, le=65535)
     server_udp_port: int = Field(default=7777, ge=1, le=65535)
+    allow_unauthenticated_local_dev: bool = False
 
     @property
     def is_loopback_bind(self) -> bool:
@@ -69,7 +82,9 @@ class Settings(BaseModel):
     @property
     def requires_api_key(self) -> bool:
         """True when mutating endpoints must enforce MAPPER_API_KEY."""
-        return bool(self.mapper_api_key) or not self.is_loopback_bind
+        if self.mapper_api_key:
+            return True
+        return not self.allow_unauthenticated_local_dev and not self.is_loopback_bind
 
     @property
     def db_path(self) -> Path:
@@ -132,6 +147,7 @@ class Settings(BaseModel):
             "bind_host": self.bind_host,
             "bind_port": self.bind_port,
             "server_udp_port": self.server_udp_port,
+            "allow_unauthenticated_local_dev": self.allow_unauthenticated_local_dev,
         }
 
     def __repr__(self) -> str:
@@ -184,6 +200,7 @@ def load_settings() -> Settings:
         bind_host=_env_str("BIND_HOST", "127.0.0.1") or "127.0.0.1",
         bind_port=_env_int("BIND_PORT", 8000),
         server_udp_port=_env_int("SERVER_UDP_PORT", 7777),
+        allow_unauthenticated_local_dev=_env_bool("ALLOW_UNAUTHENTICATED_LOCAL_DEV", False),
     )
 
 

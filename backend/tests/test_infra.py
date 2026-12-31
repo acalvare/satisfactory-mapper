@@ -676,6 +676,56 @@ def test_auth_guard_loopback_and_api_key_enforcement() -> None:
     )
 
 
+def test_auth_guard_allow_unauthenticated_local_dev(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _build_app(settings: Settings) -> TestClient:
+        app = FastAPI()
+        dep = make_api_key_dependency(lambda: settings)
+
+        @app.post("/mutate", dependencies=[Depends(dep)])
+        def mutate() -> dict[str, str]:
+            return {"status": "ok"}
+
+        return TestClient(app)
+
+    # (a) BIND_HOST=0.0.0.0 with default allow_unauthenticated_local_dev=False still requires key (503)
+    monkeypatch.setenv("BIND_HOST", "0.0.0.0")
+    monkeypatch.delenv("MAPPER_API_KEY", raising=False)
+    monkeypatch.delenv("ALLOW_UNAUTHENTICATED_LOCAL_DEV", raising=False)
+    reset_settings_cache()
+    s_default = load_settings()
+    assert s_default.allow_unauthenticated_local_dev is False
+    assert s_default.requires_api_key is True
+    assert _build_app(s_default).post("/mutate").status_code == 503
+
+    # (b) BIND_HOST=0.0.0.0 with ALLOW_UNAUTHENTICATED_LOCAL_DEV=true and empty MAPPER_API_KEY allows requests
+    monkeypatch.setenv("ALLOW_UNAUTHENTICATED_LOCAL_DEV", "true")
+    reset_settings_cache()
+    s_dev = load_settings()
+    assert s_dev.allow_unauthenticated_local_dev is True
+    assert s_dev.requires_api_key is False
+    assert _build_app(s_dev).post("/mutate").status_code == 200
+
+    # (c) MAPPER_API_KEY set alongside ALLOW_UNAUTHENTICATED_LOCAL_DEV=true still enforces the key
+    monkeypatch.setenv("MAPPER_API_KEY", "dev-explicit-key")
+    reset_settings_cache()
+    s_dev_with_key = load_settings()
+    assert s_dev_with_key.allow_unauthenticated_local_dev is True
+    assert s_dev_with_key.requires_api_key is True
+    client_keyed = _build_app(s_dev_with_key)
+    assert client_keyed.post("/mutate").status_code == 401
+    assert client_keyed.post("/mutate", headers={"X-API-Key": "wrong"}).status_code == 401
+    assert (
+        client_keyed.post("/mutate", headers={"Authorization": "Bearer dev-explicit-key"}).status_code
+        == 200
+    )
+    assert (
+        client_keyed.post("/mutate", headers={"X-API-Key": "dev-explicit-key"}).status_code == 200
+    )
+    reset_settings_cache()
+
+
 # ---------------------------------------------------------------------------
 # 7. Mocked Dedicated Server HTTPS API + TLS Pinning + UDP Query Tests
 # ---------------------------------------------------------------------------
