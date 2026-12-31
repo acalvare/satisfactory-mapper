@@ -36,7 +36,3 @@ export function getRegisteredViews(): ViewDefinition[] {
 export function getViewById(id: ViewId): ViewDefinition | undefined {
   return registry.get(id);
 }
-
-// Auto-discover any feature view registration files (*.register.ts / *.register.tsx)
-// so Wave 1 and Wave 2 workers register their views without touching App.tsx or registry.ts.
-import.meta.glob('./**/*.register.{ts,tsx}', { eager: true });

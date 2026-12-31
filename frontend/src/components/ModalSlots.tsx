@@ -20,43 +20,8 @@ export function registerModalSlot(name: ModalSlotName, component: ComponentType)
   manualSlots.set(name, component);
 }
 
-// Auto-discover Wave 2 modal components without modifying App.tsx.
-type ComponentModule = {
-  default?: ComponentType;
-  Factory3DModal?: ComponentType;
-  PatchReviewModal?: ComponentType;
-};
-
-const discovered3DModules = import.meta.glob<ComponentModule>(
-  '../views/**/Factory3DModal.tsx',
-  { eager: true },
-);
-const discoveredPatchModules = import.meta.glob<ComponentModule>(
-  '../views/**/PatchReviewModal.tsx',
-  { eager: true },
-);
-
-function pickDiscoveredComponent(
-  modules: Record<string, ComponentModule>,
-  namedExport: 'Factory3DModal' | 'PatchReviewModal',
-): ComponentType | null {
-  for (const mod of Object.values(modules)) {
-    const candidate = mod.default ?? mod[namedExport];
-    if (candidate) return candidate;
-  }
-  return null;
-}
-
 export function getModalSlotComponent(name: ModalSlotName): ComponentType | null {
-  const registered = manualSlots.get(name);
-  if (registered) return registered;
-  if (name === 'factory3d') {
-    return pickDiscoveredComponent(discovered3DModules, 'Factory3DModal');
-  }
-  if (name === 'patchReview') {
-    return pickDiscoveredComponent(discoveredPatchModules, 'PatchReviewModal');
-  }
-  return null;
+  return manualSlots.get(name) ?? null;
 }
 
 function FallbackFactory3DModal() {
