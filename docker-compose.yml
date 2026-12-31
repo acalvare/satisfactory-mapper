@@ -23,6 +23,8 @@ services:
       BIND_PORT: "8000"
       # Required when bound to 0.0.0.0 / LAN for all mutating endpoints
       MAPPER_API_KEY: "${MAPPER_API_KEY:-}"
+      # Keep false by default; only set true for isolated loopback-only local dev
+      ALLOW_UNAUTHENTICATED_LOCAL_DEV: "${ALLOW_UNAUTHENTICATED_LOCAL_DEV:-false}"
       # Optional vanilla Dedicated Server HTTPS API (application token from server.GenerateAPIToken)
       SERVER_API_URL: "${SERVER_API_URL:-}"
       SERVER_API_TOKEN: "${SERVER_API_TOKEN:-}"

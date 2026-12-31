@@ -5,9 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 
 from app.analysis.balance import get_item_locations as resolve_item_locations
 from app.analysis.diff import compute_history_diff, get_history_trends
+from app.analysis.triage import build_triage, render_triage_markdown
 from app.infra.auth import require_api_key
 from app.runtime import get_runtime
 from app.schemas import (
@@ -25,6 +27,7 @@ from app.schemas import (
     RailDiagnosticsResponse,
     ResourcesAuditResponse,
     SnapshotSummary,
+    TriageResponse,
 )
 
 router = APIRouter(prefix="/api", tags=["observability"])
@@ -177,3 +180,43 @@ async def mute_alert(fingerprint: str, body: AlertMuteRequest) -> AlertMuteRespo
 async def get_plan_compare() -> PlanCompareResponse:
     rt = get_runtime()
     return rt.get_plan_compare()
+
+
+def _compute_triage(*, hide_legacy: bool, include_muted: bool) -> TriageResponse:
+    rt = get_runtime()
+    alerts_res = rt.get_alerts(hide_legacy=hide_legacy, include_muted=include_muted)
+    if rt.world is None:
+        return build_triage(
+            alerts_res,
+            hide_legacy=hide_legacy,
+            include_muted=include_muted,
+        )
+    return build_triage(
+        alerts_res,
+        factories_res=rt.get_factories(hide_legacy=False),
+        trains_res=rt.get_trains(),
+        balance_res=rt.get_balance(hide_legacy=hide_legacy),
+        macro_graph=rt.get_macro_graph(hide_legacy=hide_legacy),
+        power_res=rt.get_power(),
+        plan_compare=rt.get_plan_compare(),
+        hide_legacy=hide_legacy,
+        include_muted=include_muted,
+    )
+
+
+@router.get("/triage", response_model=TriageResponse)
+async def get_triage(
+    hide_legacy: bool = Query(default=True),
+    include_muted: bool = Query(default=False),
+) -> TriageResponse:
+    return _compute_triage(hide_legacy=hide_legacy, include_muted=include_muted)
+
+
+@router.get("/triage/markdown", response_class=PlainTextResponse)
+async def get_triage_markdown(
+    hide_legacy: bool = Query(default=True),
+    include_muted: bool = Query(default=False),
+) -> PlainTextResponse:
+    triage = _compute_triage(hide_legacy=hide_legacy, include_muted=include_muted)
+    md = render_triage_markdown(triage)
+    return PlainTextResponse(content=md, media_type="text/markdown; charset=utf-8")

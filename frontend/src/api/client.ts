@@ -126,6 +126,12 @@ export type AlertItem = Schemas['AlertItem'];
 export type AlertListResponse = Schemas['AlertListResponse'];
 export type AlertMuteRequest = Schemas['AlertMuteRequest'];
 export type AlertMuteResponse = Schemas['AlertMuteResponse'];
+
+export type TriageDownstreamImpact = Schemas['TriageDownstreamImpact'];
+export type TriageIncident = Schemas['TriageIncident'];
+export type TriageBucket = TriageIncident['bucket'];
+export type TriageSummary = Schemas['TriageSummary'];
+export type TriageResponse = Schemas['TriageResponse'];
 export type PlanCompareResponse = Schemas['PlanCompareResponse'];
 export type EventPayload = Schemas['EventPayload'];
 export type CatalogUploadResponse = Schemas['CatalogUploadResponse'];
@@ -250,6 +256,49 @@ async function requestJson<T>(path: string, opts: RequestOptions = {}): Promise<
   }
 
   return parsed as T;
+}
+
+async function requestText(
+  path: string,
+  opts: { method?: 'GET' | 'POST'; signal?: AbortSignal; accept?: string } = {},
+): Promise<string> {
+  const { method = 'GET', signal, accept = 'text/markdown, text/plain;q=0.9' } = opts;
+  const headers: Record<string, string> = {
+    Accept: accept,
+  };
+
+  const apiKey = getStoredApiKey();
+  if (apiKey) {
+    headers['X-API-Key'] = apiKey;
+  }
+
+  const res = await fetch(path, {
+    method,
+    headers,
+    signal,
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { detail?: unknown };
+        if (parsed && typeof parsed === 'object' && typeof parsed.detail === 'string') {
+          detail = parsed.detail;
+        } else if (text.trim().length > 0) {
+          detail = text.trim();
+        }
+      } catch {
+        if (text.trim().length > 0) {
+          detail = text.trim();
+        }
+      }
+    }
+    throw new ApiError(res.status, detail, text);
+  }
+
+  return text;
 }
 
 function makeFileFormData(file: File): FormData {
@@ -427,6 +476,16 @@ export const api = {
     params?: { hide_legacy?: boolean; include_muted?: boolean },
     signal?: AbortSignal,
   ) => requestJson<AlertListResponse>(`/api/alerts${buildQuery(params)}`, { signal }),
+
+  getTriage: (
+    params?: { hide_legacy?: boolean; include_muted?: boolean },
+    signal?: AbortSignal,
+  ) => requestJson<TriageResponse>(`/api/triage${buildQuery(params)}`, { signal }),
+
+  getTriageMarkdown: (
+    params?: { hide_legacy?: boolean; include_muted?: boolean },
+    signal?: AbortSignal,
+  ) => requestText(`/api/triage/markdown${buildQuery(params)}`, { signal }),
 
   muteAlert: (fingerprint: string, body: AlertMuteRequest, signal?: AbortSignal) =>
     requestJson<AlertMuteResponse>(

@@ -1,0 +1,753 @@
+"""Unit tests for Antigravity stdio MCP server and zero-dependency mapper CLI.
+
+All HTTP calls are mocked via unittest.mock (zero live network access).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import io
+import json
+import urllib.error
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MCP_SERVER_PATH = REPO_ROOT / "integrations" / "antigravity" / "mcp_server.py"
+CLI_PATH = REPO_ROOT / "scripts" / "mapper_cli.py"
+SKILL_PATH = REPO_ROOT / "integrations" / "antigravity" / "satisfactory-mapper-skill" / "SKILL.md"
+
+
+def _load_module(name: str, path: Path) -> Any:
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+mcp_server = _load_module("satisfactory_mapper_mcp_server", MCP_SERVER_PATH)
+mapper_cli = _load_module("satisfactory_mapper_cli", CLI_PATH)
+
+
+class _FakeHTTPResponse:
+    """Minimal context-manager stand-in for urllib.request.urlopen responses."""
+
+    def __init__(self, body: str | dict[str, Any], status: int = 200) -> None:
+        if isinstance(body, str):
+            self._bytes = body.encode("utf-8")
+        else:
+            self._bytes = json.dumps(body).encode("utf-8")
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._bytes
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+
+class _MockRouter:
+    """Routes mocked urllib.request.Request objects and records every call."""
+
+    def __init__(self, routes: dict[tuple[str, str], Any]) -> None:
+        self.routes = routes
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, req: Any, timeout: float = 30.0) -> _FakeHTTPResponse:
+        method = req.get_method()
+        full_url = req.full_url
+        body_raw = req.data.decode("utf-8") if req.data else None
+        headers = {k.lower(): v for k, v in req.header_items()}
+        self.calls.append(
+            {
+                "method": method,
+                "url": full_url,
+                "headers": headers,
+                "body": json.loads(body_raw) if body_raw else None,
+            }
+        )
+        # Match full URL suffix after host (path + query) first, then path only
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(full_url)
+        path_with_query = f"{parts.path}?{parts.query}" if parts.query else parts.path
+        if (method, path_with_query) in self.routes:
+            result = self.routes[(method, path_with_query)]
+        elif (method, parts.path) in self.routes:
+            result = self.routes[(method, parts.path)]
+        else:
+            raise AssertionError(f"Unexpected mocked HTTP request: {method} {path_with_query}")
+
+        if isinstance(result, Exception):
+            raise result
+        return _FakeHTTPResponse(result)
+
+
+EXPECTED_TOOL_NAMES = {
+    "get_triage_summary",
+    "list_factories",
+    "inspect_factory",
+    "list_trains",
+    "inspect_train",
+    "optimize_train_loop",
+    "get_item_balance",
+    "get_power_grid",
+    "get_plan_comparison",
+    "preview_patch",
+}
+
+
+# ---------------------------------------------------------------------------
+# MCP Server Protocol & Tool Tests
+# ---------------------------------------------------------------------------
+
+
+def test_mcp_initialize_ping_and_notification() -> None:
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
+
+    init_resp = mcp_server.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        },
+        client,
+    )
+    assert init_resp is not None
+    assert init_resp["id"] == 1
+    assert init_resp["result"]["protocolVersion"] == "2024-11-05"
+    assert "tools" in init_resp["result"]["capabilities"]
+    assert init_resp["result"]["serverInfo"]["name"] == "satisfactory-mapper"
+
+    notif_resp = mcp_server.handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        client,
+    )
+    assert notif_resp is None
+
+    ping_resp = mcp_server.handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        client,
+    )
+    assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
+
+
+def test_mcp_tools_list_exposes_exact_10_read_only_tools() -> None:
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
+    resp = mcp_server.handle_jsonrpc_message(
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+        client,
+    )
+    assert resp is not None
+    tools = resp["result"]["tools"]
+    assert len(tools) == 10
+    names = {t["name"] for t in tools}
+    assert names == EXPECTED_TOOL_NAMES
+    for tool in tools:
+        assert tool["inputSchema"]["type"] == "object"
+        # Guardrail: no export/upload/load mutation tools exposed
+        assert "export" not in tool["name"]
+        assert "upload" not in tool["name"]
+
+
+def test_mcp_call_get_triage_summary_markdown_and_json() -> None:
+    md_text = "# Satisfactory Triage\n\n- Rank 1 (score 85): Starving Aluminum Ingots\n"
+    json_triage = {
+        "snapshot_id": 7,
+        "save_hash": "abc123",
+        "hide_legacy": False,
+        "include_muted": True,
+        "summary": {
+            "raw_alert_count": 20,
+            "action_required_count": 4,
+            "collapsed_downstream_count": 6,
+            "expected_backpressure_count": 7,
+            "advisory_count": 3,
+        },
+        "top_fixes": [],
+        "expected_backpressure": [],
+        "advisory": [],
+    }
+    router = _MockRouter(
+        {
+            ("GET", "/api/triage/markdown?hide_legacy=true&include_muted=false"): md_text,
+            ("GET", "/api/triage?hide_legacy=false&include_muted=true"): json_triage,
+        }
+    )
+    client = mcp_server.MapperHttpClient(
+        base_url="http://mock.local:8000",
+        api_key="secret-key",
+    )
+
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=router):
+        resp_md = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "get_triage_summary", "arguments": {}},
+            },
+            client,
+        )
+        assert resp_md is not None
+        assert resp_md["result"]["isError"] is False
+        assert "Starving Aluminum Ingots" in resp_md["result"]["content"][0]["text"]
+        assert router.calls[0]["headers"].get("x-api-key") == "secret-key"
+
+        resp_json = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_triage_summary",
+                    "arguments": {
+                        "format": "json",
+                        "hide_legacy": False,
+                        "include_muted": True,
+                    },
+                },
+            },
+            client,
+        )
+        assert resp_json is not None
+        assert resp_json["result"]["isError"] is False
+        parsed = json.loads(resp_json["result"]["content"][0]["text"])
+        assert parsed["summary"]["action_required_count"] == 4
+
+
+def test_mcp_call_inspect_factory_resolves_substring() -> None:
+    router = _MockRouter(
+        {
+            ("GET", "/api/factories?hide_legacy=false"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "hide_legacy": False,
+                "factories": [
+                    {"factory_id": "fac-rubber-plastic", "name": "Rubber & Plastic"},
+                    {"factory_id": "fac-hmf", "name": "Heavy Modular Frame"},
+                ],
+            },
+            ("GET", "/api/factories/fac-rubber-plastic"): {
+                "factory_id": "fac-rubber-plastic",
+                "name": "Rubber & Plastic",
+                "health_status": "healthy",
+                "machine_count": 159,
+                "active_machines": 150,
+                "avg_efficiency": 0.94,
+                "power_mw": 4200.0,
+                "centroid_m": {"x": 100.0, "y": -200.0, "z": 10.0},
+                "extractors": [
+                    {
+                        "actor_id": "ext-1",
+                        "building_class": "Build_OilPump_C",
+                        "building_name": "Oil Extractor",
+                        "resource_name": "Crude Oil",
+                        "purity": "pure",
+                        "rate_per_min": 600.0,
+                    }
+                ],
+                "attached_stations": [],
+                "outputs": [],
+                "inputs": [],
+                "machines": [],
+                "alerts": [],
+            },
+        }
+    )
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
+
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=router):
+        resp = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect_factory",
+                    "arguments": {"factory_id_or_query": "rubber"},
+                },
+            },
+            client,
+        )
+    assert resp is not None
+    assert resp["result"]["isError"] is False
+    payload = json.loads(resp["result"]["content"][0]["text"])
+    assert payload["factory_id"] == "fac-rubber-plastic"
+    assert len(payload["extractors"]) == 1
+    assert payload["extractors"][0]["resource_name"] == "Crude Oil"
+
+
+def test_mcp_call_preview_patch_is_read_only_preview() -> None:
+    preview_resp = {
+        "source_snapshot_id": 5,
+        "source_save_hash": "hash5",
+        "latest_snapshot_id": 5,
+        "snapshot_drifted": False,
+        "can_export": True,
+        "blocking_errors": [],
+        "warnings": ["Train currently moving; verify timetable locally."],
+        "diffs": [
+            {
+                "target_type": "train",
+                "target_id": "tr-1",
+                "target_name": "Rubber Express",
+                "field": "name",
+                "before": "Rubber Express",
+                "after": "Rubber & Plastic Express",
+            }
+        ],
+    }
+    router = _MockRouter({("POST", "/api/patch/preview"): preview_resp})
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
+
+    ops = [{"op": "rename_train", "train_id": "tr-1", "new_name": "Rubber & Plastic Express"}]
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=router):
+        resp = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "preview_patch",
+                    "arguments": {
+                        "source_snapshot_id": 5,
+                        "operations": ops,
+                        "allow_docked_override": False,
+                    },
+                },
+            },
+            client,
+        )
+    assert resp is not None
+    assert resp["result"]["isError"] is False
+    assert len(router.calls) == 1
+    assert router.calls[0]["method"] == "POST"
+    assert router.calls[0]["url"].endswith("/api/patch/preview")
+    assert router.calls[0]["body"] == {
+        "source_snapshot_id": 5,
+        "operations": ops,
+        "allow_docked_override": False,
+    }
+    parsed = json.loads(resp["result"]["content"][0]["text"])
+    assert parsed["can_export"] is True
+    assert len(parsed["diffs"]) == 1
+
+
+def test_mcp_unknown_tool_and_unreachable_server_errors() -> None:
+    client = mcp_server.MapperHttpClient(base_url="http://unreachable.local:9999")
+
+    # Unknown tool returns JSON-RPC -32602 error
+    unknown_resp = mcp_server.handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {"name": "export_patch_live", "arguments": {}},
+        },
+        client,
+    )
+    assert unknown_resp is not None
+    assert "error" in unknown_resp
+    assert unknown_resp["error"]["code"] == -32602
+    assert "Unknown tool" in unknown_resp["error"]["message"]
+
+    # Unreachable Satisfactory Mapper returns clean MCP tool isError=True result
+    with patch.object(
+        mcp_server.urllib.request,
+        "urlopen",
+        side_effect=urllib.error.URLError("Connection refused"),
+    ):
+        conn_resp = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "get_power_grid", "arguments": {}},
+            },
+            client,
+        )
+    assert conn_resp is not None
+    assert conn_resp["result"]["isError"] is True
+    assert "unreachable" in conn_resp["result"]["content"][0]["text"].lower()
+
+
+def test_mcp_stdio_roundtrip_stream() -> None:
+    stdin = io.StringIO(
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+        + json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}) + "\n"
+    )
+    stdout = io.StringIO()
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
+    mcp_server.run_stdio_server(stdin=stdin, stdout=stdout, client=client)
+
+    lines = [ln for ln in stdout.getvalue().splitlines() if ln.strip()]
+    assert len(lines) == 2  # notification emits no line
+    first = json.loads(lines[0])
+    second = json.loads(lines[1])
+    assert first["id"] == 1
+    assert first["result"]["serverInfo"]["name"] == "satisfactory-mapper"
+    assert second["id"] == 2
+    assert len(second["result"]["tools"]) == 10
+
+
+# ---------------------------------------------------------------------------
+# Zero-Dependency CLI Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cli_triage_markdown_and_json(capsys: pytest.CaptureFixture[str]) -> None:
+    router = _MockRouter(
+        {
+            ("GET", "/api/triage/markdown?hide_legacy=true&include_muted=false"): (
+                "# Triage Brief\n1. Fix power fuel supply"
+            ),
+            ("GET", "/api/triage?hide_legacy=false&include_muted=true"): {
+                "snapshot_id": 2,
+                "summary": {"raw_alert_count": 12, "action_required_count": 3},
+                "top_fixes": [],
+            },
+        }
+    )
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        rc1 = mapper_cli.run_cli(["triage", "--format", "md"], client=client)
+        out1 = capsys.readouterr().out
+        assert rc1 == 0
+        assert "Fix power fuel supply" in out1
+
+        rc2 = mapper_cli.run_cli(
+            ["triage", "--format", "json", "--include-legacy", "--include-muted"],
+            client=client,
+        )
+        out2 = capsys.readouterr().out
+        assert rc2 == 0
+        parsed = json.loads(out2)
+        assert parsed["summary"]["action_required_count"] == 3
+
+
+def test_cli_balance_deficits_only_and_single_item_locations(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    balance_payload = {
+        "snapshot_id": 3,
+        "save_hash": "h3",
+        "hide_legacy": True,
+        "items": [
+            {
+                "item_class": "Desc_AluminumIngot_C",
+                "display_name": "Aluminum Ingot",
+                "unit": "items/min",
+                "live_prod": 480.0,
+                "live_cons": 600.0,
+                "net_live": -120.0,
+                "net_max": -120.0,
+                "stored_total": 350.0,
+                "status": "deficit",
+            },
+            {
+                "item_class": "Desc_IronPlate_C",
+                "display_name": "Iron Plate",
+                "unit": "items/min",
+                "live_prod": 500.0,
+                "live_cons": 200.0,
+                "net_live": 300.0,
+                "net_max": 300.0,
+                "stored_total": 1200.0,
+                "status": "surplus",
+            },
+        ],
+    }
+    locations_payload = {
+        "snapshot_id": 3,
+        "item_class": "Desc_AluminumIngot_C",
+        "display_name": "Aluminum Ingot",
+        "locations": [
+            {
+                "kind": "producer",
+                "entity_id": "fac-alum",
+                "label": "Aluminum Smelters",
+                "factory_name": "Aluminum Ingot",
+                "rate_per_min": 480.0,
+                "stored_units": 200.0,
+                "unit": "items",
+            }
+        ],
+    }
+    router = _MockRouter(
+        {
+            ("GET", "/api/balance?hide_legacy=true"): balance_payload,
+            ("GET", "/api/balance/Desc_AluminumIngot_C/locations?hide_legacy=true"): locations_payload,
+        }
+    )
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        rc1 = mapper_cli.run_cli(["balance", "--deficits-only"], client=client)
+        out1 = capsys.readouterr().out
+        assert rc1 == 0
+        assert "Aluminum Ingot" in out1
+        assert "Iron Plate" not in out1
+
+        rc2 = mapper_cli.run_cli(["balance", "--item", "aluminum"], client=client)
+        out2 = capsys.readouterr().out
+        assert rc2 == 0
+        assert "Locations for Aluminum Ingot (1)" in out2
+        assert "Aluminum Smelters" in out2
+
+
+def test_cli_factory_summary_includes_extractors_terminal_and_flows(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    router = _MockRouter(
+        {
+            ("GET", "/api/factories?hide_legacy=false"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "hide_legacy": False,
+                "factories": [
+                    {"factory_id": "fac-rubber-plastic", "name": "Rubber & Plastic"},
+                ],
+            },
+            ("GET", "/api/factories/fac-rubber-plastic"): {
+                "factory_id": "fac-rubber-plastic",
+                "name": "Rubber & Plastic",
+                "health_status": "healthy",
+                "machine_count": 159,
+                "active_machines": 155,
+                "avg_efficiency": 0.96,
+                "power_mw": 4100.0,
+                "centroid_m": {"x": 120.0, "y": -50.0, "z": 12.0},
+                "outputs": [
+                    {
+                        "item_class": "Desc_Rubber_C",
+                        "display_name": "Rubber",
+                        "rate_per_min": 900.0,
+                        "max_rate_per_min": 900.0,
+                        "unit": "items/min",
+                    }
+                ],
+                "inputs": [
+                    {
+                        "item_class": "Desc_LiquidOil_C",
+                        "display_name": "Crude Oil",
+                        "rate_per_min": 600.0,
+                        "max_rate_per_min": 600.0,
+                        "unit": "m3/min",
+                    }
+                ],
+                "extractors": [
+                    {
+                        "actor_id": "ext-oil-1",
+                        "building_class": "Build_OilPump_C",
+                        "building_name": "Oil Extractor",
+                        "resource_name": "Crude Oil",
+                        "purity": "pure",
+                        "clock_pct": 250.0,
+                        "health_status": "healthy",
+                        "rate_per_min": 600.0,
+                        "rate_inferred": False,
+                        "shared_factory_count": 1,
+                        "distance_m": 140.0,
+                    }
+                ],
+                "attached_stations": [
+                    {
+                        "station_id": "st-rp-out",
+                        "raw_name": "OUT: Rubber, Plastic x2",
+                        "concise_label": "OUT: Rubber, Plastic x2",
+                        "physical_direction": "export",
+                        "direction_mismatch": False,
+                        "bay_strip": [
+                            {
+                                "bay_index": 0,
+                                "kind": "freight",
+                                "mode": "load",
+                                "item_name": "Rubber",
+                                "fill_pct": 85.0,
+                            }
+                        ],
+                        "visiting_trains": [{"train_id": "tr-1", "train_name": "Rubber Train"}],
+                    }
+                ],
+                "machines": [
+                    {
+                        "actor_id": "m-1",
+                        "building_name": "Refinery",
+                        "recipe_name": "Recycled Rubber",
+                        "health_status": "healthy",
+                    }
+                ],
+                "alerts": [],
+            },
+        }
+    )
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        rc = mapper_cli.run_cli(["factory", "rubber"], client=client)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Rubber & Plastic (fac-rubber-plastic)" in out
+    assert "Oil Extractor (Crude Oil, pure)" in out
+    assert "OUT: Rubber, Plastic x2 (export)" in out
+    assert "OUT Rubber: 900.0" in out
+
+
+def test_cli_preview_patch_reads_ops_file(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ops_file = tmp_path / "ops.json"
+    ops_file.write_text(
+        json.dumps(
+            {
+                "source_snapshot_id": 9,
+                "operations": [
+                    {
+                        "op": "set_self_driving",
+                        "train_id": "tr-alum",
+                        "enabled": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    router = _MockRouter(
+        {
+            ("POST", "/api/patch/preview"): {
+                "source_snapshot_id": 9,
+                "source_save_hash": "h9",
+                "latest_snapshot_id": 9,
+                "snapshot_drifted": False,
+                "can_export": True,
+                "blocking_errors": [],
+                "warnings": [],
+                "diffs": [
+                    {
+                        "target_type": "train",
+                        "target_id": "tr-alum",
+                        "target_name": "Aluminum Loop",
+                        "field": "self_driving_enabled",
+                        "before": False,
+                        "after": True,
+                    }
+                ],
+                "is_edited_save_notice": "SaveDataHash unmodified.",
+            }
+        }
+    )
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        rc = mapper_cli.run_cli(["preview-patch", str(ops_file)], client=client)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "Patch Preview (READ-ONLY): can_export=True" in out
+    assert "Aluminum Loop" in out
+    assert "False -> True" in out
+    assert router.calls[0]["url"].endswith("/api/patch/preview")
+
+
+def test_cli_power_plan_compare_and_optimize_train(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    router = _MockRouter(
+        {
+            ("GET", "/api/power"): {
+                "snapshot_id": 4,
+                "total_capacity_mw": 25000.0,
+                "total_production_mw": 24000.0,
+                "total_consumption_mw": 18000.0,
+                "total_max_consumption_mw": 21000.0,
+                "total_battery_stored_mwh": 1000.0,
+                "total_battery_capacity_mwh": 1000.0,
+                "circuits": [
+                    {
+                        "circuit_id": 1,
+                        "capacity_mw": 25000.0,
+                        "consumption_mw": 18000.0,
+                        "headroom_mw": 7000.0,
+                        "utilization_pct": 72.0,
+                        "deficit_inferred": False,
+                        "inferred": True,
+                    }
+                ],
+            },
+            ("GET", "/api/plan/compare"): {
+                "snapshot_id": 4,
+                "plan_loaded": True,
+                "plan_name": "Phase 4 Mega Plan",
+                "phase": 4,
+                "tolerance_pct": 5.0,
+                "summary": {"factories_on_target": 5, "factories_under_producing": 2},
+                "global_targets": [],
+                "factories": [],
+                "trains": [],
+                "stations": [],
+            },
+            ("POST", "/api/trains/tr-1/optimize-loop"): {
+                "train_id": "tr-1",
+                "mode": "car_simulated",
+                "algorithm_used": "held_karp_exact",
+                "feasible": True,
+                "current_order": [0, 1, 2],
+                "optimized_order": [0, 2, 1],
+                "current_distance_m": 4500.0,
+                "optimized_distance_m": 3800.0,
+                "distance_saved_m": 700.0,
+                "current_loop_min": 6.5,
+                "optimized_loop_min": 5.4,
+                "time_saved_min": 1.1,
+                "proposed_stops": [],
+                "car_simulation_trace": [],
+            },
+        }
+    )
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        assert mapper_cli.run_cli(["power"], client=client) == 0
+        assert "25000.0 MW" in capsys.readouterr().out
+
+        assert mapper_cli.run_cli(["plan-compare"], client=client) == 0
+        assert "Phase 4 Mega Plan" in capsys.readouterr().out
+
+        assert mapper_cli.run_cli(["optimize-train", "tr-1", "--mode", "car_simulated"], client=client) == 0
+        opt_out = capsys.readouterr().out
+        assert "saved 700 m" in opt_out
+        assert "saved 1.10 min" in opt_out
+
+
+def test_skill_frontmatter_and_zero_em_dashes() -> None:
+    """Verify Antigravity SKILL.md frontmatter and zero U+2014 across owned files."""
+    skill_text = SKILL_PATH.read_text(encoding="utf-8")
+    assert skill_text.startswith("---\n")
+    assert "name: satisfactory-mapper" in skill_text
+    assert "description:" in skill_text
+
+    owned_files = [
+        MCP_SERVER_PATH,
+        CLI_PATH,
+        SKILL_PATH,
+        REPO_ROOT / "scripts" / "install_antigravity_skill.sh",
+        REPO_ROOT / ".github" / "workflows" / "docker.yml",
+        REPO_ROOT / "docker-compose.yml",
+        REPO_ROOT / "README.md",
+        Path(__file__),
+    ]
+    for fpath in owned_files:
+        text = fpath.read_text(encoding="utf-8")
+        assert "\u2014" not in text, f"Em-dash found in {fpath}"

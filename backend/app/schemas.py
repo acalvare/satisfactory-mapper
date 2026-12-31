@@ -1505,3 +1505,52 @@ class PlanCompareResponse(BaseModel):
     trains: list[PlanTrainComparison] = Field(default_factory=list)
     stations: list[PlanStationComparison] = Field(default_factory=list)
     summary: dict[str, int] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Actionable Triage & Root-Cause Collapse
+# ---------------------------------------------------------------------------
+
+
+TriageBucket = Literal["action_required", "expected_backpressure", "advisory"]
+
+
+class TriageDownstreamImpact(BaseModel):
+    fingerprint: str
+    title: str
+    code: str
+    severity: Literal["critical", "warning", "info"]
+    entity_id: str | None = None
+    entity_name: str | None = None
+    missing_item: str | None = None
+    detail: str = ""
+
+
+class TriageIncident(BaseModel):
+    rank: int
+    bucket: TriageBucket
+    priority_score: int = Field(..., ge=0, le=100)
+    score_reasons: list[str] = Field(default_factory=list)
+    alert: AlertItem
+    downstream_count: int = 0
+    downstream_impacts: list[TriageDownstreamImpact] = Field(default_factory=list)
+    root_cause_summary: str = ""
+
+
+class TriageSummary(BaseModel):
+    raw_alert_count: int
+    action_required_count: int
+    collapsed_downstream_count: int
+    expected_backpressure_count: int
+    advisory_count: int
+
+
+class TriageResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    hide_legacy: bool
+    include_muted: bool
+    summary: TriageSummary
+    top_fixes: list[TriageIncident] = Field(default_factory=list)
+    expected_backpressure: list[TriageIncident] = Field(default_factory=list)
+    advisory: list[TriageIncident] = Field(default_factory=list)

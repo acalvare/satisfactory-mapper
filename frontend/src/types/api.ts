@@ -276,6 +276,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/triage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Triage */
+        get: operations["get_triage_api_triage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/triage/markdown": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Triage Markdown */
+        get: operations["get_triage_markdown_api_triage_markdown_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/trains": {
         parameters: {
             query?: never;
@@ -4235,6 +4269,89 @@ export interface components {
             /** Inventory */
             inventory?: components["schemas"]["InventoryEntry"][];
         };
+        /** TriageDownstreamImpact */
+        TriageDownstreamImpact: {
+            /** Fingerprint */
+            fingerprint: string;
+            /** Title */
+            title: string;
+            /** Code */
+            code: string;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "critical" | "warning" | "info";
+            /** Entity Id */
+            entity_id?: string | null;
+            /** Entity Name */
+            entity_name?: string | null;
+            /** Missing Item */
+            missing_item?: string | null;
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+        };
+        /** TriageIncident */
+        TriageIncident: {
+            /** Rank */
+            rank: number;
+            /**
+             * Bucket
+             * @enum {string}
+             */
+            bucket: "action_required" | "expected_backpressure" | "advisory";
+            /** Priority Score */
+            priority_score: number;
+            /** Score Reasons */
+            score_reasons?: string[];
+            alert: components["schemas"]["AlertItem"];
+            /**
+             * Downstream Count
+             * @default 0
+             */
+            downstream_count: number;
+            /** Downstream Impacts */
+            downstream_impacts?: components["schemas"]["TriageDownstreamImpact"][];
+            /**
+             * Root Cause Summary
+             * @default
+             */
+            root_cause_summary: string;
+        };
+        /** TriageResponse */
+        TriageResponse: {
+            /** Snapshot Id */
+            snapshot_id: number;
+            /** Save Hash */
+            save_hash: string;
+            /** Hide Legacy */
+            hide_legacy: boolean;
+            /** Include Muted */
+            include_muted: boolean;
+            summary: components["schemas"]["TriageSummary"];
+            /** Top Fixes */
+            top_fixes?: components["schemas"]["TriageIncident"][];
+            /** Expected Backpressure */
+            expected_backpressure?: components["schemas"]["TriageIncident"][];
+            /** Advisory */
+            advisory?: components["schemas"]["TriageIncident"][];
+        };
+        /** TriageSummary */
+        TriageSummary: {
+            /** Raw Alert Count */
+            raw_alert_count: number;
+            /** Action Required Count */
+            action_required_count: number;
+            /** Collapsed Downstream Count */
+            collapsed_downstream_count: number;
+            /** Expected Backpressure Count */
+            expected_backpressure_count: number;
+            /** Advisory Count */
+            advisory_count: number;
+        };
         /** ValidationError */
         ValidationError: {
             /** Location */
@@ -4764,6 +4881,70 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PlanCompareResponse"];
+                };
+            };
+        };
+    };
+    get_triage_api_triage_get: {
+        parameters: {
+            query?: {
+                hide_legacy?: boolean;
+                include_muted?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TriageResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_triage_markdown_api_triage_markdown_get: {
+        parameters: {
+            query?: {
+                hide_legacy?: boolean;
+                include_muted?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

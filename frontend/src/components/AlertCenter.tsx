@@ -1,17 +1,24 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
+  ArrowRight,
   BellOff,
   BellRing,
   Box,
+  Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCopy,
   Clock,
+  Compass,
   EyeOff,
+  GitBranch,
   Info,
+  Layers,
   ListChecks,
   MapPin,
+  PackageCheck,
   RefreshCw,
   Search,
   Sparkles,
@@ -27,6 +34,9 @@ import {
   type AlertItem,
   type AlertListResponse,
   type StationDetail,
+  type TriageDownstreamImpact,
+  type TriageIncident,
+  type TriageResponse,
 } from '../api/client';
 import { useAppStore } from '../store';
 import type { StagedPatchOperation } from '../store/slices/trainsSlice';
@@ -39,6 +49,7 @@ import {
 } from './StationPill';
 
 type AlertCategory = AlertItem['category'] | 'all';
+type AlertViewMode = 'triage' | 'raw';
 
 type ActionableAlertItem = AlertItem & {
   diagnosis?: string | null;
@@ -65,6 +76,56 @@ const CATEGORIES: AlertCategory[] = [
 
 const SEVERITY_ORDER: ReadonlyArray<AlertItem['severity']> = ['critical', 'warning', 'info'];
 
+function getScoreBadgeClass(score: number): string {
+  if (score >= 75) {
+    return 'border-rose-500/50 bg-rose-500/15 text-rose-200';
+  }
+  if (score >= 45) {
+    return 'border-amber-500/50 bg-amber-500/15 text-amber-200';
+  }
+  return 'border-sky-500/45 bg-sky-500/15 text-sky-200';
+}
+
+function getRankBadgeClass(rank: number, severity: AlertItem['severity']): string {
+  if (rank <= 3 || severity === 'critical') {
+    return 'border-rose-500/55 bg-rose-500/20 text-rose-100';
+  }
+  if (severity === 'warning') {
+    return 'border-amber-500/50 bg-amber-500/15 text-amber-100';
+  }
+  return 'border-sky-500/45 bg-sky-500/15 text-sky-100';
+}
+
+function getSeverityBorderAccent(severity: AlertItem['severity']): string {
+  if (severity === 'critical') return 'border-l-rose-500';
+  if (severity === 'warning') return 'border-l-amber-400';
+  return 'border-l-sky-400';
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return;
+    } catch {
+      // Fall back to execCommand below for insecure HTTP contexts
+    }
+  }
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  textarea.style.pointerEvents = 'none';
+  document.body.appendChild(textarea);
+  textarea.select();
+  const ok = document.execCommand('copy');
+  document.body.removeChild(textarea);
+  if (!ok) {
+    throw new Error('Clipboard copy failed.');
+  }
+}
+
 export function AlertCenter() {
   const hideLegacy = useAppStore((s) => s.hideLegacy);
   const setHideLegacy = useAppStore((s) => s.setHideLegacy);
@@ -86,7 +147,10 @@ export function AlertCenter() {
   const dataVersion = useAppStore((s) => s.dataVersion);
   const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
 
+  const [viewMode, setViewMode] = useState<AlertViewMode>('triage');
   const [data, setData] = useState<AlertListResponse | null>(null);
+  const [triage, setTriage] = useState<TriageResponse | null>(null);
+  const [triageError, setTriageError] = useState<string | null>(null);
   const [stationsById, setStationsById] = useState<Map<string, StationDetail>>(
     () => new Map(),
   );
@@ -95,28 +159,77 @@ export function AlertCenter() {
   const [category, setCategory] = useState<AlertCategory>('all');
   const [query, setQuery] = useState('');
   const [expandedFingerprints, setExpandedFingerprints] = useState<Record<string, boolean>>({});
+  const [expandedDownstream, setExpandedDownstream] = useState<Record<string, boolean>>({});
+  const [expectedDrawerOpen, setExpectedDrawerOpen] = useState(false);
+  const [advisoryDrawerOpen, setAdvisoryDrawerOpen] = useState(false);
   const [mutingFingerprint, setMutingFingerprint] = useState<string | null>(null);
   const [reasonDraftFor, setReasonDraftFor] = useState<string | null>(null);
   const [muteReason, setMuteReason] = useState('');
+  const [copyStatus, setCopyStatus] = useState<'idle' | 'copying' | 'copied' | 'error'>('idle');
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const fetchAlerts = useCallback(
     (signal?: AbortSignal) => {
       setLoading(true);
       setError(null);
-      Promise.all([
-        api.getAlerts(
+      setTriageError(null);
+
+      const alertsPromise = api
+        .getAlerts(
           { hide_legacy: hideLegacy, include_muted: includeMutedAlerts },
           signal,
-        ),
-        api.listStations(signal).catch(() => null),
-      ])
-        .then(([res, stationsRes]) => {
-          setData(res);
-          setAlertCounts({
-            critical: res.critical_count,
-            warning: res.warning_count,
-            info: res.info_count,
-          });
+        )
+        .then((res) => ({ ok: true as const, value: res }))
+        .catch((err: unknown) => ({ ok: false as const, error: err }));
+
+      const triagePromise = api
+        .getTriage(
+          { hide_legacy: hideLegacy, include_muted: includeMutedAlerts },
+          signal,
+        )
+        .then((res) => ({ ok: true as const, value: res }))
+        .catch((err: unknown) => ({ ok: false as const, error: err }));
+
+      const stationsPromise = api.listStations(signal).catch(() => null);
+
+      Promise.all([alertsPromise, triagePromise, stationsPromise])
+        .then(([alertsRes, triageRes, stationsRes]) => {
+          if (signal?.aborted) return;
+
+          if (alertsRes.ok) {
+            setData(alertsRes.value);
+            setAlertCounts({
+              critical: alertsRes.value.critical_count,
+              warning: alertsRes.value.warning_count,
+              info: alertsRes.value.info_count,
+            });
+          } else {
+            setError(
+              alertsRes.error instanceof Error
+                ? alertsRes.error.message
+                : 'Unable to load alerts.',
+            );
+          }
+
+          if (triageRes.ok) {
+            setTriage(triageRes.value);
+          } else {
+            setTriage(null);
+            setTriageError(
+              triageRes.error instanceof Error
+                ? triageRes.error.message
+                : 'Unable to load root-cause triage.',
+            );
+          }
+
           if (stationsRes?.stations) {
             const stMap = new Map<string, StationDetail>();
             for (const st of stationsRes.stations) {
@@ -124,10 +237,6 @@ export function AlertCenter() {
             }
             setStationsById(stMap);
           }
-        })
-        .catch((err: unknown) => {
-          if (signal?.aborted) return;
-          setError(err instanceof Error ? err.message : 'Unable to load alerts.');
         })
         .finally(() => {
           if (!signal?.aborted) setLoading(false);
@@ -142,19 +251,63 @@ export function AlertCenter() {
     return () => ctrl.abort();
   }, [fetchAlerts, dataVersion]);
 
+  const alertsByFingerprint = useMemo(() => {
+    const map = new Map<string, ActionableAlertItem>();
+    for (const al of (data?.alerts ?? []) as ActionableAlertItem[]) {
+      map.set(al.fingerprint, al);
+    }
+    return map;
+  }, [data?.alerts]);
+
+  const matchesAlertFilters = useCallback(
+    (
+      al: ActionableAlertItem,
+      extraText?: string,
+    ): boolean => {
+      if (category !== 'all' && al.category !== category) return false;
+      const q = query.trim().toLowerCase();
+      if (!q) return true;
+      const st = al.entity_id ? stationsById.get(al.entity_id) : undefined;
+      const hay = `${al.title} ${al.detail} ${al.diagnosis ?? ''} ${al.highlight_item_name ?? ''} ${al.code} ${al.category} ${al.entity_id ?? ''} ${st ? getStationRawName(st) : ''} ${st ? getStationConciseLabel(st) : ''} ${st?.parent_factory_name ?? ''} ${extraText ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    },
+    [category, query, stationsById],
+  );
+
+  const matchesIncidentFilters = useCallback(
+    (incident: TriageIncident): boolean => {
+      const alert = incident.alert as ActionableAlertItem;
+      const downstreamHay = (incident.downstream_impacts ?? [])
+        .map(
+          (imp) =>
+            `${imp.title} ${imp.code} ${imp.entity_id ?? ''} ${imp.entity_name ?? ''} ${imp.missing_item ?? ''} ${imp.detail}`,
+        )
+        .join(' ');
+      const extraText = `${incident.root_cause_summary} ${(incident.score_reasons ?? []).join(' ')} ${downstreamHay}`;
+      return matchesAlertFilters(alert, extraText);
+    },
+    [matchesAlertFilters],
+  );
+
   const filteredAlerts = useMemo(() => {
     const all = (data?.alerts ?? []) as ActionableAlertItem[];
-    const q = query.trim().toLowerCase();
-    return all.filter((al) => {
-      if (category !== 'all' && al.category !== category) return false;
-      if (q) {
-        const st = al.entity_id ? stationsById.get(al.entity_id) : undefined;
-        const hay = `${al.title} ${al.detail} ${al.diagnosis ?? ''} ${al.highlight_item_name ?? ''} ${al.code} ${al.category} ${al.entity_id ?? ''} ${st ? getStationRawName(st) : ''} ${st ? getStationConciseLabel(st) : ''} ${st?.parent_factory_name ?? ''}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [data?.alerts, category, query, stationsById]);
+    return all.filter((al) => matchesAlertFilters(al));
+  }, [data?.alerts, matchesAlertFilters]);
+
+  const filteredTopFixes = useMemo(
+    () => (triage?.top_fixes ?? []).filter(matchesIncidentFilters),
+    [triage?.top_fixes, matchesIncidentFilters],
+  );
+
+  const filteredExpectedBackpressure = useMemo(
+    () => (triage?.expected_backpressure ?? []).filter(matchesIncidentFilters),
+    [triage?.expected_backpressure, matchesIncidentFilters],
+  );
+
+  const filteredAdvisory = useMemo(
+    () => (triage?.advisory ?? []).filter(matchesIncidentFilters),
+    [triage?.advisory, matchesIncidentFilters],
+  );
 
   const grouped = useMemo(() => {
     const groups: Record<AlertItem['severity'], ActionableAlertItem[]> = {
@@ -168,11 +321,50 @@ export function AlertCenter() {
     return groups;
   }, [filteredAlerts]);
 
+  const hasActiveFilter = category !== 'all' || query.trim().length > 0;
+
   const toggleExpanded = (fingerprint: string) => {
     setExpandedFingerprints((prev) => ({
       ...prev,
       [fingerprint]: !prev[fingerprint],
     }));
+  };
+
+  const toggleDownstream = (fingerprint: string) => {
+    setExpandedDownstream((prev) => ({
+      ...prev,
+      [fingerprint]: !prev[fingerprint],
+    }));
+  };
+
+  const handleCopyTriageBrief = async () => {
+    if (copyStatus === 'copying') return;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    setCopyStatus('copying');
+    try {
+      const markdown = await api.getTriageMarkdown({
+        hide_legacy: hideLegacy,
+        include_muted: includeMutedAlerts,
+      });
+      await copyTextToClipboard(markdown);
+      setCopyStatus('copied');
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyStatus('idle');
+        copyTimerRef.current = null;
+      }, 2200);
+    } catch (err: unknown) {
+      setCopyStatus('error');
+      setError(
+        err instanceof Error ? err.message : 'Unable to copy triage brief to clipboard.',
+      );
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopyStatus('idle');
+        copyTimerRef.current = null;
+      }, 2500);
+    }
   };
 
   const handleMuteAction = async (
@@ -211,6 +403,8 @@ export function AlertCenter() {
       setSelectedTrainId(trainId);
     } else if (alert.entity_type === 'station' && alert.entity_id) {
       setSelectedStationId(alert.entity_id);
+    } else if (factoryId) {
+      setSelectedFactoryId(factoryId);
     }
 
     if (alert.pos_m) {
@@ -267,7 +461,7 @@ export function AlertCenter() {
   };
 
   const handleStageQuickFix = (op: StagedPatchOperation) => {
-    const snapId = activeSnapshotId ?? data?.snapshot_id ?? null;
+    const snapId = activeSnapshotId ?? triage?.snapshot_id ?? data?.snapshot_id ?? null;
     if (snapId === null) {
       setError('No active snapshot available to stage patch operation.');
       return;
@@ -286,6 +480,689 @@ export function AlertCenter() {
     }
     setAlertDrawerOpen(false);
   };
+
+  const resolveDownstreamFactoryId = (impact: TriageDownstreamImpact): string | null => {
+    const matched = alertsByFingerprint.get(impact.fingerprint);
+    if (matched) {
+      if (matched.related_factory_id) return matched.related_factory_id;
+      if (matched.entity_type === 'factory' && matched.entity_id) return matched.entity_id;
+    }
+    if (impact.entity_id) {
+      const st = stationsById.get(impact.entity_id);
+      if (st) {
+        return st.parent_factory_id ?? null;
+      }
+      if (!matched || matched.entity_type === 'factory' || !matched.entity_type) {
+        return impact.entity_id;
+      }
+    }
+    return null;
+  };
+
+  const handleJumpToDownstreamImpact = (impact: TriageDownstreamImpact) => {
+    const matched = alertsByFingerprint.get(impact.fingerprint);
+    if (matched) {
+      handleShowOnMap(matched);
+      return;
+    }
+    if (impact.entity_id) {
+      const st = stationsById.get(impact.entity_id);
+      if (st) {
+        setSelectedStationId(st.station_id);
+        if (st.pos_m) {
+          focusMapOn(
+            {
+              x: st.pos_m.x,
+              y: st.pos_m.y,
+              zoom: 0.55,
+              entityType: 'station',
+              entityId: st.station_id,
+              label: impact.entity_name || impact.title,
+            },
+            true,
+          );
+        } else {
+          setActiveView('map');
+        }
+        setAlertDrawerOpen(false);
+        return;
+      }
+      setSelectedFactoryId(impact.entity_id);
+    }
+    setActiveView('map');
+    setAlertDrawerOpen(false);
+  };
+
+  const getReferencedStation = (alert: ActionableAlertItem) => {
+    if (alert.entity_id && stationsById.has(alert.entity_id)) {
+      return stationsById.get(alert.entity_id)!;
+    }
+    if (alert.entity_type === 'station' && alert.entity_id) {
+      return { station_id: alert.entity_id, name: alert.entity_id };
+    }
+    return null;
+  };
+
+  const renderContextualQuickActions = (alert: ActionableAlertItem) => {
+    const factoryId =
+      alert.related_factory_id ??
+      (alert.entity_type === 'factory' ? alert.entity_id : null);
+    const circuitId =
+      alert.related_circuit_id !== null && alert.related_circuit_id !== undefined
+        ? alert.related_circuit_id
+        : null;
+    const canHighlightItemIn3D = Boolean(alert.highlight_item_class && factoryId);
+    const hasQuickFix = Boolean(alert.quick_fix_op);
+
+    if (!canHighlightItemIn3D && !hasQuickFix && circuitId === null) {
+      return null;
+    }
+
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        {canHighlightItemIn3D && factoryId && alert.highlight_item_class && (
+          <button
+            type="button"
+            onClick={() => handleOpen3D(factoryId, alert.highlight_item_class)}
+            className="inline-flex items-center gap-1.5 rounded border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-cyan-100 hover:bg-cyan-500/25"
+          >
+            <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
+            Highlight {alert.highlight_item_name || alert.highlight_item_class} in 3D
+          </button>
+        )}
+
+        {hasQuickFix && alert.quick_fix_op && (
+          <button
+            type="button"
+            onClick={() => handleStageQuickFix(alert.quick_fix_op!)}
+            className="inline-flex items-center gap-1.5 rounded border border-emerald-400/55 bg-emerald-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25"
+          >
+            <Wrench className="h-3.5 w-3.5 text-emerald-300" />
+            {alert.quick_fix_label || 'Stage Fix in Patcher'}
+          </button>
+        )}
+
+        {circuitId !== null && (
+          <button
+            type="button"
+            onClick={() => handleInspectCircuit(circuitId)}
+            className="inline-flex items-center gap-1.5 rounded border border-amber-400/50 bg-amber-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-amber-100 hover:bg-amber-500/25"
+          >
+            <Zap className="h-3.5 w-3.5 text-amber-300" />
+            Inspect Circuit #{circuitId} in Power Grid
+          </button>
+        )}
+      </div>
+    );
+  };
+
+  const renderFooterActions = (alert: ActionableAlertItem) => {
+    const isBusy = mutingFingerprint === alert.fingerprint;
+    const showReasonBox = reasonDraftFor === alert.fingerprint;
+    const factoryId =
+      alert.related_factory_id ??
+      (alert.entity_type === 'factory' ? alert.entity_id : null);
+    const trainId =
+      alert.related_train_id ??
+      (alert.entity_type === 'train' ? alert.entity_id : null);
+    const canShowOnMap = Boolean(
+      alert.pos_m ||
+        alert.entity_type === 'factory' ||
+        alert.entity_type === 'train' ||
+        alert.entity_type === 'station' ||
+        factoryId,
+    );
+    const canOpen3D = Boolean(factoryId);
+    const canInspectTrain = Boolean(trainId);
+
+    return (
+      <>
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] pt-2.5"
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            {canShowOnMap && (
+              <button
+                type="button"
+                onClick={() => handleShowOnMap(alert)}
+                className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 font-mono text-[11px] text-amber-200 hover:bg-amber-500/20"
+              >
+                <MapPin className="h-3 w-3" />
+                Show on Map
+              </button>
+            )}
+            {canOpen3D && factoryId && (
+              <button
+                type="button"
+                onClick={() => handleOpen3D(factoryId)}
+                className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20"
+              >
+                <Box className="h-3 w-3" />
+                Open 3D
+              </button>
+            )}
+            {canInspectTrain && trainId && (
+              <button
+                type="button"
+                onClick={() => handleInspectTrain(alert, trainId)}
+                className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 font-mono text-[11px] text-sky-200 hover:bg-sky-500/20"
+              >
+                <TrainFront className="h-3 w-3" />
+                Inspect Train
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1">
+            {alert.muted ? (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => handleMuteAction(alert.fingerprint, false)}
+                className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
+              >
+                <Volume2 className="h-3 w-3" />
+                Unmute
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => handleMuteAction(alert.fingerprint, true, 1)}
+                  className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-2 py-1 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50"
+                  title="Snooze for 1 hour"
+                >
+                  <Clock className="h-3 w-3" />
+                  1h
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => handleMuteAction(alert.fingerprint, true, 24)}
+                  className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-2 py-1 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50"
+                  title="Snooze for 24 hours"
+                >
+                  24h
+                </button>
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() =>
+                    setReasonDraftFor(showReasonBox ? null : alert.fingerprint)
+                  }
+                  className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-2 py-1 font-mono text-[10px] text-slate-300 hover:border-rose-500/50 hover:text-rose-200 disabled:opacity-50"
+                  title="Mute alert indefinitely with optional reason"
+                >
+                  <BellOff className="h-3 w-3" />
+                  Mute
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {showReasonBox && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-2.5 flex items-center gap-2 border-t border-[#1e2a3d] pt-2.5"
+          >
+            <input
+              type="text"
+              value={muteReason}
+              onChange={(e) => setMuteReason(e.target.value)}
+              placeholder="Optional mute reason (e.g. intentionally buffered)"
+              className="flex-1 rounded border border-[#243349] bg-[#080c12] px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() =>
+                handleMuteAction(alert.fingerprint, true, null, muteReason)
+              }
+              className="rounded border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 font-mono text-[11px] text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
+            >
+              Confirm Mute
+            </button>
+          </div>
+        )}
+      </>
+    );
+  };
+
+  const renderDownstreamSubPanel = (incident: TriageIncident) => {
+    const impacts = incident.downstream_impacts ?? [];
+    const totalCount = Math.max(incident.downstream_count, impacts.length);
+    if (totalCount === 0) return null;
+
+    const fp = incident.alert.fingerprint;
+    const isOpen = Boolean(expandedDownstream[fp]);
+
+    return (
+      <div className="mt-2.5 rounded-md border border-fuchsia-500/25 bg-[#0b101b]">
+        <button
+          type="button"
+          onClick={() => toggleDownstream(fp)}
+          aria-expanded={isOpen}
+          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left transition hover:bg-fuchsia-500/10"
+        >
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-fuchsia-200">
+            <GitBranch className="h-3.5 w-3.5 text-fuchsia-300" />
+            Affected Downstream Factories / Alerts ({totalCount})
+          </span>
+          <span className="inline-flex items-center gap-1 font-mono text-[10px] text-slate-400">
+            {isOpen ? (
+              <>
+                <ChevronDown className="h-3.5 w-3.5 text-fuchsia-300" />
+                Hide
+              </>
+            ) : (
+              <>
+                <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                Inspect
+              </>
+            )}
+          </span>
+        </button>
+
+        {isOpen && (
+          <div className="space-y-1.5 border-t border-fuchsia-500/20 p-2.5">
+            {impacts.length === 0 ? (
+              <div className="px-2 py-1 font-mono text-[11px] text-slate-400">
+                {totalCount} downstream alerts collapsed into this root cause.
+              </div>
+            ) : (
+              impacts.map((impact) => {
+                const targetFactoryId = resolveDownstreamFactoryId(impact);
+                const matchedAlert = alertsByFingerprint.get(impact.fingerprint);
+                return (
+                  <div
+                    key={impact.fingerprint}
+                    onClick={() => handleJumpToDownstreamImpact(impact)}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        handleJumpToDownstreamImpact(impact);
+                      }
+                    }}
+                    className="group flex cursor-pointer items-start justify-between gap-2 rounded border border-[#1e2a3d] bg-[#080d15] px-2.5 py-2 transition hover:border-amber-500/45 hover:bg-[#0d1522]"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <SeverityBadge severity={impact.severity} />
+                        <span className="font-mono text-[10px] text-slate-400">
+                          {impact.code}
+                        </span>
+                        {impact.entity_name && (
+                          <span className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-200">
+                            {impact.entity_name}
+                          </span>
+                        )}
+                        {impact.missing_item && (
+                          <span className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200">
+                            Missing: {impact.missing_item}
+                          </span>
+                        )}
+                      </div>
+                      <div className="mt-1 text-xs font-medium text-slate-200 group-hover:text-amber-100">
+                        {impact.title}
+                      </div>
+                      {impact.detail && (
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                          {impact.detail}
+                        </p>
+                      )}
+                    </div>
+
+                    <div
+                      className="flex shrink-0 items-center gap-1 pt-0.5"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleJumpToDownstreamImpact(impact)}
+                        className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-1 font-mono text-[10px] text-amber-200 hover:bg-amber-500/20"
+                        title="Jump to factory or alert on map"
+                      >
+                        <MapPin className="h-2.5 w-2.5" />
+                        Map
+                      </button>
+                      {targetFactoryId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpen3D(
+                              targetFactoryId,
+                              matchedAlert?.highlight_item_class ?? null,
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-1 font-mono text-[10px] text-cyan-200 hover:bg-cyan-500/20"
+                          title="Open affected factory in 3D view"
+                        >
+                          <Box className="h-2.5 w-2.5" />
+                          3D
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderTopFixCard = (incident: TriageIncident) => {
+    const alert = incident.alert as ActionableAlertItem;
+    const referencedStation = getReferencedStation(alert);
+    const recommendedActions = alert.recommended_actions ?? [];
+    const roundedScore = Math.round(incident.priority_score);
+    const scoreReasons = incident.score_reasons ?? [];
+    const scoreTooltip =
+      scoreReasons.length > 0
+        ? `Priority Score ${roundedScore}/100: ${scoreReasons.join(' | ')}`
+        : `Priority Score ${roundedScore}/100`;
+
+    const summaryText = incident.root_cause_summary?.trim() || '';
+    const diagnosisText = alert.diagnosis?.trim() || '';
+    const hasDistinctDiagnosis =
+      diagnosisText.length > 0 &&
+      summaryText.length > 0 &&
+      diagnosisText.toLowerCase() !== summaryText.toLowerCase();
+    const primaryCalloutText = summaryText || diagnosisText || alert.detail;
+    const contextualActions = renderContextualQuickActions(alert);
+
+    return (
+      <article
+        key={alert.fingerprint}
+        className={`cad-surface rounded-md border-l-2 p-3.5 transition-colors hover:border-[#2c3f5c] ${getSeverityBorderAccent(alert.severity)} ${
+          alert.muted ? 'opacity-65' : ''
+        }`}
+      >
+        {/* Top Row: Rank, Score, Blast Radius, Severity & Metadata Badges */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={`cad-num inline-flex items-center rounded border px-2 py-0.5 font-mono text-xs font-bold tracking-tight ${getRankBadgeClass(incident.rank, alert.severity)}`}
+          >
+            #{incident.rank}
+          </span>
+
+          <span
+            title={scoreTooltip}
+            className={`cad-num inline-flex cursor-help items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${getScoreBadgeClass(roundedScore)}`}
+          >
+            Score {roundedScore}/100
+          </span>
+
+          {incident.downstream_count > 0 && (
+            <span className="cad-num inline-flex items-center gap-1 rounded border border-fuchsia-500/45 bg-fuchsia-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-200">
+              <GitBranch className="h-2.5 w-2.5" />
+              Unlocks +{incident.downstream_count} downstream{' '}
+              {incident.downstream_count === 1 ? 'alert' : 'alerts'}
+            </span>
+          )}
+
+          <SeverityBadge severity={alert.severity} />
+
+          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+            {alert.category}
+          </span>
+
+          <span className="font-mono text-[10px] text-slate-400">{alert.code}</span>
+
+          {alert.inferred && <InferredBadge />}
+          {alert.is_legacy && <LegacyBadge />}
+          {alert.quick_fix_op && (
+            <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
+              <Wrench className="h-2.5 w-2.5" />
+              1-CLICK FIX
+            </span>
+          )}
+          {alert.muted && (
+            <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+              <BellOff className="h-2.5 w-2.5" />
+              MUTED
+            </span>
+          )}
+        </div>
+
+        {/* Title & StationPill */}
+        <h3 className="mt-2.5 text-sm font-semibold text-slate-100">{alert.title}</h3>
+
+        {referencedStation && (
+          <div className="mt-1.5">
+            <StationPill
+              station={referencedStation}
+              size="sm"
+              onFactoryClick={(fid) => {
+                setSelectedFactoryId(fid);
+                setActiveView('map');
+                setAlertDrawerOpen(false);
+              }}
+            />
+          </div>
+        )}
+
+        {alert.muted && (alert.mute_reason || alert.muted_until) && (
+          <div className="mt-2 rounded bg-[#0b1019] px-2.5 py-1.5 font-mono text-[10px] text-slate-400">
+            {alert.mute_reason && <span>Reason: {alert.mute_reason}. </span>}
+            {alert.muted_until && <span>Until: {alert.muted_until}</span>}
+          </div>
+        )}
+
+        {/* Root-Cause Diagnosis Callout */}
+        <div className="mt-2.5 rounded border border-cyan-500/25 border-l-2 border-l-cyan-400 bg-[#0c1421] px-3 py-2.5">
+          <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+            <Stethoscope className="h-3.5 w-3.5" />
+            Root-Cause Diagnosis
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-slate-100">
+            {primaryCalloutText}
+          </p>
+          {hasDistinctDiagnosis && (
+            <p className="mt-1.5 border-t border-cyan-500/15 pt-1.5 text-xs leading-relaxed text-slate-300">
+              {diagnosisText}
+            </p>
+          )}
+        </div>
+
+        {/* Numbered Recommended Actions */}
+        {recommendedActions.length > 0 && (
+          <div className="mt-2.5">
+            <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+              <ListChecks className="h-3.5 w-3.5" />
+              Recommended Actions
+            </div>
+            <ol className="mt-1.5 space-y-1.5">
+              {recommendedActions.map((step, idx) => (
+                <li
+                  key={`${alert.fingerprint}-triage-step-${idx}`}
+                  className="flex items-start gap-2 rounded border border-[#1a2536] bg-[#0b111c] px-2.5 py-1.5 text-xs leading-relaxed text-slate-300"
+                >
+                  <span className="cad-num mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-amber-500/40 bg-amber-500/10 font-mono text-[10px] font-semibold text-amber-200">
+                    {idx + 1}
+                  </span>
+                  <span>{step}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+
+        {/* Expandable Affected Downstream Sub-Panel */}
+        {renderDownstreamSubPanel(incident)}
+
+        {/* Contextual 1-Click Action Buttons */}
+        {contextualActions && (
+          <div className="mt-3 border-t border-[#1a2536] pt-2.5">
+            {contextualActions}
+          </div>
+        )}
+
+        {/* Deep-Link Jump Buttons & Snooze / Mute */}
+        {renderFooterActions(alert)}
+      </article>
+    );
+  };
+
+  const renderSecondaryIncidentCard = (
+    incident: TriageIncident,
+    accent: 'emerald' | 'sky',
+  ) => {
+    const alert = incident.alert as ActionableAlertItem;
+    const isExpanded = Boolean(expandedFingerprints[alert.fingerprint]);
+    const referencedStation = getReferencedStation(alert);
+    const recommendedActions = alert.recommended_actions ?? [];
+    const roundedScore = Math.round(incident.priority_score);
+    const scoreReasons = incident.score_reasons ?? [];
+    const scoreTooltip =
+      scoreReasons.length > 0
+        ? `Priority Score ${roundedScore}/100: ${scoreReasons.join(' | ')}`
+        : `Priority Score ${roundedScore}/100`;
+    const borderAccent =
+      accent === 'emerald' ? 'border-l-emerald-500/70' : 'border-l-sky-400/70';
+    const summaryText =
+      incident.root_cause_summary?.trim() || alert.diagnosis?.trim() || alert.detail;
+    const contextualActions = renderContextualQuickActions(alert);
+
+    return (
+      <article
+        key={alert.fingerprint}
+        onClick={() => toggleExpanded(alert.fingerprint)}
+        className={`cad-surface cursor-pointer rounded-md border-l-2 p-3 transition-colors hover:border-[#2c3f5c] ${borderAccent} ${
+          isExpanded ? 'ring-1 ring-[#2a3c58]' : ''
+        } ${alert.muted ? 'opacity-65' : ''}`}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <SeverityBadge severity={alert.severity} />
+            <span
+              title={scoreTooltip}
+              className="cad-num cursor-help rounded border border-[#243349] bg-[#0b1019] px-1.5 py-0.5 font-mono text-[10px] text-slate-300"
+            >
+              Score {roundedScore}/100
+            </span>
+            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+              {alert.category}
+            </span>
+            <span className="font-mono text-[10px] text-slate-400">{alert.code}</span>
+            {incident.downstream_count > 0 && (
+              <span className="cad-num inline-flex items-center gap-1 rounded border border-fuchsia-500/35 bg-fuchsia-500/10 px-1.5 py-0.5 font-mono text-[10px] text-fuchsia-200">
+                +{incident.downstream_count} downstream
+              </span>
+            )}
+            {alert.inferred && <InferredBadge />}
+            {alert.is_legacy && <LegacyBadge />}
+            {alert.muted && (
+              <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                <BellOff className="h-2.5 w-2.5" />
+                MUTED
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleExpanded(alert.fingerprint);
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white"
+            aria-expanded={isExpanded}
+          >
+            {isExpanded ? (
+              <>
+                <ChevronDown className="h-3 w-3 text-cyan-300" />
+                Hide
+              </>
+            ) : (
+              <>
+                <ChevronRight className="h-3 w-3 text-slate-400" />
+                Details
+              </>
+            )}
+          </button>
+        </div>
+
+        <h4 className="mt-2 text-xs font-semibold text-slate-100">{alert.title}</h4>
+
+        {referencedStation && (
+          <div className="mt-1.5" onClick={(e) => e.stopPropagation()}>
+            <StationPill
+              station={referencedStation}
+              size="sm"
+              onFactoryClick={(fid) => {
+                setSelectedFactoryId(fid);
+                setActiveView('map');
+                setAlertDrawerOpen(false);
+              }}
+            />
+          </div>
+        )}
+
+        <p className="mt-1 text-xs leading-relaxed text-slate-400">{summaryText}</p>
+
+        {isExpanded && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="mt-2.5 space-y-2.5 rounded-md border border-[#243349] bg-[#080d15] p-3"
+          >
+            {alert.diagnosis &&
+              alert.diagnosis.trim().length > 0 &&
+              alert.diagnosis.trim().toLowerCase() !== summaryText.toLowerCase() && (
+                <div className="rounded border border-cyan-500/25 border-l-2 border-l-cyan-400 bg-[#0c1421] px-3 py-2">
+                  <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                    <Stethoscope className="h-3 w-3" />
+                    Diagnosis
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-200">
+                    {alert.diagnosis}
+                  </p>
+                </div>
+              )}
+
+            {recommendedActions.length > 0 && (
+              <div>
+                <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                  <ListChecks className="h-3 w-3" />
+                  Notes & Optional Actions
+                </div>
+                <ol className="mt-1.5 space-y-1">
+                  {recommendedActions.map((step, idx) => (
+                    <li
+                      key={`${alert.fingerprint}-sec-step-${idx}`}
+                      className="flex items-start gap-2 rounded border border-[#1a2536] bg-[#0b111c] px-2.5 py-1.5 text-xs text-slate-300"
+                    >
+                      <span className="cad-num mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-amber-500/40 bg-amber-500/10 font-mono text-[10px] font-semibold text-amber-200">
+                        {idx + 1}
+                      </span>
+                      <span>{step}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+
+            {renderDownstreamSubPanel(incident)}
+
+            {contextualActions && (
+              <div className="border-t border-[#1a2536] pt-2">{contextualActions}</div>
+            )}
+          </div>
+        )}
+
+        {renderFooterActions(alert)}
+      </article>
+    );
+  };
+
+  const triageSummary = triage?.summary ?? null;
+  const rawTotalCount = data?.alerts?.length ?? triageSummary?.raw_alert_count ?? 0;
 
   return (
     <div
@@ -307,7 +1184,7 @@ export function AlertCenter() {
               </div>
               <div>
                 <h2 className="text-sm font-semibold text-slate-100">Alert Center</h2>
-                <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px]">
+                <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px]">
                   <span className="cad-num text-rose-300">
                     {data?.critical_count ?? 0} critical
                   </span>
@@ -317,8 +1194,6 @@ export function AlertCenter() {
                   </span>
                   <span className="text-slate-600">|</span>
                   <span className="cad-num text-sky-300">{data?.info_count ?? 0} info</span>
-                  <span className="text-slate-600">|</span>
-                  <span className="text-slate-400">Click any alert for diagnosis</span>
                 </div>
               </div>
             </div>
@@ -326,9 +1201,38 @@ export function AlertCenter() {
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
+                onClick={handleCopyTriageBrief}
+                disabled={copyStatus === 'copying'}
+                className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 font-mono text-[11px] font-medium transition disabled:opacity-60 ${
+                  copyStatus === 'copied'
+                    ? 'border-emerald-500/55 bg-emerald-500/15 text-emerald-200'
+                    : copyStatus === 'error'
+                      ? 'border-rose-500/55 bg-rose-500/15 text-rose-200'
+                      : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-100 hover:border-cyan-400/60 hover:bg-cyan-500/20'
+                }`}
+                title="Copy Markdown triage brief to clipboard"
+              >
+                {copyStatus === 'copying' ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : copyStatus === 'copied' ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-300" />
+                ) : (
+                  <ClipboardCopy className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {copyStatus === 'copied'
+                    ? 'Copied!'
+                    : copyStatus === 'copying'
+                      ? 'Copying...'
+                      : 'Copy Triage Brief'}
+                </span>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => fetchAlerts()}
                 className="rounded border border-[#1e2a3d] p-1.5 text-slate-400 hover:border-slate-600 hover:text-slate-100"
-                title="Refresh alerts"
+                title="Refresh alerts and triage"
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
               </button>
@@ -341,6 +1245,61 @@ export function AlertCenter() {
                 <X className="h-4 w-4" />
               </button>
             </div>
+          </div>
+
+          {/* Mode Switcher: Top Fixes (Root Causes) vs All Raw Alerts */}
+          <div
+            className="mt-3 grid grid-cols-2 gap-1 rounded-md border border-[#1e2a3d] bg-[#070b11] p-1"
+            role="tablist"
+            aria-label="Alert Center view mode"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'triage'}
+              onClick={() => setViewMode('triage')}
+              className={`inline-flex items-center justify-center gap-2 rounded px-3 py-1.5 font-mono text-xs font-semibold transition ${
+                viewMode === 'triage'
+                  ? 'border border-amber-500/45 bg-amber-500/15 text-amber-100 shadow-sm'
+                  : 'border border-transparent text-slate-400 hover:bg-[#111927] hover:text-slate-200'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>Top Fixes (Root Causes)</span>
+              <span
+                className={`cad-num rounded px-1.5 py-0.5 text-[10px] ${
+                  viewMode === 'triage'
+                    ? 'bg-amber-500/25 text-amber-100'
+                    : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                {triageSummary ? triageSummary.action_required_count : 0}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'raw'}
+              onClick={() => setViewMode('raw')}
+              className={`inline-flex items-center justify-center gap-2 rounded px-3 py-1.5 font-mono text-xs font-semibold transition ${
+                viewMode === 'raw'
+                  ? 'border border-cyan-500/45 bg-cyan-500/15 text-cyan-100 shadow-sm'
+                  : 'border border-transparent text-slate-400 hover:bg-[#111927] hover:text-slate-200'
+              }`}
+            >
+              <BellRing className="h-3.5 w-3.5" />
+              <span>All Raw Alerts</span>
+              <span
+                className={`cad-num rounded px-1.5 py-0.5 text-[10px] ${
+                  viewMode === 'raw'
+                    ? 'bg-cyan-500/25 text-cyan-100'
+                    : 'bg-slate-800 text-slate-300'
+                }`}
+              >
+                {rawTotalCount}
+              </span>
+            </button>
           </div>
 
           {/* Filter & Toggles Toolbar */}
@@ -402,7 +1361,7 @@ export function AlertCenter() {
           </div>
         </div>
 
-        {/* Severity-Grouped List */}
+        {/* Body */}
         <div className="flex-1 space-y-5 overflow-y-auto p-5">
           {error && (
             <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
@@ -410,387 +1369,423 @@ export function AlertCenter() {
             </div>
           )}
 
-          {loading && !data && (
-            <div className="flex items-center gap-2 py-12 font-mono text-xs text-slate-400">
-              <RefreshCw className="h-4 w-4 animate-spin text-amber-400" />
-              Loading diagnostics and alerts...
-            </div>
-          )}
-
-          {!loading && filteredAlerts.length === 0 && (
-            <div className="rounded-lg border border-dashed border-[#1e2a3d] bg-[#0b1019] p-10 text-center">
-              <div className="font-mono text-xs font-semibold uppercase tracking-wider text-emerald-300">
-                All Clear
-              </div>
-              <p className="mt-1 text-xs text-slate-400">
-                No active alerts match the current filter settings.
-              </p>
-            </div>
-          )}
-
-          {SEVERITY_ORDER.map((sev) => {
-            const list = grouped[sev];
-            if (list.length === 0) return null;
-
-            const Icon =
-              sev === 'critical'
-                ? AlertOctagon
-                : sev === 'warning'
-                  ? AlertTriangle
-                  : Info;
-            const headerColor =
-              sev === 'critical'
-                ? 'text-rose-300'
-                : sev === 'warning'
-                  ? 'text-amber-300'
-                  : 'text-sky-300';
-            const borderAccent =
-              sev === 'critical'
-                ? 'border-l-rose-500'
-                : sev === 'warning'
-                  ? 'border-l-amber-400'
-                  : 'border-l-sky-400';
-
-            return (
-              <section key={sev} className="space-y-2.5">
-                <div className={`flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider ${headerColor}`}>
-                  <Icon className="h-3.5 w-3.5" />
-                  <span>{sev}</span>
-                  <span className="cad-num rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
-                    {list.length}
-                  </span>
+          {viewMode === 'triage' ? (
+            <>
+              {triageError && (
+                <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                  {triageError}
                 </div>
+              )}
 
-                <div className="space-y-2">
-                  {list.map((alert) => {
-                    const isBusy = mutingFingerprint === alert.fingerprint;
-                    const isExpanded = Boolean(expandedFingerprints[alert.fingerprint]);
-                    const showReasonBox = reasonDraftFor === alert.fingerprint;
+              {loading && !triage && (
+                <div className="flex items-center gap-2 py-12 font-mono text-xs text-slate-400">
+                  <RefreshCw className="h-4 w-4 animate-spin text-amber-400" />
+                  Computing root-cause triage rankings...
+                </div>
+              )}
 
-                    const factoryId =
-                      alert.related_factory_id ??
-                      (alert.entity_type === 'factory' ? alert.entity_id : null);
-                    const trainId =
-                      alert.related_train_id ??
-                      (alert.entity_type === 'train' ? alert.entity_id : null);
-                    const circuitId =
-                      alert.related_circuit_id !== null &&
-                      alert.related_circuit_id !== undefined
-                        ? alert.related_circuit_id
-                        : null;
+              {triage && triageSummary && (
+                <>
+                  {/* Crisp Reduction Summary Bar */}
+                  <div className="rounded-md border border-[#243349] bg-[#0b111c] px-3.5 py-2.5">
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] leading-relaxed text-slate-300">
+                      <span className="cad-num font-semibold text-slate-200">
+                        {triageSummary.raw_alert_count} raw alerts
+                      </span>
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                      <span className="cad-num font-semibold text-amber-200">
+                        {triageSummary.action_required_count} root{' '}
+                        {triageSummary.action_required_count === 1 ? 'cause' : 'causes'}
+                      </span>
+                      <span className="text-slate-400">
+                        (+
+                        <span className="cad-num text-fuchsia-300">
+                          {triageSummary.collapsed_downstream_count}
+                        </span>{' '}
+                        downstream collapsed ·{' '}
+                        <span className="cad-num text-emerald-300">
+                          {triageSummary.expected_backpressure_count}
+                        </span>{' '}
+                        expected full buffers ·{' '}
+                        <span className="cad-num text-sky-300">
+                          {triageSummary.advisory_count}
+                        </span>{' '}
+                        {triageSummary.advisory_count === 1 ? 'advisory' : 'advisories'})
+                      </span>
+                    </div>
 
-                    const canShowOnMap = Boolean(
-                      alert.pos_m ||
-                        alert.entity_type === 'factory' ||
-                        alert.entity_type === 'train' ||
-                        alert.entity_type === 'station',
-                    );
-                    const canOpen3D = Boolean(factoryId);
-                    const canInspectTrain = Boolean(trainId);
-                    const canHighlightItemIn3D = Boolean(
-                      alert.highlight_item_class && factoryId,
-                    );
-                    const hasQuickFix = Boolean(alert.quick_fix_op);
-                    const recommendedActions = alert.recommended_actions ?? [];
-                    const referencedStation =
-                      alert.entity_id && stationsById.has(alert.entity_id)
-                        ? stationsById.get(alert.entity_id)!
-                        : alert.entity_type === 'station' && alert.entity_id
-                          ? { station_id: alert.entity_id, name: alert.entity_id }
-                          : null;
-                    const diagnosisText =
-                      alert.diagnosis && alert.diagnosis.trim().length > 0
-                        ? alert.diagnosis
-                        : alert.detail;
+                    {hasActiveFilter && (
+                      <div className="mt-1.5 font-mono text-[10px] text-slate-400">
+                        Filtered view: showing {filteredTopFixes.length} of{' '}
+                        {(triage.top_fixes ?? []).length} root causes.
+                      </div>
+                    )}
+                  </div>
 
-                    return (
-                      <article
-                        key={alert.fingerprint}
-                        onClick={() => toggleExpanded(alert.fingerprint)}
-                        className={`cad-surface cursor-pointer rounded-md border-l-2 p-3.5 transition-colors hover:border-[#2c3f5c] ${borderAccent} ${
-                          isExpanded ? 'ring-1 ring-[#2a3c58]' : ''
-                        } ${alert.muted ? 'opacity-65' : ''}`}
+                  {/* Top Fixes Ranked List */}
+                  {filteredTopFixes.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-[#1e2a3d] bg-[#0b1019] p-8 text-center">
+                      <div className="font-mono text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                        {(triage.top_fixes ?? []).length === 0
+                          ? 'No Action-Required Root Causes'
+                          : 'No Matching Root Causes'}
+                      </div>
+                      <p className="mt-1 text-xs text-slate-400">
+                        {(triage.top_fixes ?? []).length === 0
+                          ? 'All urgent factory, train, and power root causes are currently clear.'
+                          : 'No ranked root-cause incidents match the active category or search filter.'}
+                      </p>
+                    </div>
+                  ) : (
+                    <section className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider text-amber-300">
+                          <AlertTriangle className="h-3.5 w-3.5" />
+                          <span>Ranked Root-Cause Fixes</span>
+                          <span className="cad-num rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
+                            {filteredTopFixes.length}
+                          </span>
+                        </div>
+                        <span className="font-mono text-[10px] text-slate-500">
+                          Hover score for ranking factors
+                        </span>
+                      </div>
+
+                      <div className="space-y-3">
+                        {filteredTopFixes.map((incident) => renderTopFixCard(incident))}
+                      </div>
+                    </section>
+                  )}
+
+                  {/* Collapsed-by-default Secondary Drawers */}
+                  <div className="space-y-2.5 border-t border-[#1e2a3d] pt-4">
+                    {/* Expected Back-Pressure (Full Buffers) Drawer */}
+                    <section className="overflow-hidden rounded-md border border-emerald-500/25 bg-[#0a1119]">
+                      <button
+                        type="button"
+                        onClick={() => setExpectedDrawerOpen((prev) => !prev)}
+                        aria-expanded={expectedDrawerOpen}
+                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-emerald-500/10"
                       >
-                        {/* Top Header & Badges */}
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <SeverityBadge severity={alert.severity} />
-                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
-                              {alert.category}
-                            </span>
-                            <span className="font-mono text-[10px] text-slate-400">
-                              {alert.code}
-                            </span>
-                            {alert.inferred && <InferredBadge />}
-                            {alert.is_legacy && <LegacyBadge />}
-                            {hasQuickFix && (
-                              <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
-                                <Wrench className="h-2.5 w-2.5" />
-                                1-CLICK FIX
+                        <div className="flex items-center gap-2">
+                          <PackageCheck className="h-4 w-4 shrink-0 text-emerald-400" />
+                          <div>
+                            <div className="flex items-center gap-2 font-mono text-xs font-semibold text-emerald-200">
+                              <span>
+                                Expected Back-Pressure (Full Buffers) (
+                                {filteredExpectedBackpressure.length})
                               </span>
-                            )}
-                            {alert.muted && (
-                              <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                                <BellOff className="h-2.5 w-2.5" />
-                                MUTED
-                              </span>
-                            )}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              Healthy full output buffers paused by downstream saturation
+                            </div>
                           </div>
-
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleExpanded(alert.fingerprint);
-                            }}
-                            className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white"
-                            aria-expanded={isExpanded}
-                            title={isExpanded ? 'Collapse diagnosis' : 'Expand diagnosis and actions'}
-                          >
-                            {isExpanded ? (
-                              <>
-                                <ChevronDown className="h-3 w-3 text-cyan-300" />
-                                Hide
-                              </>
-                            ) : (
-                              <>
-                                <ChevronRight className="h-3 w-3 text-slate-400" />
-                                Diagnose
-                              </>
-                            )}
-                          </button>
                         </div>
 
-                        <h3 className="mt-2 text-xs font-semibold text-slate-100">
-                          {alert.title}
-                        </h3>
-                        {referencedStation && (
-                          <div
-                            className="mt-1.5"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <StationPill
-                              station={referencedStation}
-                              size="sm"
-                              onFactoryClick={(fid) => {
-                                setSelectedFactoryId(fid);
-                                setActiveView('map');
-                                setAlertDrawerOpen(false);
-                              }}
-                            />
-                          </div>
-                        )}
-                        <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                          {alert.detail}
-                        </p>
+                        <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-slate-400">
+                          {expectedDrawerOpen ? (
+                            <>
+                              <ChevronDown className="h-4 w-4 text-emerald-300" />
+                              Collapse
+                            </>
+                          ) : (
+                            <>
+                              <ChevronRight className="h-4 w-4 text-slate-400" />
+                              Expand
+                            </>
+                          )}
+                        </span>
+                      </button>
 
-                        {alert.muted && (alert.mute_reason || alert.muted_until) && (
-                          <div className="mt-2 rounded bg-[#0b1019] px-2.5 py-1.5 font-mono text-[10px] text-slate-400">
-                            {alert.mute_reason && <span>Reason: {alert.mute_reason}. </span>}
-                            {alert.muted_until && <span>Until: {alert.muted_until}</span>}
-                          </div>
-                        )}
+                      {expectedDrawerOpen && (
+                        <div className="space-y-2 border-t border-emerald-500/20 p-3">
+                          {filteredExpectedBackpressure.length === 0 ? (
+                            <p className="py-2 text-center font-mono text-[11px] text-slate-500">
+                              No expected back-pressure incidents match the current filter.
+                            </p>
+                          ) : (
+                            filteredExpectedBackpressure.map((incident) =>
+                              renderSecondaryIncidentCard(incident, 'emerald'),
+                            )
+                          )}
+                        </div>
+                      )}
+                    </section>
 
-                        {/* Expanded Actionable Diagnosis & Remediation Panel */}
-                        {isExpanded && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="mt-3 space-y-3 rounded-md border border-[#243349] bg-[#080d15] p-3"
+                    {/* Advisory / Rail Hygiene Drawer */}
+                    <section className="overflow-hidden rounded-md border border-sky-500/25 bg-[#0a1119]">
+                      <button
+                        type="button"
+                        onClick={() => setAdvisoryDrawerOpen((prev) => !prev)}
+                        aria-expanded={advisoryDrawerOpen}
+                        className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-sky-500/10"
+                      >
+                        <div className="flex items-center gap-2">
+                          <Compass className="h-4 w-4 shrink-0 text-sky-400" />
+                          <div>
+                            <div className="flex items-center gap-2 font-mono text-xs font-semibold text-sky-200">
+                              <span>
+                                Advisory / Rail Hygiene ({filteredAdvisory.length})
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              Rail signal hygiene, optimization hints, and informational notices
+                            </div>
+                          </div>
+                        </div>
+
+                        <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-slate-400">
+                          {advisoryDrawerOpen ? (
+                            <>
+                              <ChevronDown className="h-4 w-4 text-sky-300" />
+                              Collapse
+                            </>
+                          ) : (
+                            <>
+                              <ChevronRight className="h-4 w-4 text-slate-400" />
+                              Expand
+                            </>
+                          )}
+                        </span>
+                      </button>
+
+                      {advisoryDrawerOpen && (
+                        <div className="space-y-2 border-t border-sky-500/20 p-3">
+                          {filteredAdvisory.length === 0 ? (
+                            <p className="py-2 text-center font-mono text-[11px] text-slate-500">
+                              No advisory or rail hygiene items match the current filter.
+                            </p>
+                          ) : (
+                            filteredAdvisory.map((incident) =>
+                              renderSecondaryIncidentCard(incident, 'sky'),
+                            )
+                          )}
+                        </div>
+                      )}
+                    </section>
+                  </div>
+                </>
+              )}
+            </>
+          ) : (
+            /* All Raw Alerts Mode (Preserved Existing Behavior) */
+            <>
+              {loading && !data && (
+                <div className="flex items-center gap-2 py-12 font-mono text-xs text-slate-400">
+                  <RefreshCw className="h-4 w-4 animate-spin text-amber-400" />
+                  Loading diagnostics and alerts...
+                </div>
+              )}
+
+              {!loading && filteredAlerts.length === 0 && (
+                <div className="rounded-lg border border-dashed border-[#1e2a3d] bg-[#0b1019] p-10 text-center">
+                  <div className="font-mono text-xs font-semibold uppercase tracking-wider text-emerald-300">
+                    All Clear
+                  </div>
+                  <p className="mt-1 text-xs text-slate-400">
+                    No active alerts match the current filter settings.
+                  </p>
+                </div>
+              )}
+
+              {SEVERITY_ORDER.map((sev) => {
+                const list = grouped[sev];
+                if (list.length === 0) return null;
+
+                const Icon =
+                  sev === 'critical'
+                    ? AlertOctagon
+                    : sev === 'warning'
+                      ? AlertTriangle
+                      : Info;
+                const headerColor =
+                  sev === 'critical'
+                    ? 'text-rose-300'
+                    : sev === 'warning'
+                      ? 'text-amber-300'
+                      : 'text-sky-300';
+                const borderAccent = getSeverityBorderAccent(sev);
+
+                return (
+                  <section key={sev} className="space-y-2.5">
+                    <div
+                      className={`flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider ${headerColor}`}
+                    >
+                      <Icon className="h-3.5 w-3.5" />
+                      <span>{sev}</span>
+                      <span className="cad-num rounded bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-300">
+                        {list.length}
+                      </span>
+                    </div>
+
+                    <div className="space-y-2">
+                      {list.map((alert) => {
+                        const isExpanded = Boolean(expandedFingerprints[alert.fingerprint]);
+                        const hasQuickFix = Boolean(alert.quick_fix_op);
+                        const recommendedActions = alert.recommended_actions ?? [];
+                        const referencedStation = getReferencedStation(alert);
+                        const diagnosisText =
+                          alert.diagnosis && alert.diagnosis.trim().length > 0
+                            ? alert.diagnosis
+                            : alert.detail;
+                        const contextualActions = renderContextualQuickActions(alert);
+
+                        return (
+                          <article
+                            key={alert.fingerprint}
+                            onClick={() => toggleExpanded(alert.fingerprint)}
+                            className={`cad-surface cursor-pointer rounded-md border-l-2 p-3.5 transition-colors hover:border-[#2c3f5c] ${borderAccent} ${
+                              isExpanded ? 'ring-1 ring-[#2a3c58]' : ''
+                            } ${alert.muted ? 'opacity-65' : ''}`}
                           >
-                            {/* Root-cause Diagnosis callout */}
-                            <div className="rounded border border-cyan-500/25 border-l-2 border-l-cyan-400 bg-[#0c1421] px-3 py-2.5">
-                              <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
-                                <Stethoscope className="h-3.5 w-3.5" />
-                                Root-Cause Diagnosis
+                            {/* Top Header & Badges */}
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <SeverityBadge severity={alert.severity} />
+                                <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+                                  {alert.category}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400">
+                                  {alert.code}
+                                </span>
+                                {alert.inferred && <InferredBadge />}
+                                {alert.is_legacy && <LegacyBadge />}
+                                {hasQuickFix && (
+                                  <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
+                                    <Wrench className="h-2.5 w-2.5" />
+                                    1-CLICK FIX
+                                  </span>
+                                )}
+                                {alert.muted && (
+                                  <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                                    <BellOff className="h-2.5 w-2.5" />
+                                    MUTED
+                                  </span>
+                                )}
                               </div>
-                              <p className="mt-1.5 text-xs leading-relaxed text-slate-200">
-                                {diagnosisText}
-                              </p>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleExpanded(alert.fingerprint);
+                                }}
+                                className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white"
+                                aria-expanded={isExpanded}
+                                title={
+                                  isExpanded
+                                    ? 'Collapse diagnosis'
+                                    : 'Expand diagnosis and actions'
+                                }
+                              >
+                                {isExpanded ? (
+                                  <>
+                                    <ChevronDown className="h-3 w-3 text-cyan-300" />
+                                    Hide
+                                  </>
+                                ) : (
+                                  <>
+                                    <ChevronRight className="h-3 w-3 text-slate-400" />
+                                    Diagnose
+                                  </>
+                                )}
+                              </button>
                             </div>
 
-                            {/* Numbered Recommended Actions checklist */}
-                            {recommendedActions.length > 0 && (
-                              <div>
-                                <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-                                  <ListChecks className="h-3.5 w-3.5" />
-                                  Recommended Actions
+                            <h3 className="mt-2 text-xs font-semibold text-slate-100">
+                              {alert.title}
+                            </h3>
+                            {referencedStation && (
+                              <div
+                                className="mt-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <StationPill
+                                  station={referencedStation}
+                                  size="sm"
+                                  onFactoryClick={(fid) => {
+                                    setSelectedFactoryId(fid);
+                                    setActiveView('map');
+                                    setAlertDrawerOpen(false);
+                                  }}
+                                />
+                              </div>
+                            )}
+                            <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                              {alert.detail}
+                            </p>
+
+                            {alert.muted && (alert.mute_reason || alert.muted_until) && (
+                              <div className="mt-2 rounded bg-[#0b1019] px-2.5 py-1.5 font-mono text-[10px] text-slate-400">
+                                {alert.mute_reason && (
+                                  <span>Reason: {alert.mute_reason}. </span>
+                                )}
+                                {alert.muted_until && (
+                                  <span>Until: {alert.muted_until}</span>
+                                )}
+                              </div>
+                            )}
+
+                            {/* Expanded Actionable Diagnosis & Remediation Panel */}
+                            {isExpanded && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="mt-3 space-y-3 rounded-md border border-[#243349] bg-[#080d15] p-3"
+                              >
+                                {/* Root-cause Diagnosis callout */}
+                                <div className="rounded border border-cyan-500/25 border-l-2 border-l-cyan-400 bg-[#0c1421] px-3 py-2.5">
+                                  <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                                    <Stethoscope className="h-3.5 w-3.5" />
+                                    Root-Cause Diagnosis
+                                  </div>
+                                  <p className="mt-1.5 text-xs leading-relaxed text-slate-200">
+                                    {diagnosisText}
+                                  </p>
                                 </div>
-                                <ol className="mt-2 space-y-1.5">
-                                  {recommendedActions.map((step, idx) => (
-                                    <li
-                                      key={`${alert.fingerprint}-step-${idx}`}
-                                      className="flex items-start gap-2 rounded border border-[#1a2536] bg-[#0b111c] px-2.5 py-2 text-xs leading-relaxed text-slate-300"
-                                    >
-                                      <span className="cad-num mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-amber-500/40 bg-amber-500/10 font-mono text-[10px] font-semibold text-amber-200">
-                                        {idx + 1}
-                                      </span>
-                                      <span>{step}</span>
-                                    </li>
-                                  ))}
-                                </ol>
-                              </div>
-                            )}
 
-                            {/* Direct Contextual Action Buttons inside Expanded Panel */}
-                            {(canHighlightItemIn3D || hasQuickFix || circuitId !== null) && (
-                              <div className="flex flex-wrap items-center gap-2 border-t border-[#1a2536] pt-2.5">
-                                {canHighlightItemIn3D && factoryId && alert.highlight_item_class && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleOpen3D(factoryId, alert.highlight_item_class)
-                                    }
-                                    className="inline-flex items-center gap-1.5 rounded border border-cyan-400/50 bg-cyan-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-cyan-100 hover:bg-cyan-500/25"
-                                  >
-                                    <Sparkles className="h-3.5 w-3.5 text-cyan-300" />
-                                    Highlight {alert.highlight_item_name || alert.highlight_item_class} in 3D
-                                  </button>
+                                {/* Numbered Recommended Actions checklist */}
+                                {recommendedActions.length > 0 && (
+                                  <div>
+                                    <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                                      <ListChecks className="h-3.5 w-3.5" />
+                                      Recommended Actions
+                                    </div>
+                                    <ol className="mt-2 space-y-1.5">
+                                      {recommendedActions.map((step, idx) => (
+                                        <li
+                                          key={`${alert.fingerprint}-step-${idx}`}
+                                          className="flex items-start gap-2 rounded border border-[#1a2536] bg-[#0b111c] px-2.5 py-2 text-xs leading-relaxed text-slate-300"
+                                        >
+                                          <span className="cad-num mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-amber-500/40 bg-amber-500/10 font-mono text-[10px] font-semibold text-amber-200">
+                                            {idx + 1}
+                                          </span>
+                                          <span>{step}</span>
+                                        </li>
+                                      ))}
+                                    </ol>
+                                  </div>
                                 )}
 
-                                {hasQuickFix && alert.quick_fix_op && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleStageQuickFix(alert.quick_fix_op!)}
-                                    className="inline-flex items-center gap-1.5 rounded border border-emerald-400/55 bg-emerald-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25"
-                                  >
-                                    <Wrench className="h-3.5 w-3.5 text-emerald-300" />
-                                    {alert.quick_fix_label || 'Stage Fix in Patcher'}
-                                  </button>
-                                )}
-
-                                {circuitId !== null && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleInspectCircuit(circuitId)}
-                                    className="inline-flex items-center gap-1.5 rounded border border-amber-400/50 bg-amber-500/15 px-2.5 py-1.5 font-mono text-[11px] font-medium text-amber-100 hover:bg-amber-500/25"
-                                  >
-                                    <Zap className="h-3.5 w-3.5 text-amber-300" />
-                                    Inspect Circuit #{circuitId} in Power Grid
-                                  </button>
+                                {/* Direct Contextual Action Buttons inside Expanded Panel */}
+                                {contextualActions && (
+                                  <div className="border-t border-[#1a2536] pt-2.5">
+                                    {contextualActions}
+                                  </div>
                                 )}
                               </div>
                             )}
-                          </div>
-                        )}
 
-                        {/* Deep-link jump buttons + Snooze / Mute controls */}
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] pt-2.5"
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {canShowOnMap && (
-                              <button
-                                type="button"
-                                onClick={() => handleShowOnMap(alert)}
-                                className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 font-mono text-[11px] text-amber-200 hover:bg-amber-500/20"
-                              >
-                                <MapPin className="h-3 w-3" />
-                                Show on Map
-                              </button>
-                            )}
-                            {canOpen3D && factoryId && (
-                              <button
-                                type="button"
-                                onClick={() => handleOpen3D(factoryId)}
-                                className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 font-mono text-[11px] text-cyan-200 hover:bg-cyan-500/20"
-                              >
-                                <Box className="h-3 w-3" />
-                                Open 3D
-                              </button>
-                            )}
-                            {canInspectTrain && trainId && (
-                              <button
-                                type="button"
-                                onClick={() => handleInspectTrain(alert, trainId)}
-                                className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-1 font-mono text-[11px] text-sky-200 hover:bg-sky-500/20"
-                              >
-                                <TrainFront className="h-3 w-3" />
-                                Inspect Train
-                              </button>
-                            )}
-                          </div>
-
-                          <div className="flex items-center gap-1">
-                            {alert.muted ? (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => handleMuteAction(alert.fingerprint, false)}
-                                className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-50"
-                              >
-                                <Volume2 className="h-3 w-3" />
-                                Unmute
-                              </button>
-                            ) : (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => handleMuteAction(alert.fingerprint, true, 1)}
-                                  className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-2 py-1 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50"
-                                  title="Snooze for 1 hour"
-                                >
-                                  <Clock className="h-3 w-3" />
-                                  1h
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => handleMuteAction(alert.fingerprint, true, 24)}
-                                  className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-2 py-1 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white disabled:opacity-50"
-                                  title="Snooze for 24 hours"
-                                >
-                                  24h
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() =>
-                                    setReasonDraftFor(showReasonBox ? null : alert.fingerprint)
-                                  }
-                                  className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-2 py-1 font-mono text-[10px] text-slate-300 hover:border-rose-500/50 hover:text-rose-200 disabled:opacity-50"
-                                  title="Mute alert indefinitely with optional reason"
-                                >
-                                  <BellOff className="h-3 w-3" />
-                                  Mute
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-
-                        {showReasonBox && (
-                          <div
-                            onClick={(e) => e.stopPropagation()}
-                            className="mt-2.5 flex items-center gap-2 border-t border-[#1e2a3d] pt-2.5"
-                          >
-                            <input
-                              type="text"
-                              value={muteReason}
-                              onChange={(e) => setMuteReason(e.target.value)}
-                              placeholder="Optional mute reason (e.g. intentionally buffered)"
-                              className="flex-1 rounded border border-[#243349] bg-[#080c12] px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
-                            />
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() =>
-                                handleMuteAction(alert.fingerprint, true, null, muteReason)
-                              }
-                              className="rounded border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 font-mono text-[11px] text-rose-200 hover:bg-rose-500/25 disabled:opacity-50"
-                            >
-                              Confirm Mute
-                            </button>
-                          </div>
-                        )}
-                      </article>
-                    );
-                  })}
-                </div>
-              </section>
-            );
-          })}
+                            {/* Deep-link jump buttons + Snooze / Mute controls */}
+                            {renderFooterActions(alert)}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </section>
+                );
+              })}
+            </>
+          )}
         </div>
       </div>
     </div>

@@ -108,6 +108,73 @@ export MAPPER_API_KEY="replace-with-strong-random-key"
 docker compose up -d --build
 ```
 
+### Unraid Setup (Docker GUI with GHCR Image)
+
+Pushes to `main` automatically build and publish `ghcr.io/acalvare/satisfactory-mapper:latest` (plus `sha-<short>` tags) for `linux/amd64` via GitHub Actions (`.github/workflows/docker.yml`).
+
+1. **One-time appdata ownership setup** (the container runs as non-root `mapper`, UID/GID `1000`):
+   ```bash
+   mkdir -p /mnt/user/appdata/satisfactory-mapper
+   chown -R 1000:1000 /mnt/user/appdata/satisfactory-mapper
+   ```
+2. **Optional calibrated terrain overlay**: Copy `terrain_map.png` into `/mnt/user/appdata/satisfactory-mapper/terrain_map.png` (or upload it later via the Settings UI) and ensure it is readable by UID/GID `1000`.
+3. **GHCR visibility note**: After the first GitHub Actions run completes, open the `satisfactory-mapper` package in GitHub Packages and change its visibility to **Public** once so Unraid can pull anonymously. If you prefer to keep the package private, run `docker login ghcr.io` once from the Unraid terminal using a GitHub Personal Access Token with `read:packages`.
+4. **Unraid Docker tab -> Add Container**:
+
+| Field | Type | Value |
+| --- | --- | --- |
+| **Name** | Setting | `satisfactory-mapper` |
+| **Repository** | Setting | `ghcr.io/acalvare/satisfactory-mapper:latest` |
+| **Network Type** | Setting | `bridge` (or your custom Docker network) |
+| **WebUI Port** | Port (TCP) | Container `8000` -> Host `8000` |
+| **Saves Directory** | Path | Container `/saves` -> Host `/mnt/user/appdata/satisfactory/.config/Epic/FactoryGame/Saved/SaveGames/server` (Access Mode: **Read Only**) |
+| **App Data Directory** | Path | Container `/data` -> Host `/mnt/user/appdata/satisfactory-mapper` (Access Mode: **Read/Write**) |
+| **`MAPPER_API_KEY`** | Variable | Strong random API key (recommended on LAN) |
+| **`ALLOW_UNAUTHENTICATED_LOCAL_DEV`** | Variable | Leave `false` (or set `true` only on a trusted private LAN if you intentionally run without `MAPPER_API_KEY`) |
+| **`POLL_INTERVAL_SEC`** | Variable | `15` (optional) |
+| **`PLAN_PATH`** | Variable | `/data/factory-plan.v1.json` (optional) |
+
+## Antigravity Agent Integration (CLI, MCP Server & Skill)
+
+Satisfactory Mapper ships with zero-dependency Python 3 stdlib tooling so Antigravity agents (including a Phase 4 planner in another workspace) can inspect live save telemetry without installing extra Python packages. Both the CLI and MCP server are **strictly read-only / preview-only**: they never auto-export, auto-upload, or auto-load saves on the Dedicated Server.
+
+### Zero-Dependency CLI (`scripts/mapper_cli.py`)
+
+Configure `MAPPER_URL` (default `http://localhost:8000`) and optional `MAPPER_API_KEY` (sent as `X-API-Key`):
+
+```bash
+export MAPPER_URL="http://<unraid-ip>:8000"
+export MAPPER_API_KEY="your-key-if-configured"
+
+python3 scripts/mapper_cli.py triage --format md
+python3 scripts/mapper_cli.py factory "rubber"
+python3 scripts/mapper_cli.py train "aluminum"
+python3 scripts/mapper_cli.py optimize-train <train_id> --mode car_simulated
+python3 scripts/mapper_cli.py balance --deficits-only
+python3 scripts/mapper_cli.py balance --item "Heavy Modular Frame"
+python3 scripts/mapper_cli.py power
+python3 scripts/mapper_cli.py plan-compare
+python3 scripts/mapper_cli.py preview-patch ops.json
+```
+
+Pass `--json` on any subcommand for raw JSON output.
+
+### Stdio MCP Server (`integrations/antigravity/mcp_server.py`)
+
+Implements MCP over newline-delimited JSON-RPC 2.0 on stdin/stdout using only Python 3 stdlib, exposing 10 read-only/preview tools: `get_triage_summary`, `list_factories`, `inspect_factory`, `list_trains`, `inspect_train`, `optimize_train_loop`, `get_item_balance`, `get_power_grid`, `get_plan_comparison`, and `preview_patch`.
+
+### Opt-In Skill & MCP Config Installer
+
+Preview and install the Antigravity skill symlink (`~/.gemini/antigravity/skills/satisfactory-mapper`) and print the ready-to-paste `mcpServers` JSON snippet for `~/.gemini/antigravity/mcp_config.json`:
+
+```bash
+# Preview without modifying ~/.gemini/
+./scripts/install_antigravity_skill.sh --dry-run
+
+# Install symlink and print mcp_config.json snippet
+./scripts/install_antigravity_skill.sh --mapper-url http://<unraid-ip>:8000
+```
+
 ## Surgical `.sav` Export Safety Workflow
 
 All save patching is strictly non-destructive and follows a multi-gate verification workflow:
