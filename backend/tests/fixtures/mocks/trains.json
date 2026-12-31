@@ -1,0 +1,361 @@
+{
+  "trains_list": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "trains": [
+      {
+        "train_id": "train-hmf-01",
+        "actor_id": "Persistent_Level:PersistentLevel.BP_Train_C_2147480100",
+        "timetable_actor_id": "Persistent_Level:PersistentLevel.FGRailroadTimeTable_2147480101",
+        "name": "HMF Distribution",
+        "has_explicit_name": true,
+        "consist": "L-Wr-W-Lr",
+        "loco_count": 2,
+        "wagon_count": 2,
+        "has_rear_loco": true,
+        "is_push_pull": true,
+        "self_driving_enabled": true,
+        "has_timetable": true,
+        "stop_count": 2,
+        "current_stop_index": 1,
+        "is_docked": false,
+        "docked_station_id": null,
+        "is_derailed": false,
+        "stalled_inferred": false,
+        "loop_distance_m": 4319.4,
+        "est_loop_min": 4.2,
+        "max_car_fill_pct": 64.5,
+        "total_load_delta_rate": 18.5,
+        "total_unload_delta_rate": 18.5,
+        "issue_count": 1,
+        "diagnostics": [
+          {
+            "code": "MISSING_NONE_FILTER",
+            "severity": "warning",
+            "message": "Stop 1 (HMF Export) has empty Unload filter without FGNoneDescriptor.",
+            "inferred": false,
+            "stop_index": 0,
+            "station_id": "st-hmf-export",
+            "platform_actor_id": null,
+            "slot_index": null
+          }
+        ]
+      }
+    ]
+  },
+  "train_detail": {
+    "train_id": "train-hmf-01",
+    "actor_id": "Persistent_Level:PersistentLevel.BP_Train_C_2147480100",
+    "timetable_actor_id": "Persistent_Level:PersistentLevel.FGRailroadTimeTable_2147480101",
+    "name": "HMF Distribution",
+    "has_explicit_name": true,
+    "consist": "L-Wr-W-Lr",
+    "loco_count": 2,
+    "wagon_count": 2,
+    "has_rear_loco": true,
+    "is_push_pull": true,
+    "self_driving_enabled": true,
+    "has_timetable": true,
+    "stop_count": 2,
+    "current_stop_index": 1,
+    "is_docked": false,
+    "docked_station_id": null,
+    "is_derailed": false,
+    "stalled_inferred": false,
+    "loop_distance_m": 4319.4,
+    "est_loop_min": 4.2,
+    "max_car_fill_pct": 64.5,
+    "total_load_delta_rate": 18.5,
+    "total_unload_delta_rate": 18.5,
+    "issue_count": 1,
+    "pos_m": { "x": -480.0, "y": 420.0, "z": 28.0 },
+    "diagnostics": [
+      {
+        "code": "MISSING_NONE_FILTER",
+        "severity": "warning",
+        "message": "Stop 1 (HMF Export) has empty Unload filter without FGNoneDescriptor.",
+        "inferred": false,
+        "stop_index": 0,
+        "station_id": "st-hmf-export",
+        "platform_actor_id": null,
+        "slot_index": null
+      }
+    ],
+    "vehicles": [
+      {
+        "slot_index": 0,
+        "actor_id": "Persistent_Level:PersistentLevel.BP_Locomotive_C_1",
+        "vehicle_kind": "locomotive",
+        "class_name": "BP_Locomotive_C",
+        "is_orientation_reversed": false,
+        "cargo_type": "na",
+        "fill_pct": 0.0,
+        "inventory": []
+      },
+      {
+        "slot_index": 1,
+        "actor_id": "Persistent_Level:PersistentLevel.BP_FreightWagon_C_1",
+        "vehicle_kind": "freight_wagon",
+        "class_name": "BP_FreightWagon_C",
+        "is_orientation_reversed": true,
+        "cargo_type": "solid",
+        "fill_pct": 64.5,
+        "inventory": [
+          { "item_class": "Desc_ModularFrameHeavy_C", "display_name": "Heavy Modular Frame", "quantity": 1032.0, "unit": "items", "fill_pct": 64.5 }
+        ]
+      },
+      {
+        "slot_index": 2,
+        "actor_id": "Persistent_Level:PersistentLevel.BP_FreightWagon_C_2",
+        "vehicle_kind": "freight_wagon",
+        "class_name": "BP_FreightWagon_C",
+        "is_orientation_reversed": false,
+        "cargo_type": "empty",
+        "fill_pct": 0.0,
+        "inventory": []
+      },
+      {
+        "slot_index": 3,
+        "actor_id": "Persistent_Level:PersistentLevel.BP_Locomotive_C_2",
+        "vehicle_kind": "locomotive",
+        "class_name": "BP_Locomotive_C",
+        "is_orientation_reversed": true,
+        "cargo_type": "na",
+        "fill_pct": 0.0,
+        "inventory": []
+      }
+    ],
+    "stops": [
+      {
+        "stop_index": 0,
+        "station_id": "st-hmf-export",
+        "station_identifier_path": "Persistent_Level:PersistentLevel.FGTrainStationIdentifier_10",
+        "station_name": "HMF Export (<-HMF)",
+        "is_current_stop": false,
+        "docking_rule_set": {
+          "docking_definition": "TDD_LoadUnloadOnce",
+          "dock_for_duration": 15.0,
+          "is_duration_and_rule": false,
+          "ignore_if_blocked_by_filters": false,
+          "load_filter_descriptors": ["Desc_ModularFrameHeavy_C"],
+          "unload_filter_descriptors": ["/Script/FactoryGame.FGNoneDescriptor"]
+        },
+        "distance_to_next_m": 2159.7,
+        "reachable_from_prev": true
+      },
+      {
+        "stop_index": 1,
+        "station_id": "st-fused-in",
+        "station_identifier_path": "Persistent_Level:PersistentLevel.FGTrainStationIdentifier_11",
+        "station_name": "Fused Frames In (->HMF, ->Alu)",
+        "is_current_stop": true,
+        "docking_rule_set": {
+          "docking_definition": "TDD_LoadUnloadOnce",
+          "dock_for_duration": 15.0,
+          "is_duration_and_rule": false,
+          "ignore_if_blocked_by_filters": false,
+          "load_filter_descriptors": ["/Script/FactoryGame.FGNoneDescriptor"],
+          "unload_filter_descriptors": ["Desc_ModularFrameHeavy_C"]
+        },
+        "distance_to_next_m": 2159.7,
+        "reachable_from_prev": true
+      }
+    ],
+    "bay_alignments": [
+      {
+        "stop_index": 0,
+        "station_id": "st-hmf-export",
+        "station_name": "HMF Export (<-HMF)",
+        "reversed_approach_possible": true,
+        "slots": [
+          {
+            "slot_index": 0,
+            "vehicle_kind": "locomotive",
+            "vehicle_reversed": false,
+            "cargo_type": "na",
+            "bay_index": 0,
+            "platform_actor_id": "Persistent_Level:PersistentLevel.Build_TrainStation_C_10",
+            "platform_kind": "station",
+            "platform_mode": "na",
+            "platform_reversed": false,
+            "mode_matches_filters": true,
+            "can_dock_compatible": true,
+            "notes": null
+          },
+          {
+            "slot_index": 1,
+            "vehicle_kind": "freight_wagon",
+            "vehicle_reversed": true,
+            "cargo_type": "solid",
+            "bay_index": 1,
+            "platform_actor_id": "Persistent_Level:PersistentLevel.Build_TrainDockingStation_C_101",
+            "platform_kind": "freight",
+            "platform_mode": "load",
+            "platform_reversed": true,
+            "mode_matches_filters": true,
+            "can_dock_compatible": true,
+            "notes": null
+          }
+        ]
+      }
+    ],
+    "car_capacities": [
+      {
+        "slot_index": 1,
+        "item_class": "Desc_ModularFrameHeavy_C",
+        "item_name": "Heavy Modular Frame",
+        "cargo_type": "solid",
+        "stack_size": 50,
+        "car_capacity_units": 1600.0,
+        "unit": "items",
+        "max_throughput_per_min": 380.95,
+        "estimated_demand_per_min": 20.0
+      }
+    ],
+    "route_polyline": [
+      { "x": -1220.0, "y": 845.0 },
+      { "x": -480.0, "y": 420.0 },
+      { "x": 690.0, "y": -155.0 }
+    ]
+  },
+  "stations_list": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "stations": [
+      {
+        "station_id": "st-hmf-export",
+        "actor_id": "Persistent_Level:PersistentLevel.Build_TrainStation_C_10",
+        "identifier_path": "Persistent_Level:PersistentLevel.FGTrainStationIdentifier_10",
+        "name": "HMF Export (<-HMF)",
+        "pos_m": { "x": -1220.0, "y": 845.0, "z": 24.0 },
+        "heading_deg": 90.0,
+        "direction_ambiguous": false,
+        "is_docked": false,
+        "docking_locomotive": null,
+        "platforms": [
+          {
+            "bay_index": 1,
+            "actor_id": "Persistent_Level:PersistentLevel.Build_TrainDockingStation_C_101",
+            "class_name": "Build_TrainDockingStation_C",
+            "platform_kind": "freight",
+            "is_load_mode": true,
+            "is_orientation_reversed": true,
+            "has_docked_actor": false,
+            "is_load_unloading": false,
+            "can_flip_safely": true,
+            "flip_block_reason": null,
+            "inventory": [
+              { "item_class": "Desc_ModularFrameHeavy_C", "display_name": "Heavy Modular Frame", "quantity": 450.0, "unit": "items", "fill_pct": 18.75 }
+            ],
+            "fill_pct": 18.75,
+            "smoothed_load_rate_raw": 0.31,
+            "smoothed_load_rate_unit_unverified": true,
+            "delta_rate_per_min": 18.5
+          }
+        ],
+        "serving_train_ids": ["train-hmf-01"],
+        "serving_train_names": ["HMF Distribution"]
+      }
+    ]
+  },
+  "optimize_loop": {
+    "train_id": "train-hmf-01",
+    "mode": "car_simulated",
+    "algorithm_used": "held_karp_exact",
+    "feasible": true,
+    "infeasibility_reason": null,
+    "current_order": [0, 1],
+    "optimized_order": [0, 1],
+    "current_distance_m": 4319.4,
+    "optimized_distance_m": 4319.4,
+    "distance_saved_m": 0.0,
+    "current_loop_min": 4.2,
+    "optimized_loop_min": 4.2,
+    "time_saved_min": 0.0,
+    "proposed_stops": [],
+    "car_simulation_trace": [
+      {
+        "stop_index": 0,
+        "station_name": "HMF Export (<-HMF)",
+        "car_fills_pct": { "1": 64.5 },
+        "overflow_detected": false,
+        "contamination_detected": false
+      },
+      {
+        "stop_index": 1,
+        "station_name": "Fused Frames In (->HMF, ->Alu)",
+        "car_fills_pct": { "1": 0.0 },
+        "overflow_detected": false,
+        "contamination_detected": false
+      }
+    ],
+    "map_polyline_before": [
+      { "x": -1220.0, "y": 845.0 },
+      { "x": 690.0, "y": -155.0 }
+    ],
+    "map_polyline_after": [
+      { "x": -1220.0, "y": 845.0 },
+      { "x": 690.0, "y": -155.0 }
+    ]
+  },
+  "patch_preview": {
+    "source_snapshot_id": 2,
+    "source_save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "latest_snapshot_id": 2,
+    "snapshot_drifted": false,
+    "rollback_window_sec": 420,
+    "is_edited_save_notice": "Exported save leaves SaveDataHash unmodified per Coffee Stain guidance and will be flagged IsEditedSave.",
+    "can_export": true,
+    "blocking_errors": [],
+    "warnings": [],
+    "diffs": [
+      {
+        "target_type": "timetable",
+        "target_id": "train-hmf-01",
+        "target_name": "HMF Distribution",
+        "field": "mStops[0].DockingRuleSet.UnloadFilterDescriptors",
+        "before": [],
+        "after": ["/Script/FactoryGame.FGNoneDescriptor"],
+        "warning": null
+      }
+    ],
+    "affected_trains": ["train-hmf-01"],
+    "affected_stations": [],
+    "affected_platforms": []
+  },
+  "patch_export": {
+    "export_id": 1,
+    "source_snapshot_id": 2,
+    "output_save_name": "Grassy_Boi_patched_20261231_1015",
+    "output_path": "data/exports/Grassy_Boi_patched_20261231_1015.sav",
+    "backup_path": "data/exports/backup_Grassy_Boi_20261231_1015.sav",
+    "verified": true,
+    "verification_checks": [
+      { "name": "chunk_eof_alignment", "passed": true, "detail": "1084 chunks decompressed cleanly to exact EOF." },
+      { "name": "object_count_preserved", "passed": true, "detail": "112106 persistent objects preserved." },
+      { "name": "untouched_objects_sha256", "passed": true, "detail": "112105 untouched objects match byte-for-byte." },
+      { "name": "semantic_validation", "passed": true, "detail": "Station refs, filters, stop count <= 100, and mCurrentStop verified." }
+    ],
+    "local_client_tested": false,
+    "rollback_window_sec": 420,
+    "is_edited_save_notice": "Exported save leaves SaveDataHash unmodified per Coffee Stain guidance and will be flagged IsEditedSave.",
+    "diffs": []
+  },
+  "exports_list": {
+    "exports": [
+      {
+        "id": 1,
+        "created_at": "2026-12-31T10:15:00Z",
+        "source_snapshot_id": 2,
+        "source_save": "latest.sav",
+        "output_save_name": "Grassy_Boi_patched_20261231_1015",
+        "output_path": "data/exports/Grassy_Boi_patched_20261231_1015.sav",
+        "backup_path": "data/exports/backup_Grassy_Boi_20261231_1015.sav",
+        "verified": true,
+        "local_client_tested": false,
+        "uploaded_as": null,
+        "summary": { "operations_count": 1 }
+      }
+    ]
+  }
+}

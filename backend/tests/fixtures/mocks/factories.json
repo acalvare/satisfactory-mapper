@@ -1,0 +1,349 @@
+{
+  "factories_list": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "hide_legacy": true,
+    "factories": [
+      {
+        "factory_id": "fac-hmf-main",
+        "name": "Heavy Modular Frames Microfactory",
+        "custom_name": "Heavy Modular Frames Microfactory",
+        "is_legacy": false,
+        "linked_plan_id": "mf-hmf-main",
+        "centroid_m": { "x": -1200.0, "y": 850.0, "z": 24.0 },
+        "machine_count": 28,
+        "active_machines": 26,
+        "avg_efficiency": 92.4,
+        "health_status": "degraded",
+        "inferred_flags": [],
+        "power_mw": 462.5,
+        "outputs": [
+          {
+            "item_class": "Desc_ModularFrameHeavy_C",
+            "display_name": "Heavy Modular Frame",
+            "rate_per_min": 18.5,
+            "max_rate_per_min": 20.0,
+            "unit": "items/min",
+            "color": "#60a5fa",
+            "inferred": false
+          }
+        ],
+        "inputs": [
+          {
+            "item_class": "Desc_SteelPipe_C",
+            "display_name": "Steel Pipe",
+            "rate_per_min": 168.0,
+            "max_rate_per_min": 180.0,
+            "unit": "items/min",
+            "color": "#cbd5e1",
+            "inferred": true
+          },
+          {
+            "item_class": "Desc_Cement_C",
+            "display_name": "Concrete",
+            "rate_per_min": 148.0,
+            "max_rate_per_min": 160.0,
+            "unit": "items/min",
+            "color": "#9ca3af",
+            "inferred": true
+          }
+        ],
+        "serving_stations": ["st-hmf-export"],
+        "alert_count": 1
+      },
+      {
+        "factory_id": "fac-starter-iron",
+        "name": "Legacy Grassy Starter Iron",
+        "custom_name": null,
+        "is_legacy": true,
+        "linked_plan_id": null,
+        "centroid_m": { "x": -220.0, "y": 1450.0, "z": 12.0 },
+        "machine_count": 14,
+        "active_machines": 8,
+        "avg_efficiency": 54.0,
+        "health_status": "warning",
+        "inferred_flags": [],
+        "power_mw": 74.0,
+        "outputs": [
+          {
+            "item_class": "Desc_IronPlate_C",
+            "display_name": "Iron Plate",
+            "rate_per_min": 60.0,
+            "max_rate_per_min": 120.0,
+            "unit": "items/min",
+            "color": "#94a3b8",
+            "inferred": false
+          }
+        ],
+        "inputs": [],
+        "serving_stations": [],
+        "alert_count": 1
+      }
+    ]
+  },
+  "factory_detail": {
+    "factory_id": "fac-hmf-main",
+    "name": "Heavy Modular Frames Microfactory",
+    "custom_name": "Heavy Modular Frames Microfactory",
+    "is_legacy": false,
+    "linked_plan_id": "mf-hmf-main",
+    "centroid_m": { "x": -1200.0, "y": 850.0, "z": 24.0 },
+    "machine_count": 28,
+    "active_machines": 26,
+    "avg_efficiency": 92.4,
+    "health_status": "degraded",
+    "inferred_flags": [],
+    "power_mw": 462.5,
+    "outputs": [
+      {
+        "item_class": "Desc_ModularFrameHeavy_C",
+        "display_name": "Heavy Modular Frame",
+        "rate_per_min": 18.5,
+        "max_rate_per_min": 20.0,
+        "unit": "items/min",
+        "color": "#60a5fa",
+        "inferred": false
+      }
+    ],
+    "inputs": [
+      {
+        "item_class": "Desc_SteelPipe_C",
+        "display_name": "Steel Pipe",
+        "rate_per_min": 168.0,
+        "max_rate_per_min": 180.0,
+        "unit": "items/min",
+        "color": "#cbd5e1",
+        "inferred": true
+      }
+    ],
+    "serving_stations": ["st-hmf-export"],
+    "alert_count": 1,
+    "notes": "Two-floor Heavy Encased Frame assembly.",
+    "merged_into_key": null,
+    "machines": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_ManufacturerMk1_C_401",
+        "building_class": "Build_ManufacturerMk1_C",
+        "building_name": "Manufacturer",
+        "recipe_class": "Recipe_Alternate_HeavyEncasedFrame_C",
+        "recipe_name": "Alternate: Heavy Encased Frame",
+        "pos_m": { "x": -1210.0, "y": 840.0, "z": 24.0 },
+        "clock_pct": 100.0,
+        "somersloop_count": 0,
+        "production_boost_pct": 100.0,
+        "power_mw": 55.0,
+        "power_source": "saved_target",
+        "is_producing": true,
+        "is_paused": false,
+        "efficiency_5m": 99.2,
+        "health_status": "healthy",
+        "inferred_flags": [],
+        "input_inventory": [
+          { "item_class": "Desc_SteelPipe_C", "display_name": "Steel Pipe", "quantity": 180.0, "unit": "items", "fill_pct": 90.0 }
+        ],
+        "output_inventory": [
+          { "item_class": "Desc_ModularFrameHeavy_C", "display_name": "Heavy Modular Frame", "quantity": 4.0, "unit": "items", "fill_pct": 8.0 }
+        ]
+      },
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_ManufacturerMk1_C_402",
+        "building_class": "Build_ManufacturerMk1_C",
+        "building_name": "Manufacturer",
+        "recipe_class": "Recipe_Alternate_HeavyEncasedFrame_C",
+        "recipe_name": "Alternate: Heavy Encased Frame",
+        "pos_m": { "x": -1190.0, "y": 840.0, "z": 24.0 },
+        "clock_pct": 100.0,
+        "somersloop_count": 0,
+        "production_boost_pct": 100.0,
+        "power_mw": 55.0,
+        "power_source": "saved_target",
+        "is_producing": false,
+        "is_paused": false,
+        "efficiency_5m": 62.0,
+        "health_status": "starving",
+        "inferred_flags": [],
+        "input_inventory": [
+          { "item_class": "Desc_SteelPipe_C", "display_name": "Steel Pipe", "quantity": 4.0, "unit": "items", "fill_pct": 2.0 }
+        ],
+        "output_inventory": []
+      }
+    ],
+    "recipe_summary": [
+      {
+        "recipe_class": "Recipe_Alternate_HeavyEncasedFrame_C",
+        "recipe_name": "Alternate: Heavy Encased Frame",
+        "building_name": "Manufacturer",
+        "machine_count": 6,
+        "avg_efficiency": 92.4
+      }
+    ],
+    "alerts": [
+      {
+        "fingerprint": "fac-hmf-main:starving:steel-pipe",
+        "severity": "warning",
+        "code": "MACHINE_STARVING",
+        "title": "2 Manufacturers starving for Steel Pipe",
+        "inferred": false
+      }
+    ]
+  },
+  "layout3d": {
+    "snapshot_id": 2,
+    "factory_id": "fac-hmf-main",
+    "factory_name": "Heavy Modular Frames Microfactory",
+    "origin_m": { "x": -1200.0, "y": 850.0, "z": 24.0 },
+    "bounds_m": {
+      "min_x": -40.0,
+      "min_y": 0.0,
+      "min_z": -40.0,
+      "max_x": 40.0,
+      "max_y": 20.0,
+      "max_z": 40.0
+    },
+    "floors": [
+      { "level_index": 0, "z_m": 0.0, "machine_count": 20, "label": "Floor 1 (+24m)" },
+      { "level_index": 1, "z_m": 12.0, "machine_count": 8, "label": "Floor 2 (+36m)" }
+    ],
+    "instances": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_ManufacturerMk1_C_401",
+        "building_class": "Build_ManufacturerMk1_C",
+        "building_name": "Manufacturer",
+        "category": "manufacturer",
+        "pos_m": [-10.0, 0.0, -10.0],
+        "quat": [0.0, 0.0, 0.0, 1.0],
+        "size_m": [18.0, 12.0, 20.0],
+        "floor_index": 0,
+        "health_status": "healthy",
+        "inferred_flags": [],
+        "recipe_name": "Alternate: Heavy Encased Frame",
+        "clock_pct": 100.0,
+        "somersloop_count": 0,
+        "power_mw": 55.0,
+        "efficiency_5m": 99.2
+      },
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_ManufacturerMk1_C_402",
+        "building_class": "Build_ManufacturerMk1_C",
+        "building_name": "Manufacturer",
+        "category": "manufacturer",
+        "pos_m": [10.0, 0.0, -10.0],
+        "quat": [0.0, 0.0, 0.0, 1.0],
+        "size_m": [18.0, 12.0, 20.0],
+        "floor_index": 0,
+        "health_status": "starving",
+        "inferred_flags": [],
+        "recipe_name": "Alternate: Heavy Encased Frame",
+        "clock_pct": 100.0,
+        "somersloop_count": 0,
+        "power_mw": 55.0,
+        "efficiency_5m": 62.0
+      }
+    ],
+    "splines": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_ConveyorBeltMk5_C_901",
+        "kind": "belt",
+        "building_class": "Build_ConveyorBeltMk5_C",
+        "tier": 5,
+        "max_rate": 780.0,
+        "control_points": [
+          { "pos_m": [-10.0, 1.2, 0.0], "arrive_tangent_m": [0.0, 0.0, 12.0], "leave_tangent_m": [0.0, 0.0, 12.0] },
+          { "pos_m": [-10.0, 1.2, 18.0], "arrive_tangent_m": [0.0, 0.0, 12.0], "leave_tangent_m": [0.0, 0.0, 12.0] }
+        ],
+        "traced_item_class": "Desc_ModularFrameHeavy_C",
+        "traced_item_name": "Heavy Modular Frame",
+        "traced_color": "#60a5fa",
+        "inferred": true
+      }
+    ],
+    "lifts": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_ConveyorLiftMk5_C_910",
+        "building_class": "Build_ConveyorLiftMk5_C",
+        "tier": 5,
+        "max_rate": 780.0,
+        "bottom_m": [10.0, 1.2, 2.0],
+        "top_m": [10.0, 13.2, 2.0],
+        "quat": [0.0, 0.0, 0.0, 1.0],
+        "traced_item_class": "Desc_SteelPipe_C",
+        "traced_item_name": "Steel Pipe",
+        "traced_color": "#cbd5e1",
+        "inferred": true
+      }
+    ],
+    "item_legend": [
+      { "item_class": "Desc_ModularFrameHeavy_C", "display_name": "Heavy Modular Frame", "color": "#60a5fa", "unit": "items/min" },
+      { "item_class": "Desc_SteelPipe_C", "display_name": "Steel Pipe", "color": "#cbd5e1", "unit": "items/min" }
+    ]
+  },
+  "flow2d": {
+    "snapshot_id": 2,
+    "factory_id": "fac-hmf-main",
+    "factory_name": "Heavy Modular Frames Microfactory",
+    "nodes": [
+      {
+        "id": "in-steel-pipe",
+        "label": "Steel Pipe (Train In)",
+        "kind": "input",
+        "building_name": "Freight Platform",
+        "machine_count": 1,
+        "avg_efficiency": 93.3,
+        "health_status": "healthy",
+        "power_mw": 50.0,
+        "theoretical_rate_per_min": 180.0,
+        "live_rate_per_min": 168.0
+      },
+      {
+        "id": "stage-hmf",
+        "label": "Alternate: Heavy Encased Frame",
+        "kind": "recipe_stage",
+        "building_name": "Manufacturer",
+        "machine_count": 6,
+        "avg_efficiency": 92.4,
+        "health_status": "degraded",
+        "power_mw": 330.0,
+        "theoretical_rate_per_min": 20.0,
+        "live_rate_per_min": 18.5
+      },
+      {
+        "id": "out-hmf",
+        "label": "HMF Export Station",
+        "kind": "station",
+        "building_name": "Train Station",
+        "machine_count": 1,
+        "avg_efficiency": 92.4,
+        "health_status": "healthy",
+        "power_mw": 50.0,
+        "theoretical_rate_per_min": 20.0,
+        "live_rate_per_min": 18.5
+      }
+    ],
+    "edges": [
+      {
+        "id": "e1",
+        "source": "in-steel-pipe",
+        "target": "stage-hmf",
+        "item_class": "Desc_SteelPipe_C",
+        "item_name": "Steel Pipe",
+        "color": "#cbd5e1",
+        "unit": "items/min",
+        "theoretical_rate_per_min": 180.0,
+        "live_rate_per_min": 168.0,
+        "inferred": true
+      },
+      {
+        "id": "e2",
+        "source": "stage-hmf",
+        "target": "out-hmf",
+        "item_class": "Desc_ModularFrameHeavy_C",
+        "item_name": "Heavy Modular Frame",
+        "color": "#60a5fa",
+        "unit": "items/min",
+        "theoretical_rate_per_min": 20.0,
+        "live_rate_per_min": 18.5,
+        "inferred": true
+      }
+    ]
+  }
+}

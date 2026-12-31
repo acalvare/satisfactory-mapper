@@ -1,0 +1,262 @@
+{
+  "health": {
+    "status": "ok",
+    "version": "0.1.0",
+    "game_version": "1.2.6",
+    "active_snapshot_id": 2,
+    "active_save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "watcher_running": true,
+    "catalog_items_count": 195,
+    "catalog_recipes_count": 872,
+    "api_key_required": false
+  },
+  "snapshots": {
+    "active_snapshot_id": 2,
+    "snapshots": [
+      {
+        "id": 2,
+        "filename": "latest.sav",
+        "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+        "save_timestamp": "2026-12-31T09:57:52Z",
+        "ingested_at": "2026-12-31T10:00:05Z",
+        "build_version": 588266,
+        "play_duration_sec": 1452300,
+        "is_edited_save": false,
+        "total_power_capacity_mw": 48500.0,
+        "total_power_consumption_mw": 31420.5,
+        "factory_count": 24,
+        "train_count": 34,
+        "alert_count_critical": 2,
+        "alert_count_warning": 7,
+        "is_active": true
+      },
+      {
+        "id": 1,
+        "filename": "older.sav",
+        "save_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "save_timestamp": "2026-12-24T03:00:01Z",
+        "ingested_at": "2026-12-31T09:59:50Z",
+        "build_version": 588266,
+        "play_duration_sec": 1398100,
+        "is_edited_save": false,
+        "total_power_capacity_mw": 44200.0,
+        "total_power_consumption_mw": 28910.0,
+        "factory_count": 22,
+        "train_count": 32,
+        "alert_count_critical": 1,
+        "alert_count_warning": 5,
+        "is_active": false
+      }
+    ]
+  },
+  "world_map": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "save_timestamp": "2026-12-31T09:57:52Z",
+    "bounds_m": {
+      "min_x": -3200.0,
+      "min_y": -3000.0,
+      "max_x": 3800.0,
+      "max_y": 3200.0
+    },
+    "terrain_calibration": {
+      "enabled": false,
+      "image_url": null,
+      "opacity": 0.45,
+      "p1_img": { "x": 0.0, "y": 0.0 },
+      "p1_world_m": { "x": -3246.0, "y": -3750.0 },
+      "p2_img": { "x": 1.0, "y": 1.0 },
+      "p2_world_m": { "x": 4253.0, "y": 3750.0 }
+    },
+    "rail_tracks": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_RailroadTrack_C_101",
+        "points": [
+          { "x": -1250.0, "y": 820.0 },
+          { "x": -900.0, "y": 640.0 },
+          { "x": -480.0, "y": 420.0 }
+        ],
+        "length_m": 864.5,
+        "traffic_count": 4,
+        "has_signal_issue": false
+      },
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_RailroadTrack_C_102",
+        "points": [
+          { "x": -480.0, "y": 420.0 },
+          { "x": 120.0, "y": 180.0 },
+          { "x": 680.0, "y": -150.0 }
+        ],
+        "length_m": 1295.2,
+        "traffic_count": 6,
+        "has_signal_issue": true
+      }
+    ],
+    "rail_signals": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_RailroadBlockSignal_C_12",
+        "pos_m": { "x": -480.0, "y": 420.0 },
+        "heading_deg": 32.0,
+        "is_path_signal": false,
+        "is_bidirectional": false,
+        "aspect": "clear",
+        "inferred": true
+      }
+    ],
+    "stations": [
+      {
+        "station_id": "st-hmf-export",
+        "name": "HMF Export (<-HMF)",
+        "pos_m": { "x": -1220.0, "y": 845.0 },
+        "heading_deg": 90.0,
+        "platform_count": 2,
+        "is_docked": false,
+        "direction_ambiguous": false
+      },
+      {
+        "station_id": "st-fused-in",
+        "name": "Fused Frames In (->HMF, ->Alu)",
+        "pos_m": { "x": 690.0, "y": -155.0 },
+        "heading_deg": 270.0,
+        "platform_count": 3,
+        "is_docked": true,
+        "direction_ambiguous": false
+      }
+    ],
+    "trains": [
+      {
+        "train_id": "train-hmf-01",
+        "name": "HMF Distribution",
+        "pos_m": { "x": -480.0, "y": 420.0 },
+        "heading_deg": 32.0,
+        "consist": "L-Wr-W-Lr",
+        "speed_m_s": 28.4,
+        "is_derailed": false,
+        "stalled_inferred": false,
+        "is_docked": false,
+        "next_station_name": "Fused Frames In (->HMF, ->Alu)",
+        "issue_count": 1
+      }
+    ],
+    "factories": [
+      {
+        "factory_id": "fac-hmf-main",
+        "name": "Heavy Modular Frames Microfactory",
+        "centroid_m": { "x": -1200.0, "y": 850.0 },
+        "polygon_m": [
+          { "x": -1260.0, "y": 800.0 },
+          { "x": -1140.0, "y": 800.0 },
+          { "x": -1140.0, "y": 900.0 },
+          { "x": -1260.0, "y": 900.0 }
+        ],
+        "machine_count": 28,
+        "active_machines": 26,
+        "avg_efficiency": 92.4,
+        "health_status": "degraded",
+        "inferred_flags": [],
+        "is_legacy": false,
+        "power_mw": 462.5,
+        "primary_outputs": [
+          {
+            "item_class": "Desc_ModularFrameHeavy_C",
+            "display_name": "Heavy Modular Frame",
+            "rate_per_min": 18.5,
+            "max_rate_per_min": 20.0,
+            "unit": "items/min",
+            "color": "#60a5fa",
+            "inferred": false
+          }
+        ],
+        "alert_count": 1
+      },
+      {
+        "factory_id": "fac-starter-iron",
+        "name": "Legacy Grassy Starter Iron",
+        "centroid_m": { "x": -220.0, "y": 1450.0 },
+        "polygon_m": [
+          { "x": -270.0, "y": 1410.0 },
+          { "x": -170.0, "y": 1410.0 },
+          { "x": -170.0, "y": 1490.0 },
+          { "x": -270.0, "y": 1490.0 }
+        ],
+        "machine_count": 14,
+        "active_machines": 8,
+        "avg_efficiency": 54.0,
+        "health_status": "warning",
+        "inferred_flags": [],
+        "is_legacy": true,
+        "power_mw": 74.0,
+        "primary_outputs": [
+          {
+            "item_class": "Desc_IronPlate_C",
+            "display_name": "Iron Plate",
+            "rate_per_min": 60.0,
+            "max_rate_per_min": 120.0,
+            "unit": "items/min",
+            "color": "#94a3b8",
+            "inferred": false
+          }
+        ],
+        "alert_count": 1
+      }
+    ],
+    "power_circuits": [
+      {
+        "circuit_id": 1,
+        "centroid_m": { "x": 150.0, "y": 200.0 },
+        "capacity_mw": 48500.0,
+        "consumption_mw": 31420.5,
+        "deficit_inferred": false
+      }
+    ],
+    "resource_nodes": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.BP_ResourceNode577",
+        "node_kind": "node",
+        "pos_m": { "x": -1310.0, "y": 890.0 },
+        "resource_class": "Desc_OreIron_C",
+        "resource_name": "Iron Ore",
+        "purity": "pure",
+        "is_tapped": true,
+        "miner_class": "Build_MinerMk3_C",
+        "extraction_rate_per_min": 780.0
+      }
+    ]
+  },
+  "settings": {
+    "save_dir": "/home/alexc/src/satsifactory-mapper/data/test-saves",
+    "poll_interval_sec": 15,
+    "belt_cut_threshold_m": 120.0,
+    "hide_legacy_default": true,
+    "server_api_url": null,
+    "server_tls_fingerprint": null,
+    "server_api_token_configured": false,
+    "terrain_calibration": {
+      "enabled": false,
+      "image_url": null,
+      "opacity": 0.45,
+      "p1_img": { "x": 0.0, "y": 0.0 },
+      "p1_world_m": { "x": -3246.0, "y": -3750.0 },
+      "p2_img": { "x": 1.0, "y": 1.0 },
+      "p2_world_m": { "x": 4253.0, "y": 3750.0 }
+    },
+    "docs_override_active": false,
+    "resource_lookup_count": 459,
+    "plan_loaded": true,
+    "plan_name": "Phase 4 Modular Microfactories"
+  },
+  "server_state": {
+    "configured": false,
+    "reachable": false,
+    "server_name": null,
+    "active_session_name": null,
+    "num_connected_players": 0,
+    "player_limit": 0,
+    "average_tick_rate": null,
+    "is_game_running": false,
+    "is_game_paused": false,
+    "tls_fingerprint_pinned": false,
+    "sessions": [],
+    "error": "Dedicated Server HTTPS API URL is not configured."
+  }
+}

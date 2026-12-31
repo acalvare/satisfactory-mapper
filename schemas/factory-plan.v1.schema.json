@@ -1,0 +1,398 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://satisfactory-mapper.local/schemas/factory-plan.v1.schema.json",
+  "title": "Satisfactory Mapper Factory Plan v1",
+  "description": "Strict machine-validated factory and rail logistics plan targeting Satisfactory 1.2.6 (Build 588266). Item and recipe fields accept either official 1.2.6 ClassName or exact display name resolved via catalog_1_2.json.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "plan_name", "factories"],
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "game_build": {
+      "type": "integer",
+      "default": 588266,
+      "minimum": 1
+    },
+    "plan_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "phase": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10
+    },
+    "tolerance_pct": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 100.0,
+      "default": 5.0
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "notes": {
+      "type": "string"
+    },
+    "global_targets": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/GlobalTarget"
+      }
+    },
+    "stations": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PlanStation"
+      }
+    },
+    "factories": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PlanFactory"
+      }
+    },
+    "train_routes": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/PlanTrainRoute"
+      }
+    }
+  },
+  "$defs": {
+    "Priority": {
+      "type": "string",
+      "enum": ["critical", "high", "medium", "low"]
+    },
+    "FilterSpec": {
+      "description": "Per-stop filter list: [] means None (FGNoneDescriptor), '*' means All, or explicit list of item ClassNames or display names.",
+      "oneOf": [
+        {
+          "type": "string",
+          "const": "*"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ]
+    },
+    "GlobalTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item", "target_net_per_min"],
+      "properties": {
+        "item": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target_net_per_min": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "purpose": {
+          "type": "string",
+          "enum": ["space_elevator", "sink", "stockpile", "power", "other"],
+          "default": "other"
+        },
+        "priority": {
+          "$ref": "#/$defs/Priority",
+          "default": "medium"
+        }
+      }
+    },
+    "PlanStationBay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bay_index", "direction"],
+      "properties": {
+        "bay_index": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "direction": {
+          "type": "string",
+          "enum": ["load", "unload", "empty"]
+        },
+        "item": {
+          "type": ["string", "null"]
+        },
+        "owner_train": {
+          "type": ["string", "null"]
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "PlanStation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["station_id", "name_hint", "bays"],
+      "properties": {
+        "station_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name_hint": {
+          "type": "string",
+          "minLength": 1
+        },
+        "is_merged": {
+          "type": "boolean",
+          "default": false
+        },
+        "bays": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlanStationBay"
+          }
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "CoordsMeters": {
+      "description": "Unreal X, Y (and optional Z) coordinates divided by 100 (meters).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": "number" }
+      }
+    },
+    "MatchHints": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "station_names": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": []
+        },
+        "primary_output_item": {
+          "type": "string"
+        },
+        "approx_coords_m": {
+          "$ref": "#/$defs/CoordsMeters"
+        },
+        "radius_m": {
+          "type": "number",
+          "minimum": 1.0,
+          "default": 250.0
+        }
+      }
+    },
+    "FactoryOutput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item", "target_per_min"],
+      "properties": {
+        "item": { "type": "string", "minLength": 1 },
+        "target_per_min": { "type": "number", "minimum": 0.0 },
+        "is_primary": { "type": "boolean", "default": false }
+      }
+    },
+    "FactoryInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item", "target_per_min"],
+      "properties": {
+        "item": { "type": "string", "minLength": 1 },
+        "target_per_min": { "type": "number", "minimum": 0.0 },
+        "supply_mode": {
+          "type": "string",
+          "enum": ["train", "local", "drone", "belt", "pipe", "truck"],
+          "default": "local"
+        }
+      }
+    },
+    "FactoryByproduct": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item", "target_per_min", "disposition"],
+      "properties": {
+        "item": { "type": "string", "minLength": 1 },
+        "target_per_min": { "type": "number", "minimum": 0.0 },
+        "disposition": {
+          "type": "string",
+          "enum": ["sink", "rail", "local", "recycle", "burn"]
+        }
+      }
+    },
+    "FactorySink": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["item"],
+      "properties": {
+        "item": { "type": "string", "minLength": 1 },
+        "expected_overflow_only": { "type": "boolean", "default": true }
+      }
+    },
+    "FactoryRecipePlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["recipe", "building", "target_machine_count"],
+      "properties": {
+        "recipe": { "type": "string", "minLength": 1 },
+        "building": { "type": "string", "minLength": 1 },
+        "target_machine_count": { "type": "integer", "minimum": 1 },
+        "target_clock_sum": { "type": "number", "minimum": 0.0 },
+        "somersloop_count": { "type": "integer", "minimum": 0, "default": 0 },
+        "power_shard_count": { "type": "integer", "minimum": 0, "default": 0 }
+      }
+    },
+    "PlanFactory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plan_id", "name", "outputs"],
+      "properties": {
+        "plan_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "category": {
+          "type": "string",
+          "enum": ["extraction", "smelting", "intermediate", "advanced", "endgame", "power", "logistics", "other"],
+          "default": "intermediate"
+        },
+        "priority": {
+          "$ref": "#/$defs/Priority",
+          "default": "medium"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["planned", "in_progress", "built", "legacy"],
+          "default": "planned"
+        },
+        "match_hints": {
+          "$ref": "#/$defs/MatchHints"
+        },
+        "outputs": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/FactoryOutput" }
+        },
+        "inputs": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/FactoryInput" }
+        },
+        "byproducts": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/FactoryByproduct" }
+        },
+        "sinks": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/FactorySink" }
+        },
+        "recipes": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/FactoryRecipePlan" }
+        },
+        "target_power_mw": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "WaitRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["load_unload_once", "fully_load_unload"]
+        },
+        "duration_sec": {
+          "type": "number",
+          "minimum": 0.0,
+          "default": 15.0
+        },
+        "is_and_rule": {
+          "type": "boolean",
+          "default": false
+        },
+        "ignore_if_blocked_by_filters": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "PlanTrainCar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["slot_index", "item"],
+      "properties": {
+        "slot_index": { "type": "integer", "minimum": 1 },
+        "item": { "type": "string", "minLength": 1 },
+        "target_throughput_per_min": { "type": "number", "minimum": 0.0 },
+        "cargo_type": {
+          "type": "string",
+          "enum": ["solid", "fluid"]
+        }
+      }
+    },
+    "PlanTrainStop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["station_name_hint", "load", "unload"],
+      "properties": {
+        "station_id": { "type": "string" },
+        "station_name_hint": { "type": "string", "minLength": 1 },
+        "load": { "$ref": "#/$defs/FilterSpec" },
+        "unload": { "$ref": "#/$defs/FilterSpec" },
+        "wait_rule": { "$ref": "#/$defs/WaitRule" }
+      }
+    },
+    "PlanTrainRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["route_id", "name", "stops"],
+      "properties": {
+        "route_id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "train_name_hint": { "type": "string" },
+        "locked": { "type": "boolean", "default": false },
+        "fleet_count": { "type": "integer", "minimum": 1, "default": 1 },
+        "consist": {
+          "type": "string",
+          "pattern": "^(L|Lr|W|Wr)(-(L|Lr|W|Wr))*$"
+        },
+        "expected_loop_min": { "type": "number", "minimum": 0.1 },
+        "cars": {
+          "type": "array",
+          "default": [],
+          "items": { "$ref": "#/$defs/PlanTrainCar" }
+        },
+        "stops": {
+          "type": "array",
+          "minLength": 1,
+          "maxLength": 100,
+          "items": { "$ref": "#/$defs/PlanTrainStop" }
+        },
+        "notes": { "type": "string" }
+      }
+    }
+  }
+}

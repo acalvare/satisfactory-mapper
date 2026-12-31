@@ -1,0 +1,476 @@
+{
+  "balance": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "hide_legacy": true,
+    "items": [
+      {
+        "item_class": "Desc_ModularFrameHeavy_C",
+        "display_name": "Heavy Modular Frame",
+        "form": "RF_SOLID",
+        "unit": "items/min",
+        "stack_size": 50,
+        "color": "#60a5fa",
+        "max_prod": 20.0,
+        "live_prod": 18.5,
+        "max_cons": 16.0,
+        "live_cons": 16.0,
+        "net_max": 4.0,
+        "net_live": 2.5,
+        "rail_capacity": 380.95,
+        "sink_rate": 0.0,
+        "stored_total": 1482.0,
+        "producer_count": 6,
+        "consumer_count": 4,
+        "status": "surplus"
+      },
+      {
+        "item_class": "Desc_Water_C",
+        "display_name": "Water",
+        "form": "RF_LIQUID",
+        "unit": "m3/min",
+        "stack_size": 50000,
+        "color": "#7ab0d4",
+        "max_prod": 3600.0,
+        "live_prod": 3420.0,
+        "max_cons": 3420.0,
+        "live_cons": 3420.0,
+        "net_max": 180.0,
+        "net_live": 0.0,
+        "rail_capacity": 0.0,
+        "sink_rate": 0.0,
+        "stored_total": 420.5,
+        "producer_count": 30,
+        "consumer_count": 19,
+        "status": "balanced"
+      }
+    ]
+  },
+  "item_locations": {
+    "snapshot_id": 2,
+    "item_class": "Desc_ModularFrameHeavy_C",
+    "display_name": "Heavy Modular Frame",
+    "locations": [
+      {
+        "kind": "producer",
+        "entity_id": "fac-hmf-main",
+        "label": "Heavy Modular Frames Microfactory",
+        "factory_id": "fac-hmf-main",
+        "factory_name": "Heavy Modular Frames Microfactory",
+        "pos_m": { "x": -1200.0, "y": 850.0, "z": 24.0 },
+        "rate_per_min": 18.5,
+        "stored_units": 24.0,
+        "unit": "items"
+      },
+      {
+        "kind": "platform",
+        "entity_id": "Persistent_Level:PersistentLevel.Build_TrainDockingStation_C_101",
+        "label": "HMF Export (<-HMF) Bay 1",
+        "factory_id": "fac-hmf-main",
+        "factory_name": "Heavy Modular Frames Microfactory",
+        "pos_m": { "x": -1220.0, "y": 845.0, "z": 24.0 },
+        "rate_per_min": 18.5,
+        "stored_units": 450.0,
+        "unit": "items"
+      }
+    ]
+  },
+  "power": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "total_capacity_mw": 48500.0,
+    "total_production_mw": 48500.0,
+    "total_consumption_mw": 31420.5,
+    "total_max_consumption_mw": 39810.0,
+    "total_battery_stored_mwh": 1200.0,
+    "total_battery_capacity_mwh": 1200.0,
+    "circuits": [
+      {
+        "circuit_id": 1,
+        "capacity_mw": 48500.0,
+        "production_mw": 48500.0,
+        "consumption_mw": 31420.5,
+        "max_consumption_mw": 39810.0,
+        "headroom_mw": 17079.5,
+        "utilization_pct": 64.78,
+        "battery_count": 12,
+        "battery_stored_mwh": 1200.0,
+        "battery_capacity_mwh": 1200.0,
+        "battery_pct": 100.0,
+        "deficit_inferred": false,
+        "inferred": true,
+        "alien_power_boost_pct": 10.0,
+        "generators": [
+          {
+            "building_class": "Build_GeneratorFuel_C",
+            "building_name": "Fuel-Powered Generator",
+            "count": 120,
+            "active_count": 120,
+            "capacity_mw": 30000.0,
+            "production_mw": 30000.0,
+            "fuel_item_class": "Desc_RocketFuel_C",
+            "fuel_item_name": "Rocket Fuel"
+          }
+        ],
+        "fuel_supplies": [
+          {
+            "fuel_item_class": "Desc_RocketFuel_C",
+            "fuel_item_name": "Rocket Fuel",
+            "unit": "m3/min",
+            "demand_per_min": 500.0,
+            "supply_per_min": 600.0,
+            "buffer_units": 2400.0,
+            "minutes_of_buffer": 4.8,
+            "status": "healthy"
+          }
+        ],
+        "top_consumers": [
+          {
+            "factory_id": "fac-hmf-main",
+            "label": "Heavy Modular Frames Microfactory",
+            "consumption_mw": 462.5,
+            "max_consumption_mw": 510.0,
+            "machine_count": 28
+          }
+        ]
+      }
+    ]
+  },
+  "rails_diagnostics": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "total_tracks": 1420,
+    "total_length_m": 46210.5,
+    "block_signals": 439,
+    "path_signals": 0,
+    "bidirectional_pairs": 14,
+    "stations_count": 78,
+    "issues": [
+      {
+        "code": "MISSING_PATH_BEFORE_JUNCTION",
+        "severity": "warning",
+        "title": "Junction entry uses Block Signal instead of Path Signal",
+        "detail": "Replacing entry block signal with a Path Signal reduces cross-traffic deadlock risk.",
+        "inferred": false,
+        "pos_m": { "x": -480.0, "y": 420.0, "z": 28.0 },
+        "actor_id": "Persistent_Level:PersistentLevel.Build_RailroadBlockSignal_C_12",
+        "station_id": null,
+        "train_id": null
+      }
+    ],
+    "segments": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.Build_RailroadTrack_C_102",
+        "length_m": 1295.2,
+        "is_bidirectional": false,
+        "signal_count": 2,
+        "traffic_trains": 6
+      }
+    ]
+  },
+  "macro_graph": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "hide_legacy": true,
+    "nodes": [
+      {
+        "id": "fac-hmf-main",
+        "label": "Heavy Modular Frames Microfactory",
+        "kind": "factory",
+        "health_status": "degraded",
+        "is_legacy": false,
+        "pos_m": { "x": -1200.0, "y": 850.0 },
+        "power_mw": 462.5,
+        "machine_count": 28
+      },
+      {
+        "id": "fac-fused-frames",
+        "label": "Fused Modular Frames",
+        "kind": "factory",
+        "health_status": "healthy",
+        "is_legacy": false,
+        "pos_m": { "x": 690.0, "y": -155.0 },
+        "power_mw": 890.0,
+        "machine_count": 18
+      }
+    ],
+    "edges": [
+      {
+        "id": "macro-e1",
+        "source": "fac-hmf-main",
+        "target": "fac-fused-frames",
+        "transport_mode": "train",
+        "train_name": "HMF Distribution",
+        "item_class": "Desc_ModularFrameHeavy_C",
+        "item_name": "Heavy Modular Frame",
+        "color": "#60a5fa",
+        "rate_per_min": 18.5,
+        "capacity_per_min": 380.95,
+        "unit": "items/min",
+        "utilization_pct": 4.86
+      }
+    ]
+  },
+  "history_trends": {
+    "points": [
+      {
+        "snapshot_id": 1,
+        "save_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "save_timestamp": "2026-12-24T03:00:01Z",
+        "play_duration_sec": 1398100,
+        "total_power_capacity_mw": 44200.0,
+        "total_power_consumption_mw": 28910.0,
+        "factory_count": 22,
+        "train_count": 32,
+        "alert_count_critical": 1,
+        "alert_count_warning": 5
+      },
+      {
+        "snapshot_id": 2,
+        "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+        "save_timestamp": "2026-12-31T09:57:52Z",
+        "play_duration_sec": 1452300,
+        "total_power_capacity_mw": 48500.0,
+        "total_power_consumption_mw": 31420.5,
+        "factory_count": 24,
+        "train_count": 34,
+        "alert_count_critical": 2,
+        "alert_count_warning": 7
+      }
+    ]
+  },
+  "history_diff": {
+    "from_snapshot": {
+      "id": 1,
+      "filename": "older.sav",
+      "save_hash": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+      "save_timestamp": "2026-12-24T03:00:01Z",
+      "ingested_at": "2026-12-31T09:59:50Z",
+      "build_version": 588266,
+      "play_duration_sec": 1398100,
+      "is_edited_save": false,
+      "total_power_capacity_mw": 44200.0,
+      "total_power_consumption_mw": 28910.0,
+      "factory_count": 22,
+      "train_count": 32,
+      "alert_count_critical": 1,
+      "alert_count_warning": 5,
+      "is_active": false
+    },
+    "to_snapshot": {
+      "id": 2,
+      "filename": "latest.sav",
+      "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+      "save_timestamp": "2026-12-31T09:57:52Z",
+      "ingested_at": "2026-12-31T10:00:05Z",
+      "build_version": 588266,
+      "play_duration_sec": 1452300,
+      "is_edited_save": false,
+      "total_power_capacity_mw": 48500.0,
+      "total_power_consumption_mw": 31420.5,
+      "factory_count": 24,
+      "train_count": 34,
+      "alert_count_critical": 2,
+      "alert_count_warning": 7,
+      "is_active": true
+    },
+    "power_capacity_delta_mw": 4300.0,
+    "power_consumption_delta_mw": 2510.5,
+    "factory_deltas": [
+      {
+        "factory_id": "fac-hmf-main",
+        "name": "Heavy Modular Frames Microfactory",
+        "status": "changed",
+        "machine_delta": 2,
+        "efficiency_delta": -5.6,
+        "power_delta_mw": 42.5,
+        "health_before": "healthy",
+        "health_after": "degraded"
+      }
+    ],
+    "item_deltas": [
+      {
+        "item_class": "Desc_ModularFrameHeavy_C",
+        "display_name": "Heavy Modular Frame",
+        "unit": "items/min",
+        "live_prod_delta": 2.5,
+        "live_cons_delta": 2.0,
+        "stored_delta": 312.0
+      }
+    ],
+    "train_deltas": [
+      {
+        "train_id": "train-hmf-01",
+        "train_name": "HMF Distribution",
+        "status": "changed",
+        "stop_count_delta": 0,
+        "issue_count_delta": 1,
+        "loop_distance_delta_m": 0.0
+      }
+    ],
+    "new_alerts": [
+      {
+        "fingerprint": "fac-hmf-main:starving:steel-pipe",
+        "severity": "warning",
+        "code": "MACHINE_STARVING",
+        "title": "2 Manufacturers starving for Steel Pipe",
+        "inferred": false
+      }
+    ],
+    "resolved_alerts": []
+  },
+  "resources": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "total_nodes": 625,
+    "tapped_nodes": 112,
+    "unmapped_purity_count": 513,
+    "summary_by_resource": [
+      {
+        "resource_class": "Desc_OreIron_C",
+        "resource_name": "Iron Ore",
+        "total_nodes": 127,
+        "tapped_nodes": 34,
+        "current_extraction_per_min": 12480.0,
+        "max_extraction_per_min": 42000.0,
+        "unit": "items/min"
+      }
+    ],
+    "nodes": [
+      {
+        "actor_id": "Persistent_Level:PersistentLevel.BP_ResourceNode577",
+        "instance_name": "BP_ResourceNode577",
+        "node_kind": "node",
+        "pos_m": { "x": -1310.0, "y": 890.0, "z": 18.0 },
+        "resource_class": "Desc_OreIron_C",
+        "resource_name": "Iron Ore",
+        "purity": "pure",
+        "is_tapped": true,
+        "miner_actor_id": "Persistent_Level:PersistentLevel.Build_MinerMk3_C_22",
+        "miner_class": "Build_MinerMk3_C",
+        "miner_name": "Miner Mk.3",
+        "clock_pct": 162.5,
+        "current_rate_per_min": 780.0,
+        "max_possible_rate_per_min": 1200.0,
+        "underutilized": true
+      }
+    ]
+  },
+  "alerts": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "hide_legacy": true,
+    "include_muted": false,
+    "critical_count": 1,
+    "warning_count": 2,
+    "info_count": 0,
+    "alerts": [
+      {
+        "fingerprint": "fac-hmf-main:starving:steel-pipe",
+        "severity": "warning",
+        "category": "factory",
+        "code": "MACHINE_STARVING",
+        "title": "2 Manufacturers starving for Steel Pipe",
+        "detail": "Heavy Modular Frames Microfactory efficiency dropped to 92.4%.",
+        "inferred": false,
+        "is_legacy": false,
+        "muted": false,
+        "muted_until": null,
+        "mute_reason": null,
+        "entity_type": "factory",
+        "entity_id": "fac-hmf-main",
+        "pos_m": { "x": -1200.0, "y": 850.0, "z": 24.0 },
+        "deep_link": "/factories/fac-hmf-main"
+      },
+      {
+        "fingerprint": "train-hmf-01:missing-none-filter:0",
+        "severity": "warning",
+        "category": "train",
+        "code": "MISSING_NONE_FILTER",
+        "title": "HMF Distribution stop 1 missing FGNoneDescriptor unload filter",
+        "detail": "Empty unload list defaults to All in Satisfactory unless FGNoneDescriptor is present.",
+        "inferred": false,
+        "is_legacy": false,
+        "muted": false,
+        "muted_until": null,
+        "mute_reason": null,
+        "entity_type": "train",
+        "entity_id": "train-hmf-01",
+        "pos_m": { "x": -1220.0, "y": 845.0, "z": 24.0 },
+        "deep_link": "/trains/train-hmf-01"
+      }
+    ]
+  },
+  "plan_compare": {
+    "snapshot_id": 2,
+    "save_hash": "d3765babe7e7387ff84782f1c35184c9",
+    "plan_loaded": true,
+    "plan_name": "Phase 4 Modular Microfactories",
+    "phase": 4,
+    "tolerance_pct": 5.0,
+    "global_targets": [
+      {
+        "item_class": "Desc_SpaceElevatorPart_7_C",
+        "item_name": "Assembly Director System",
+        "unit": "items/min",
+        "purpose": "space_elevator",
+        "priority": "high",
+        "target_net_per_min": 4.0,
+        "actual_net_per_min": 0.0,
+        "delta_per_min": -4.0,
+        "status": "shortfall"
+      }
+    ],
+    "factories": [
+      {
+        "plan_id": "mf-hmf-main",
+        "plan_name": "Heavy Modular Frames Microfactory",
+        "priority": "high",
+        "planned_status": "built",
+        "matched_factory_id": "fac-hmf-main",
+        "matched_factory_name": "Heavy Modular Frames Microfactory",
+        "match_confidence": "manual",
+        "primary_item_name": "Heavy Modular Frame",
+        "target_per_min": 20.0,
+        "actual_per_min": 18.5,
+        "delta_per_min": -1.5,
+        "target_power_mw": 450.0,
+        "actual_power_mw": 462.5,
+        "status": "under_producing"
+      }
+    ],
+    "trains": [
+      {
+        "route_id": "tr-hmf-dist",
+        "plan_name": "HMF Distribution",
+        "locked": false,
+        "fleet_count_planned": 1,
+        "fleet_count_actual": 1,
+        "matched_train_ids": ["train-hmf-01"],
+        "consist_planned": "L-W-W-L",
+        "consist_actual": "L-Wr-W-Lr",
+        "expected_loop_min": 9.0,
+        "actual_loop_min": 4.2,
+        "issues": [],
+        "status": "matched"
+      }
+    ],
+    "stations": [
+      {
+        "station_id": "st-hmf-export",
+        "name_hint": "HMF Export (<-HMF)",
+        "is_merged": false,
+        "matched_station_id": "st-hmf-export",
+        "matched_station_name": "HMF Export (<-HMF)",
+        "bay_mismatches": [],
+        "status": "matched"
+      }
+    ],
+    "summary": {
+      "factories_on_target": 0,
+      "factories_under_producing": 1,
+      "factories_missing": 0,
+      "trains_matched": 1
+    }
+  }
+}

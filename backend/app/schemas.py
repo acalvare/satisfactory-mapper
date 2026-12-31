@@ -1,0 +1,1313 @@
+"""Locked shared API contract (Pydantic v2) for Satisfactory Mapper.
+
+All backend routes and auto-generated frontend TypeScript types
+(frontend/src/types/api.ts via openapi-typescript) derive from these models.
+"""
+
+from __future__ import annotations
+
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+# ---------------------------------------------------------------------------
+# Common Geometry & Shared Primitives
+# ---------------------------------------------------------------------------
+
+
+class Vec2M(BaseModel):
+    x: float
+    y: float
+
+
+class Vec3M(BaseModel):
+    x: float
+    y: float
+    z: float
+
+
+class Quat(BaseModel):
+    x: float
+    y: float
+    z: float
+    w: float
+
+
+class Bounds2D(BaseModel):
+    min_x: float
+    min_y: float
+    max_x: float
+    max_y: float
+
+
+class Bounds3D(BaseModel):
+    min_x: float
+    min_y: float
+    min_z: float
+    max_x: float
+    max_y: float
+    max_z: float
+
+
+class ItemRate(BaseModel):
+    item_class: str
+    display_name: str
+    rate_per_min: float
+    max_rate_per_min: float | None = None
+    unit: Literal["items/min", "m3/min"] = "items/min"
+    color: str = "#94a3b8"
+    inferred: bool = False
+
+
+class InventoryEntry(BaseModel):
+    item_class: str
+    display_name: str
+    quantity: float
+    unit: Literal["items", "m3"] = "items"
+    fill_pct: float | None = None
+
+
+MachineHealthStatus = Literal[
+    "healthy",
+    "starving",
+    "back_pressured",
+    "degraded",
+    "standby",
+    "no_recipe",
+    "unpowered",
+]
+
+FactoryHealthStatus = Literal[
+    "healthy",
+    "degraded",
+    "warning",
+    "critical",
+    "idle",
+    "unpowered",
+]
+
+AlertSeverity = Literal["critical", "warning", "info"]
+
+DockingDefinition = Literal["TDD_LoadUnloadOnce", "TDD_FullyLoadUnload"]
+
+
+# ---------------------------------------------------------------------------
+# Health, SSE Events & Snapshots
+# ---------------------------------------------------------------------------
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok", "degraded"] = "ok"
+    version: str = "0.1.0"
+    game_version: str = "1.2.6"
+    active_snapshot_id: int | None = None
+    active_save_hash: str | None = None
+    watcher_running: bool = False
+    catalog_items_count: int = 0
+    catalog_recipes_count: int = 0
+    api_key_required: bool = False
+
+
+class EventPayload(BaseModel):
+    event_type: Literal["snapshot_ingested", "alert_updated", "export_verified", "watcher_error", "heartbeat"]
+    timestamp: str
+    snapshot_id: int | None = None
+    save_hash: str | None = None
+    message: str = ""
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
+class SnapshotSummary(BaseModel):
+    id: int
+    filename: str
+    save_hash: str
+    save_timestamp: str
+    ingested_at: str
+    build_version: int
+    play_duration_sec: int
+    is_edited_save: bool = False
+    total_power_capacity_mw: float = 0.0
+    total_power_consumption_mw: float = 0.0
+    factory_count: int = 0
+    train_count: int = 0
+    alert_count_critical: int = 0
+    alert_count_warning: int = 0
+    is_active: bool = False
+
+
+class SnapshotListResponse(BaseModel):
+    active_snapshot_id: int | None = None
+    snapshots: list[SnapshotSummary] = Field(default_factory=list)
+
+
+class RescanResponse(BaseModel):
+    status: Literal["ingested", "unchanged", "error"]
+    snapshot_id: int | None = None
+    save_hash: str | None = None
+    filename: str | None = None
+    message: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Settings, Uploads & Dedicated Server API
+# ---------------------------------------------------------------------------
+
+
+class TerrainCalibration(BaseModel):
+    enabled: bool = False
+    image_url: str | None = None
+    opacity: float = Field(default=0.45, ge=0.0, le=1.0)
+    p1_img: Vec2M = Field(default_factory=lambda: Vec2M(x=0.0, y=0.0))
+    p1_world_m: Vec2M = Field(default_factory=lambda: Vec2M(x=-3246.0, y=-3750.0))
+    p2_img: Vec2M = Field(default_factory=lambda: Vec2M(x=1.0, y=1.0))
+    p2_world_m: Vec2M = Field(default_factory=lambda: Vec2M(x=4253.0, y=3750.0))
+
+
+class AppSettings(BaseModel):
+    save_dir: str = ""
+    poll_interval_sec: int = Field(default=15, ge=5, le=3600)
+    belt_cut_threshold_m: float = Field(default=120.0, ge=10.0, le=2000.0)
+    hide_legacy_default: bool = True
+    server_api_url: str | None = None
+    server_tls_fingerprint: str | None = None
+    server_api_token_configured: bool = False
+    terrain_calibration: TerrainCalibration = Field(default_factory=TerrainCalibration)
+    docs_override_active: bool = False
+    resource_lookup_count: int = 0
+    plan_loaded: bool = False
+    plan_name: str | None = None
+
+
+class AppSettingsUpdate(BaseModel):
+    poll_interval_sec: int | None = Field(default=None, ge=5, le=3600)
+    belt_cut_threshold_m: float | None = Field(default=None, ge=10.0, le=2000.0)
+    hide_legacy_default: bool | None = None
+    server_api_url: str | None = None
+    server_tls_fingerprint: str | None = None
+    terrain_calibration: TerrainCalibration | None = None
+
+
+class CatalogUploadResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    items_count: int
+    recipes_count: int
+    buildings_count: int
+    saved_to: str
+
+
+class TerrainMapUploadResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    image_url: str
+    calibration: TerrainCalibration
+
+
+class ResourceLookupUploadResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    entries_loaded: int
+
+
+class PlanUploadResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    plan_name: str
+    phase: int | None = None
+    factories_count: int
+    train_routes_count: int
+    stations_count: int
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ServerSessionInfo(BaseModel):
+    session_name: str
+    save_name: str
+    save_date_time: str | None = None
+    is_edited_save: bool = False
+    play_duration_sec: int = 0
+
+
+class ServerStateResponse(BaseModel):
+    configured: bool = False
+    reachable: bool = False
+    server_name: str | None = None
+    active_session_name: str | None = None
+    num_connected_players: int = 0
+    player_limit: int = 0
+    average_tick_rate: float | None = None
+    is_game_running: bool = False
+    is_game_paused: bool = False
+    tls_fingerprint_pinned: bool = False
+    sessions: list[ServerSessionInfo] = Field(default_factory=list)
+    error: str | None = None
+
+
+class ServerSaveRequest(BaseModel):
+    save_name: str = Field(..., min_length=1, max_length=128)
+    confirm_server_write: bool = Field(
+        ...,
+        description="Explicit user confirmation that the server will write a save file.",
+    )
+
+
+class ServerSaveResponse(BaseModel):
+    status: Literal["saved", "error"]
+    save_name: str
+    message: str = ""
+
+
+class ServerUploadRequest(BaseModel):
+    export_id: int
+    target_save_name: str = Field(..., min_length=1, max_length=128)
+    confirm_local_client_tested: bool = Field(
+        ...,
+        description="Must be true; export must also be marked local_client_tested in audit DB.",
+    )
+    confirm_server_write: bool = True
+
+
+class ServerUploadResponse(BaseModel):
+    status: Literal["uploaded", "blocked", "error"]
+    uploaded_as: str | None = None
+    load_save_game: Literal[False] = False
+    collision_checked: bool = True
+    is_edited_save_notice: str = (
+        "Uploaded save leaves SaveDataHash unmodified and will be marked IsEditedSave by the game."
+    )
+    message: str = ""
+
+
+# ---------------------------------------------------------------------------
+# World Map
+# ---------------------------------------------------------------------------
+
+
+class MapRailTrack(BaseModel):
+    actor_id: str
+    points: list[Vec2M]
+    length_m: float
+    traffic_count: int = 0
+    has_signal_issue: bool = False
+
+
+class MapRailSignal(BaseModel):
+    actor_id: str
+    pos_m: Vec2M
+    heading_deg: float
+    is_path_signal: bool = False
+    is_bidirectional: bool = False
+    aspect: Literal["clear", "occupied", "error", "unknown"] = "unknown"
+    inferred: bool = True
+
+
+class MapTrainStation(BaseModel):
+    station_id: str
+    name: str
+    pos_m: Vec2M
+    heading_deg: float
+    platform_count: int
+    is_docked: bool = False
+    direction_ambiguous: bool = False
+
+
+class MapActiveTrain(BaseModel):
+    train_id: str
+    name: str
+    pos_m: Vec2M
+    heading_deg: float
+    consist: str
+    speed_m_s: float = 0.0
+    is_derailed: bool = False
+    stalled_inferred: bool = False
+    is_docked: bool = False
+    next_station_name: str | None = None
+    issue_count: int = 0
+
+
+class MapFactoryFootprint(BaseModel):
+    factory_id: str
+    name: str
+    centroid_m: Vec2M
+    polygon_m: list[Vec2M]
+    machine_count: int
+    active_machines: int
+    avg_efficiency: float
+    health_status: FactoryHealthStatus
+    inferred_flags: list[str] = Field(default_factory=list)
+    is_legacy: bool = False
+    power_mw: float = 0.0
+    primary_outputs: list[ItemRate] = Field(default_factory=list)
+    alert_count: int = 0
+
+
+class MapPowerCircuitSummary(BaseModel):
+    circuit_id: int
+    centroid_m: Vec2M
+    capacity_mw: float
+    consumption_mw: float
+    deficit_inferred: bool = False
+
+
+class MapResourceNode(BaseModel):
+    actor_id: str
+    node_kind: Literal["node", "geyser", "fracking_core", "fracking_satellite"]
+    pos_m: Vec2M
+    resource_class: str | None = None
+    resource_name: str = "Unknown"
+    purity: Literal["impure", "normal", "pure", "unmapped"] = "unmapped"
+    is_tapped: bool = False
+    miner_class: str | None = None
+    extraction_rate_per_min: float = 0.0
+
+
+class WorldMapResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    save_timestamp: str
+    bounds_m: Bounds2D
+    terrain_calibration: TerrainCalibration
+    rail_tracks: list[MapRailTrack] = Field(default_factory=list)
+    rail_signals: list[MapRailSignal] = Field(default_factory=list)
+    stations: list[MapTrainStation] = Field(default_factory=list)
+    trains: list[MapActiveTrain] = Field(default_factory=list)
+    factories: list[MapFactoryFootprint] = Field(default_factory=list)
+    power_circuits: list[MapPowerCircuitSummary] = Field(default_factory=list)
+    resource_nodes: list[MapResourceNode] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Factories, 3D Layout & 2D Logical Flow
+# ---------------------------------------------------------------------------
+
+
+class FactorySummary(BaseModel):
+    factory_id: str
+    name: str
+    custom_name: str | None = None
+    is_legacy: bool = False
+    linked_plan_id: str | None = None
+    centroid_m: Vec3M
+    machine_count: int
+    active_machines: int
+    avg_efficiency: float
+    health_status: FactoryHealthStatus
+    inferred_flags: list[str] = Field(default_factory=list)
+    power_mw: float
+    outputs: list[ItemRate] = Field(default_factory=list)
+    inputs: list[ItemRate] = Field(default_factory=list)
+    serving_stations: list[str] = Field(default_factory=list)
+    alert_count: int = 0
+
+
+class FactoryListResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    hide_legacy: bool
+    factories: list[FactorySummary] = Field(default_factory=list)
+
+
+class MachineDetail(BaseModel):
+    actor_id: str
+    building_class: str
+    building_name: str
+    recipe_class: str | None = None
+    recipe_name: str | None = None
+    pos_m: Vec3M
+    clock_pct: float = 100.0
+    somersloop_count: int = 0
+    production_boost_pct: float = 100.0
+    power_mw: float = 0.0
+    power_source: Literal["saved_target", "formula_inferred"] = "saved_target"
+    is_producing: bool = False
+    is_paused: bool = False
+    efficiency_5m: float = 0.0
+    health_status: MachineHealthStatus = "healthy"
+    inferred_flags: list[str] = Field(default_factory=list)
+    input_inventory: list[InventoryEntry] = Field(default_factory=list)
+    output_inventory: list[InventoryEntry] = Field(default_factory=list)
+
+
+class FactoryAlertRef(BaseModel):
+    fingerprint: str
+    severity: AlertSeverity
+    code: str
+    title: str
+    inferred: bool = False
+
+
+class FactoryDetail(FactorySummary):
+    notes: str | None = None
+    merged_into_key: str | None = None
+    machines: list[MachineDetail] = Field(default_factory=list)
+    recipe_summary: list[dict[str, Any]] = Field(default_factory=list)
+    alerts: list[FactoryAlertRef] = Field(default_factory=list)
+
+
+class FactoryOverrideRequest(BaseModel):
+    custom_name: str | None = None
+    is_legacy: bool | None = None
+    merged_into_key: str | None = None
+    linked_plan_id: str | None = None
+    notes: str | None = None
+    manual_actor_ids: list[str] | None = None
+
+
+class FactoryOverrideResponse(BaseModel):
+    factory_id: str
+    custom_name: str | None = None
+    is_legacy: bool = False
+    merged_into_key: str | None = None
+    linked_plan_id: str | None = None
+    notes: str | None = None
+    updated_at: str
+
+
+class FloorLevel3D(BaseModel):
+    level_index: int
+    z_m: float
+    machine_count: int
+    label: str
+
+
+class BuildingInstance3D(BaseModel):
+    actor_id: str
+    building_class: str
+    building_name: str
+    category: str
+    pos_m: tuple[float, float, float]
+    quat: tuple[float, float, float, float]
+    size_m: tuple[float, float, float]
+    floor_index: int = 0
+    health_status: MachineHealthStatus = "healthy"
+    inferred_flags: list[str] = Field(default_factory=list)
+    recipe_name: str | None = None
+    clock_pct: float = 100.0
+    somersloop_count: int = 0
+    power_mw: float = 0.0
+    efficiency_5m: float = 0.0
+
+
+class SplineControlPoint3D(BaseModel):
+    pos_m: tuple[float, float, float]
+    arrive_tangent_m: tuple[float, float, float]
+    leave_tangent_m: tuple[float, float, float]
+
+
+class SplineFlow3D(BaseModel):
+    actor_id: str
+    kind: Literal["belt", "pipe"]
+    building_class: str
+    tier: int = 1
+    max_rate: float = 60.0
+    control_points: list[SplineControlPoint3D]
+    traced_item_class: str | None = None
+    traced_item_name: str | None = None
+    traced_color: str = "#64748b"
+    inferred: bool = True
+
+
+class LiftFlow3D(BaseModel):
+    actor_id: str
+    building_class: str
+    tier: int = 1
+    max_rate: float = 60.0
+    bottom_m: tuple[float, float, float]
+    top_m: tuple[float, float, float]
+    quat: tuple[float, float, float, float]
+    traced_item_class: str | None = None
+    traced_item_name: str | None = None
+    traced_color: str = "#64748b"
+    inferred: bool = True
+
+
+class ItemColorLegend(BaseModel):
+    item_class: str
+    display_name: str
+    color: str
+    unit: Literal["items/min", "m3/min"] = "items/min"
+
+
+class FactoryLayout3D(BaseModel):
+    snapshot_id: int
+    factory_id: str
+    factory_name: str
+    origin_m: Vec3M
+    bounds_m: Bounds3D
+    floors: list[FloorLevel3D] = Field(default_factory=list)
+    instances: list[BuildingInstance3D] = Field(default_factory=list)
+    splines: list[SplineFlow3D] = Field(default_factory=list)
+    lifts: list[LiftFlow3D] = Field(default_factory=list)
+    item_legend: list[ItemColorLegend] = Field(default_factory=list)
+
+
+class Flow2DNode(BaseModel):
+    id: str
+    label: str
+    kind: Literal["input", "recipe_stage", "output", "sink", "station", "storage"]
+    building_name: str | None = None
+    machine_count: int = 0
+    avg_efficiency: float = 0.0
+    health_status: FactoryHealthStatus = "healthy"
+    power_mw: float = 0.0
+    theoretical_rate_per_min: float = 0.0
+    live_rate_per_min: float = 0.0
+
+
+class Flow2DEdge(BaseModel):
+    id: str
+    source: str
+    target: str
+    item_class: str
+    item_name: str
+    color: str = "#94a3b8"
+    unit: Literal["items/min", "m3/min"] = "items/min"
+    theoretical_rate_per_min: float = 0.0
+    live_rate_per_min: float = 0.0
+    inferred: bool = True
+
+
+class FactoryFlow2D(BaseModel):
+    snapshot_id: int
+    factory_id: str
+    factory_name: str
+    nodes: list[Flow2DNode] = Field(default_factory=list)
+    edges: list[Flow2DEdge] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Trains, Stations, Loop Optimizer & Surgical Patcher
+# ---------------------------------------------------------------------------
+
+
+class TrainDiagnostic(BaseModel):
+    code: Literal[
+        "FLIPPED_PLATFORM_MODE",
+        "NOOP_STOP",
+        "MISSING_NONE_FILTER",
+        "CAR_BAY_MISMATCH",
+        "THROUGHPUT_SHORTFALL",
+        "BACKTRACKING_LOOP",
+        "UNREACHABLE_STOP",
+        "SELF_DRIVING_DISABLED",
+        "DERAILED",
+        "STALLED",
+        "DOCKED_AT_SAVE",
+    ]
+    severity: AlertSeverity
+    message: str
+    inferred: bool = False
+    stop_index: int | None = None
+    station_id: str | None = None
+    platform_actor_id: str | None = None
+    slot_index: int | None = None
+
+
+class TrainVehicleSlot(BaseModel):
+    slot_index: int
+    actor_id: str
+    vehicle_kind: Literal["locomotive", "freight_wagon"]
+    class_name: str
+    is_orientation_reversed: bool = False
+    cargo_type: Literal["empty", "solid", "fluid", "na"] = "na"
+    fill_pct: float = 0.0
+    inventory: list[InventoryEntry] = Field(default_factory=list)
+
+
+class DockingRuleSetSchema(BaseModel):
+    docking_definition: DockingDefinition = "TDD_LoadUnloadOnce"
+    dock_for_duration: float = Field(default=15.0, ge=0.0)
+    is_duration_and_rule: bool = False
+    ignore_if_blocked_by_filters: bool = False
+    load_filter_descriptors: list[str] = Field(default_factory=list)
+    unload_filter_descriptors: list[str] = Field(default_factory=list)
+
+
+class TimetableStopDetail(BaseModel):
+    stop_index: int
+    station_id: str
+    station_identifier_path: str
+    station_name: str
+    is_current_stop: bool = False
+    docking_rule_set: DockingRuleSetSchema
+    distance_to_next_m: float | None = None
+    reachable_from_prev: bool = True
+
+
+class SlotBayMatch(BaseModel):
+    slot_index: int
+    vehicle_kind: Literal["locomotive", "freight_wagon"]
+    vehicle_reversed: bool = False
+    cargo_type: Literal["empty", "solid", "fluid", "na"] = "na"
+    bay_index: int | None = None
+    platform_actor_id: str | None = None
+    platform_kind: Literal["station", "freight", "fluid", "empty", "none"] = "none"
+    platform_mode: Literal["load", "unload", "na"] = "na"
+    platform_reversed: bool = False
+    mode_matches_filters: bool = True
+    can_dock_compatible: bool = True
+    notes: str | None = None
+
+
+class StopBayAlignment(BaseModel):
+    stop_index: int
+    station_id: str
+    station_name: str
+    reversed_approach_possible: bool = False
+    slots: list[SlotBayMatch] = Field(default_factory=list)
+
+
+class CarCapacityDetail(BaseModel):
+    slot_index: int
+    item_class: str | None = None
+    item_name: str | None = None
+    cargo_type: Literal["empty", "solid", "fluid"] = "empty"
+    stack_size: int | None = None
+    car_capacity_units: float = 0.0
+    unit: Literal["items", "m3"] = "items"
+    max_throughput_per_min: float = 0.0
+    estimated_demand_per_min: float | None = None
+
+
+class TrainSummary(BaseModel):
+    train_id: str
+    actor_id: str
+    timetable_actor_id: str | None = None
+    name: str
+    has_explicit_name: bool = True
+    consist: str
+    loco_count: int
+    wagon_count: int
+    has_rear_loco: bool = False
+    is_push_pull: bool = False
+    self_driving_enabled: bool = True
+    has_timetable: bool = True
+    stop_count: int = 0
+    current_stop_index: int = 0
+    is_docked: bool = False
+    docked_station_id: str | None = None
+    is_derailed: bool = False
+    stalled_inferred: bool = False
+    loop_distance_m: float = 0.0
+    est_loop_min: float = 0.0
+    max_car_fill_pct: float = 0.0
+    total_load_delta_rate: float | None = None
+    total_unload_delta_rate: float | None = None
+    issue_count: int = 0
+    diagnostics: list[TrainDiagnostic] = Field(default_factory=list)
+
+
+class TrainDetail(TrainSummary):
+    pos_m: Vec3M
+    vehicles: list[TrainVehicleSlot] = Field(default_factory=list)
+    stops: list[TimetableStopDetail] = Field(default_factory=list)
+    bay_alignments: list[StopBayAlignment] = Field(default_factory=list)
+    car_capacities: list[CarCapacityDetail] = Field(default_factory=list)
+    route_polyline: list[Vec2M] = Field(default_factory=list)
+
+
+class TrainListResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    trains: list[TrainSummary] = Field(default_factory=list)
+
+
+class PlatformBayDetail(BaseModel):
+    bay_index: int
+    actor_id: str
+    class_name: str
+    platform_kind: Literal["freight", "fluid", "empty"]
+    is_load_mode: bool | None = None
+    is_orientation_reversed: bool = False
+    has_docked_actor: bool = False
+    is_load_unloading: bool = False
+    can_flip_safely: bool = True
+    flip_block_reason: str | None = None
+    inventory: list[InventoryEntry] = Field(default_factory=list)
+    fill_pct: float = 0.0
+    smoothed_load_rate_raw: float | None = None
+    smoothed_load_rate_unit_unverified: bool = True
+    delta_rate_per_min: float | None = None
+
+
+class StationDetail(BaseModel):
+    station_id: str
+    actor_id: str
+    identifier_path: str
+    name: str
+    pos_m: Vec3M
+    heading_deg: float
+    direction_ambiguous: bool = False
+    is_docked: bool = False
+    docking_locomotive: str | None = None
+    platforms: list[PlatformBayDetail] = Field(default_factory=list)
+    serving_train_ids: list[str] = Field(default_factory=list)
+    serving_train_names: list[str] = Field(default_factory=list)
+
+
+class StationListResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    stations: list[StationDetail] = Field(default_factory=list)
+
+
+class OptimizeLoopRequest(BaseModel):
+    mode: Literal["cyclic", "car_simulated"] = "car_simulated"
+
+
+class CarSimStep(BaseModel):
+    stop_index: int
+    station_name: str
+    car_fills_pct: dict[int, float] = Field(default_factory=dict)
+    overflow_detected: bool = False
+    contamination_detected: bool = False
+
+
+class OptimizeLoopResponse(BaseModel):
+    train_id: str
+    mode: Literal["cyclic", "car_simulated"]
+    algorithm_used: Literal["held_karp_exact", "two_opt_annealing", "unchanged"]
+    feasible: bool = True
+    infeasibility_reason: str | None = None
+    current_order: list[int]
+    optimized_order: list[int]
+    current_distance_m: float
+    optimized_distance_m: float
+    distance_saved_m: float
+    current_loop_min: float
+    optimized_loop_min: float
+    time_saved_min: float
+    proposed_stops: list[TimetableStopDetail] = Field(default_factory=list)
+    car_simulation_trace: list[CarSimStep] = Field(default_factory=list)
+    map_polyline_before: list[Vec2M] = Field(default_factory=list)
+    map_polyline_after: list[Vec2M] = Field(default_factory=list)
+
+
+# Patcher operations (discriminated union)
+
+
+class PatchOpSetTimetable(BaseModel):
+    op: Literal["set_timetable"] = "set_timetable"
+    train_id: str
+    stops: list[TimetableStopDetail] = Field(..., max_length=100)
+
+
+class PatchOpCloneTimetable(BaseModel):
+    op: Literal["clone_timetable"] = "clone_timetable"
+    source_train_id: str
+    target_train_id: str
+
+
+class PatchOpFlipPlatformMode(BaseModel):
+    op: Literal["flip_platform_mode"] = "flip_platform_mode"
+    platform_actor_id: str
+    target_is_load_mode: bool
+
+
+class PatchOpRenameTrain(BaseModel):
+    op: Literal["rename_train"] = "rename_train"
+    train_id: str
+    new_name: str = Field(..., min_length=1, max_length=128)
+
+
+class PatchOpRenameStation(BaseModel):
+    op: Literal["rename_station"] = "rename_station"
+    station_id: str
+    new_name: str = Field(..., min_length=1, max_length=128)
+
+
+class PatchOpSetSelfDriving(BaseModel):
+    op: Literal["set_self_driving"] = "set_self_driving"
+    train_id: str
+    enabled: bool
+
+
+PatchOperation = Annotated[
+    PatchOpSetTimetable
+    | PatchOpCloneTimetable
+    | PatchOpFlipPlatformMode
+    | PatchOpRenameTrain
+    | PatchOpRenameStation
+    | PatchOpSetSelfDriving,
+    Field(discriminator="op"),
+]
+
+
+class PatchDiffItem(BaseModel):
+    target_type: Literal["train", "timetable", "station", "platform"]
+    target_id: str
+    target_name: str
+    field: str
+    before: Any
+    after: Any
+    warning: str | None = None
+
+
+class PatchPreviewRequest(BaseModel):
+    source_snapshot_id: int
+    operations: list[PatchOperation] = Field(..., min_length=1)
+    allow_docked_override: bool = False
+
+
+class PatchPreviewResponse(BaseModel):
+    source_snapshot_id: int
+    source_save_hash: str
+    latest_snapshot_id: int
+    snapshot_drifted: bool = False
+    rollback_window_sec: int = 0
+    is_edited_save_notice: str = (
+        "Exported save leaves SaveDataHash unmodified per Coffee Stain guidance and will be flagged IsEditedSave."
+    )
+    can_export: bool = True
+    blocking_errors: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    diffs: list[PatchDiffItem] = Field(default_factory=list)
+    affected_trains: list[str] = Field(default_factory=list)
+    affected_stations: list[str] = Field(default_factory=list)
+    affected_platforms: list[str] = Field(default_factory=list)
+
+
+class PatchVerificationCheck(BaseModel):
+    name: str
+    passed: bool
+    detail: str = ""
+
+
+class PatchExportRequest(BaseModel):
+    source_snapshot_id: int
+    output_save_name: str = Field(..., min_length=1, max_length=128)
+    operations: list[PatchOperation] = Field(..., min_length=1)
+    allow_docked_override: bool = False
+    acknowledge_snapshot_drift: bool = False
+
+
+class PatchExportResponse(BaseModel):
+    export_id: int
+    source_snapshot_id: int
+    output_save_name: str
+    output_path: str
+    backup_path: str
+    verified: bool
+    verification_checks: list[PatchVerificationCheck] = Field(default_factory=list)
+    local_client_tested: bool = False
+    rollback_window_sec: int = 0
+    is_edited_save_notice: str = (
+        "Exported save leaves SaveDataHash unmodified per Coffee Stain guidance and will be flagged IsEditedSave."
+    )
+    diffs: list[PatchDiffItem] = Field(default_factory=list)
+
+
+class MarkTestedRequest(BaseModel):
+    tested: bool = True
+    notes: str | None = None
+
+
+class ExportAuditRecord(BaseModel):
+    id: int
+    created_at: str
+    source_snapshot_id: int
+    source_save: str
+    output_save_name: str
+    output_path: str
+    backup_path: str
+    verified: bool
+    local_client_tested: bool
+    uploaded_as: str | None = None
+    summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class ExportAuditListResponse(BaseModel):
+    exports: list[ExportAuditRecord] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Observability Suite
+# ---------------------------------------------------------------------------
+
+
+class ItemBalanceRow(BaseModel):
+    item_class: str
+    display_name: str
+    form: str
+    unit: Literal["items/min", "m3/min"] = "items/min"
+    stack_size: int = 100
+    color: str = "#94a3b8"
+    max_prod: float = 0.0
+    live_prod: float = 0.0
+    max_cons: float = 0.0
+    live_cons: float = 0.0
+    net_max: float = 0.0
+    net_live: float = 0.0
+    rail_capacity: float = 0.0
+    sink_rate: float = 0.0
+    stored_total: float = 0.0
+    producer_count: int = 0
+    consumer_count: int = 0
+    status: Literal["surplus", "balanced", "deficit", "unused"] = "balanced"
+
+
+class BalanceSheetResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    hide_legacy: bool
+    items: list[ItemBalanceRow] = Field(default_factory=list)
+
+
+class ItemLocationEntry(BaseModel):
+    kind: Literal["producer", "consumer", "storage", "platform", "freight_car", "sink"]
+    entity_id: str
+    label: str
+    factory_id: str | None = None
+    factory_name: str | None = None
+    pos_m: Vec3M
+    rate_per_min: float = 0.0
+    stored_units: float = 0.0
+    unit: Literal["items", "m3"] = "items"
+
+
+class ItemLocationsResponse(BaseModel):
+    snapshot_id: int
+    item_class: str
+    display_name: str
+    locations: list[ItemLocationEntry] = Field(default_factory=list)
+
+
+class GeneratorSummary(BaseModel):
+    building_class: str
+    building_name: str
+    count: int
+    active_count: int
+    capacity_mw: float
+    production_mw: float
+    fuel_item_class: str | None = None
+    fuel_item_name: str | None = None
+
+
+class FuelSupplyStatus(BaseModel):
+    fuel_item_class: str
+    fuel_item_name: str
+    unit: Literal["items/min", "m3/min"] = "items/min"
+    demand_per_min: float
+    supply_per_min: float
+    buffer_units: float
+    minutes_of_buffer: float | None = None
+    status: Literal["healthy", "tight", "deficit"] = "healthy"
+
+
+class PowerConsumerSummary(BaseModel):
+    factory_id: str | None = None
+    label: str
+    consumption_mw: float
+    max_consumption_mw: float
+    machine_count: int
+
+
+class PowerCircuitDetail(BaseModel):
+    """Power circuit summary using computed circuit balance (deficit_inferred)."""
+
+    circuit_id: int
+    capacity_mw: float
+    production_mw: float
+    consumption_mw: float
+    max_consumption_mw: float
+    headroom_mw: float
+    utilization_pct: float
+    battery_count: int = 0
+    battery_stored_mwh: float = 0.0
+    battery_capacity_mwh: float = 0.0
+    battery_pct: float = 0.0
+    deficit_inferred: bool = False
+    inferred: bool = True
+    alien_power_boost_pct: float = 0.0
+    generators: list[GeneratorSummary] = Field(default_factory=list)
+    fuel_supplies: list[FuelSupplyStatus] = Field(default_factory=list)
+    top_consumers: list[PowerConsumerSummary] = Field(default_factory=list)
+
+
+class PowerGridResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    total_capacity_mw: float
+    total_production_mw: float
+    total_consumption_mw: float
+    total_max_consumption_mw: float
+    total_battery_stored_mwh: float
+    total_battery_capacity_mwh: float
+    circuits: list[PowerCircuitDetail] = Field(default_factory=list)
+
+
+class RailSignalIssue(BaseModel):
+    code: Literal[
+        "MISSING_PATH_BEFORE_JUNCTION",
+        "MISSING_BLOCK_AFTER_JUNCTION",
+        "UNPAIRED_TWO_WAY_SIGNAL",
+        "MISSING_STATION_EXIT_SIGNAL",
+        "UNREACHABLE_STOP",
+        "AMBIGUOUS_STATION_DIRECTION",
+    ]
+    severity: AlertSeverity
+    title: str
+    detail: str
+    inferred: bool = False
+    pos_m: Vec3M | None = None
+    actor_id: str | None = None
+    station_id: str | None = None
+    train_id: str | None = None
+
+
+class RailSegmentSummary(BaseModel):
+    actor_id: str
+    length_m: float
+    is_bidirectional: bool = False
+    signal_count: int = 0
+    traffic_trains: int = 0
+
+
+class RailDiagnosticsResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    total_tracks: int
+    total_length_m: float
+    block_signals: int
+    path_signals: int
+    bidirectional_pairs: int
+    stations_count: int
+    issues: list[RailSignalIssue] = Field(default_factory=list)
+    segments: list[RailSegmentSummary] = Field(default_factory=list)
+
+
+class MacroGraphNode(BaseModel):
+    id: str
+    label: str
+    kind: Literal["factory", "station", "resource_hub"]
+    health_status: FactoryHealthStatus = "healthy"
+    is_legacy: bool = False
+    pos_m: Vec2M
+    power_mw: float = 0.0
+    machine_count: int = 0
+
+
+class MacroGraphEdge(BaseModel):
+    id: str
+    source: str
+    target: str
+    transport_mode: Literal["train", "belt", "pipe", "drone"]
+    train_name: str | None = None
+    item_class: str
+    item_name: str
+    color: str = "#94a3b8"
+    rate_per_min: float = 0.0
+    capacity_per_min: float = 0.0
+    unit: Literal["items/min", "m3/min"] = "items/min"
+    utilization_pct: float = 0.0
+
+
+class MacroGraphResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    hide_legacy: bool
+    nodes: list[MacroGraphNode] = Field(default_factory=list)
+    edges: list[MacroGraphEdge] = Field(default_factory=list)
+
+
+class HistoryTrendPoint(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    save_timestamp: str
+    play_duration_sec: int
+    total_power_capacity_mw: float
+    total_power_consumption_mw: float
+    factory_count: int
+    train_count: int
+    alert_count_critical: int
+    alert_count_warning: int
+
+
+class HistoryTrendsResponse(BaseModel):
+    points: list[HistoryTrendPoint] = Field(default_factory=list)
+
+
+class FactoryDelta(BaseModel):
+    factory_id: str
+    name: str
+    status: Literal["added", "removed", "changed"]
+    machine_delta: int = 0
+    efficiency_delta: float = 0.0
+    power_delta_mw: float = 0.0
+    health_before: str | None = None
+    health_after: str | None = None
+
+
+class ItemDelta(BaseModel):
+    item_class: str
+    display_name: str
+    unit: Literal["items/min", "m3/min"] = "items/min"
+    live_prod_delta: float = 0.0
+    live_cons_delta: float = 0.0
+    stored_delta: float = 0.0
+
+
+class TrainDelta(BaseModel):
+    train_id: str
+    train_name: str
+    status: Literal["added", "removed", "changed"]
+    stop_count_delta: int = 0
+    issue_count_delta: int = 0
+    loop_distance_delta_m: float = 0.0
+
+
+class HistoryDiffResponse(BaseModel):
+    from_snapshot: SnapshotSummary
+    to_snapshot: SnapshotSummary
+    power_capacity_delta_mw: float
+    power_consumption_delta_mw: float
+    factory_deltas: list[FactoryDelta] = Field(default_factory=list)
+    item_deltas: list[ItemDelta] = Field(default_factory=list)
+    train_deltas: list[TrainDelta] = Field(default_factory=list)
+    new_alerts: list[FactoryAlertRef] = Field(default_factory=list)
+    resolved_alerts: list[FactoryAlertRef] = Field(default_factory=list)
+
+
+class ResourceNodeDetail(BaseModel):
+    actor_id: str
+    instance_name: str
+    node_kind: Literal["node", "geyser", "fracking_core", "fracking_satellite"]
+    pos_m: Vec3M
+    resource_class: str | None = None
+    resource_name: str = "Untapped (purity unmapped)"
+    purity: Literal["impure", "normal", "pure", "unmapped"] = "unmapped"
+    is_tapped: bool = False
+    miner_actor_id: str | None = None
+    miner_class: str | None = None
+    miner_name: str | None = None
+    clock_pct: float = 0.0
+    current_rate_per_min: float = 0.0
+    max_possible_rate_per_min: float | None = None
+    underutilized: bool = False
+
+
+class ResourceSummaryRow(BaseModel):
+    resource_class: str
+    resource_name: str
+    total_nodes: int
+    tapped_nodes: int
+    current_extraction_per_min: float
+    max_extraction_per_min: float | None = None
+    unit: Literal["items/min", "m3/min"] = "items/min"
+
+
+class ResourcesAuditResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    total_nodes: int
+    tapped_nodes: int
+    unmapped_purity_count: int
+    summary_by_resource: list[ResourceSummaryRow] = Field(default_factory=list)
+    nodes: list[ResourceNodeDetail] = Field(default_factory=list)
+
+
+class AlertItem(BaseModel):
+    fingerprint: str
+    severity: AlertSeverity
+    category: Literal["factory", "train", "rail", "power", "balance", "resource", "plan"]
+    code: str
+    title: str
+    detail: str
+    inferred: bool = False
+    is_legacy: bool = False
+    muted: bool = False
+    muted_until: str | None = None
+    mute_reason: str | None = None
+    entity_type: str | None = None
+    entity_id: str | None = None
+    pos_m: Vec3M | None = None
+    deep_link: str | None = None
+
+
+class AlertListResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    hide_legacy: bool
+    include_muted: bool
+    critical_count: int
+    warning_count: int
+    info_count: int
+    alerts: list[AlertItem] = Field(default_factory=list)
+
+
+class AlertMuteRequest(BaseModel):
+    muted: bool = True
+    reason: str | None = None
+    duration_hours: int | None = Field(default=None, ge=1, le=8760)
+
+
+class AlertMuteResponse(BaseModel):
+    fingerprint: str
+    muted: bool
+    reason: str | None = None
+    muted_until: str | None = None
+
+
+class PlanTargetComparison(BaseModel):
+    item_class: str
+    item_name: str
+    unit: Literal["items/min", "m3/min"] = "items/min"
+    purpose: str
+    priority: str
+    target_net_per_min: float
+    actual_net_per_min: float
+    delta_per_min: float
+    status: Literal["met", "shortfall", "surplus"]
+
+
+class PlanFactoryComparison(BaseModel):
+    plan_id: str
+    plan_name: str
+    priority: str
+    planned_status: str
+    matched_factory_id: str | None = None
+    matched_factory_name: str | None = None
+    match_confidence: Literal["manual", "station", "coords", "output", "unmatched"] = "unmatched"
+    primary_item_name: str | None = None
+    target_per_min: float = 0.0
+    actual_per_min: float = 0.0
+    delta_per_min: float = 0.0
+    target_power_mw: float | None = None
+    actual_power_mw: float | None = None
+    status: Literal["on_target", "under_producing", "over_producing", "missing", "unmatched"]
+
+
+class PlanTrainComparison(BaseModel):
+    route_id: str
+    plan_name: str
+    locked: bool = False
+    fleet_count_planned: int = 1
+    fleet_count_actual: int = 0
+    matched_train_ids: list[str] = Field(default_factory=list)
+    consist_planned: str | None = None
+    consist_actual: str | None = None
+    expected_loop_min: float | None = None
+    actual_loop_min: float | None = None
+    issues: list[str] = Field(default_factory=list)
+    status: Literal["matched", "mismatch", "missing"]
+
+
+class PlanStationComparison(BaseModel):
+    station_id: str
+    name_hint: str
+    is_merged: bool = False
+    matched_station_id: str | None = None
+    matched_station_name: str | None = None
+    bay_mismatches: list[str] = Field(default_factory=list)
+    status: Literal["matched", "mismatch", "missing"]
+
+
+class PlanCompareResponse(BaseModel):
+    snapshot_id: int
+    save_hash: str
+    plan_loaded: bool = False
+    plan_name: str | None = None
+    phase: int | None = None
+    tolerance_pct: float = 5.0
+    global_targets: list[PlanTargetComparison] = Field(default_factory=list)
+    factories: list[PlanFactoryComparison] = Field(default_factory=list)
+    trains: list[PlanTrainComparison] = Field(default_factory=list)
+    stations: list[PlanStationComparison] = Field(default_factory=list)
+    summary: dict[str, int] = Field(default_factory=dict)
