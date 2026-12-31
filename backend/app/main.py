@@ -1,12 +1,16 @@
 """FastAPI entrypoint for Satisfactory Mapper.
 
-Auto-registers all ``app/api/routes_*.py`` modules so workers can own individual
-route files without editing ``main.py``.
+Starts the SMB polling SavWatcherProvider (when SAVE_DIR exists) via FastAPI
+lifespan, auto-discovers all `app/api/routes_*.py` modules, and serves the
+compiled frontend/dist SPA in production.
 """
 
 from __future__ import annotations
 
+import logging
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -14,6 +18,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.api import register_routes
+from app.config import SecretRedactingFilter, get_settings
+from app.runtime import get_runtime
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    settings = get_settings()
+    root_logger = logging.getLogger()
+    redactor = SecretRedactingFilter(settings)
+    root_logger.addFilter(redactor)
+
+    runtime = get_runtime()
+    await runtime.startup()
+    try:
+        yield
+    finally:
+        await runtime.shutdown()
+        root_logger.removeFilter(redactor)
 
 
 def create_app() -> FastAPI:
@@ -24,6 +46,7 @@ def create_app() -> FastAPI:
             "Zero-mod Satisfactory 1.2.6 save observability, spatial workbench, "
             "3D factory deep-dive, rail optimizer, and surgical .sav patcher."
         ),
+        lifespan=_lifespan,
     )
 
     cors_origins = os.getenv(

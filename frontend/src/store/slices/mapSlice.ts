@@ -1,5 +1,6 @@
 import type { StateCreator } from 'zustand';
 import type { ViewId } from '../../views/registry';
+import type { SseConnectionStatus } from '../../api/client';
 
 export interface MapLayerVisibility {
   terrain: boolean;
@@ -13,6 +14,22 @@ export interface MapLayerVisibility {
   resourceNodes: boolean;
 }
 
+export interface MapFocusTarget {
+  x: number;
+  y: number;
+  zoom?: number;
+  entityType?: 'factory' | 'train' | 'station' | 'signal' | 'resource' | 'power' | 'point';
+  entityId?: string | null;
+  label?: string | null;
+  nonce: number;
+}
+
+export interface MapAlertCounts {
+  critical: number;
+  warning: number;
+  info: number;
+}
+
 export interface MapSlice {
   activeView: ViewId;
   hideLegacy: boolean;
@@ -22,6 +39,13 @@ export interface MapSlice {
   alertDrawerOpen: boolean;
   terrainOpacity: number;
   layers: MapLayerVisibility;
+  mapFocusTarget: MapFocusTarget | null;
+  highlightedRoutePolyline: Array<{ x: number; y: number }> | null;
+  highlightedRouteLabel: string | null;
+  dataVersion: number;
+  sseStatus: SseConnectionStatus;
+  lastSseEventAt: number | null;
+  alertCounts: MapAlertCounts;
   setActiveView: (view: ViewId) => void;
   setHideLegacy: (hide: boolean) => void;
   setSelectedFactoryId: (id: string | null) => void;
@@ -30,7 +54,19 @@ export interface MapSlice {
   setAlertDrawerOpen: (open: boolean) => void;
   setTerrainOpacity: (opacity: number) => void;
   toggleLayer: (layer: keyof MapLayerVisibility) => void;
+  setLayerVisibility: (layer: keyof MapLayerVisibility, visible: boolean) => void;
+  focusMapOn: (target: Omit<MapFocusTarget, 'nonce'>, switchToMap?: boolean) => void;
+  clearMapFocus: () => void;
+  setHighlightedRoute: (
+    polyline: Array<{ x: number; y: number }> | null,
+    label?: string | null,
+  ) => void;
+  bumpDataVersion: () => void;
+  setSseStatus: (status: SseConnectionStatus, lastEventAt?: number | null) => void;
+  setAlertCounts: (counts: MapAlertCounts) => void;
 }
+
+let focusNonceCounter = 0;
 
 export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) => ({
   activeView: 'map',
@@ -51,13 +87,42 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
     powerCircuits: false,
     resourceNodes: false,
   },
+  mapFocusTarget: null,
+  highlightedRoutePolyline: null,
+  highlightedRouteLabel: null,
+  dataVersion: 0,
+  sseStatus: 'connecting',
+  lastSseEventAt: null,
+  alertCounts: {
+    critical: 0,
+    warning: 0,
+    info: 0,
+  },
   setActiveView: (activeView) => set({ activeView }),
   setHideLegacy: (hideLegacy) => set({ hideLegacy }),
-  setSelectedFactoryId: (selectedFactoryId) => set({ selectedFactoryId }),
-  setSelectedTrainId: (selectedTrainId) => set({ selectedTrainId }),
-  setSelectedStationId: (selectedStationId) => set({ selectedStationId }),
+  setSelectedFactoryId: (selectedFactoryId) =>
+    set((state) => ({
+      selectedFactoryId,
+      selectedTrainId: selectedFactoryId ? null : state.selectedTrainId,
+      selectedStationId: selectedFactoryId ? null : state.selectedStationId,
+    })),
+  setSelectedTrainId: (selectedTrainId) =>
+    set((state) => ({
+      selectedTrainId,
+      selectedFactoryId: selectedTrainId ? null : state.selectedFactoryId,
+      selectedStationId: selectedTrainId ? null : state.selectedStationId,
+      highlightedRoutePolyline: selectedTrainId ? state.highlightedRoutePolyline : null,
+      highlightedRouteLabel: selectedTrainId ? state.highlightedRouteLabel : null,
+    })),
+  setSelectedStationId: (selectedStationId) =>
+    set((state) => ({
+      selectedStationId,
+      selectedFactoryId: selectedStationId ? null : state.selectedFactoryId,
+      selectedTrainId: selectedStationId ? null : state.selectedTrainId,
+    })),
   setAlertDrawerOpen: (alertDrawerOpen) => set({ alertDrawerOpen }),
-  setTerrainOpacity: (terrainOpacity) => set({ terrainOpacity }),
+  setTerrainOpacity: (terrainOpacity) =>
+    set({ terrainOpacity: Math.max(0, Math.min(1, terrainOpacity)) }),
   toggleLayer: (layer) =>
     set((state) => ({
       layers: {
@@ -65,4 +130,31 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
         [layer]: !state.layers[layer],
       },
     })),
+  setLayerVisibility: (layer, visible) =>
+    set((state) => ({
+      layers: {
+        ...state.layers,
+        [layer]: visible,
+      },
+    })),
+  focusMapOn: (target, switchToMap = true) => {
+    focusNonceCounter += 1;
+    set((state) => ({
+      activeView: switchToMap ? 'map' : state.activeView,
+      mapFocusTarget: {
+        ...target,
+        nonce: focusNonceCounter,
+      },
+    }));
+  },
+  clearMapFocus: () => set({ mapFocusTarget: null }),
+  setHighlightedRoute: (highlightedRoutePolyline, highlightedRouteLabel = null) =>
+    set({ highlightedRoutePolyline, highlightedRouteLabel }),
+  bumpDataVersion: () => set((state) => ({ dataVersion: state.dataVersion + 1 })),
+  setSseStatus: (sseStatus, lastEventAt) =>
+    set((state) => ({
+      sseStatus,
+      lastSseEventAt: lastEventAt !== undefined ? lastEventAt : state.lastSseEventAt,
+    })),
+  setAlertCounts: (alertCounts) => set({ alertCounts }),
 });

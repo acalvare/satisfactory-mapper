@@ -1,0 +1,862 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from 'react';
+import {
+  Activity,
+  Bell,
+  ChevronLeft,
+  ChevronRight,
+  ClipboardCheck,
+  Database,
+  EyeOff,
+  Factory,
+  GitFork,
+  History,
+  KeyRound,
+  Map as MapIcon,
+  MapPin,
+  Package,
+  Radio,
+  RefreshCw,
+  Scale,
+  Search,
+  Settings,
+  TrainFront,
+  Wrench,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  api,
+  getStoredApiKey,
+  setStoredApiKey,
+  useEventStream,
+  type FactorySummary,
+  type ItemBalanceRow,
+  type SnapshotSummary,
+  type StationDetail,
+  type TrainSummary,
+} from '../api/client';
+import { useAppStore } from '../store';
+import {
+  getRegisteredViews,
+  getViewById,
+  type ViewDefinition,
+  type ViewGroup,
+  type ViewId,
+} from '../views/registry';
+import { formatPlayDuration, formatRelativeAge } from './telemetry';
+
+const GROUP_LABELS: Record<ViewGroup, string> = {
+  workbench: 'Workbench',
+  logistics: 'Logistics',
+  observability: 'Observability',
+  system: 'System',
+};
+
+const GROUP_ORDER: ReadonlyArray<ViewGroup> = [
+  'workbench',
+  'logistics',
+  'observability',
+  'system',
+];
+
+function getViewIcon(view: ViewDefinition): ComponentType<{ className?: string }> {
+  const key = view.icon ?? view.id;
+  switch (key) {
+    case 'map':
+      return MapIcon;
+    case 'macro':
+      return GitFork;
+    case 'trains':
+      return TrainFront;
+    case 'signals':
+      return Radio;
+    case 'balance':
+      return Scale;
+    case 'power':
+      return Zap;
+    case 'history':
+      return History;
+    case 'resources':
+      return Database;
+    case 'plan':
+      return ClipboardCheck;
+    case 'settings':
+      return Settings;
+    default:
+      return Activity;
+  }
+}
+
+interface SearchHit {
+  id: string;
+  kind: 'factory' | 'item' | 'station' | 'train';
+  title: string;
+  subtitle: string;
+  coords?: { x: number; y: number };
+  entityId: string;
+}
+
+export function Layout({ children }: { children: ReactNode }) {
+  const activeView = useAppStore((s) => s.activeView);
+  const setActiveView = useAppStore((s) => s.setActiveView);
+  const hideLegacy = useAppStore((s) => s.hideLegacy);
+  const setHideLegacy = useAppStore((s) => s.setHideLegacy);
+  const alertDrawerOpen = useAppStore((s) => s.alertDrawerOpen);
+  const setAlertDrawerOpen = useAppStore((s) => s.setAlertDrawerOpen);
+  const alertCounts = useAppStore((s) => s.alertCounts);
+  const setAlertCounts = useAppStore((s) => s.setAlertCounts);
+  const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
+  const setActiveSnapshot = useAppStore((s) => s.setActiveSnapshot);
+  const stagedOperations = useAppStore((s) => s.stagedOperations);
+  const setPatchReviewOpen = useAppStore((s) => s.setPatchReviewOpen);
+  const sseStatus = useAppStore((s) => s.sseStatus);
+  const setSseStatus = useAppStore((s) => s.setSseStatus);
+  const dataVersion = useAppStore((s) => s.dataVersion);
+  const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
+  const focusMapOn = useAppStore((s) => s.focusMapOn);
+  const setSelectedFactoryId = useAppStore((s) => s.setSelectedFactoryId);
+  const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
+  const setSelectedStationId = useAppStore((s) => s.setSelectedStationId);
+  const setBalanceSearchQuery = useAppStore((s) => s.setBalanceSearchQuery);
+
+  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]);
+  const [rescanning, setRescanning] = useState(false);
+  const [apiKeyRequired, setApiKeyRequired] = useState(false);
+  const [apiKeyOpen, setApiKeyOpen] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState(() => getStoredApiKey());
+  const [hasStoredKey, setHasStoredKey] = useState(() => Boolean(getStoredApiKey()));
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Global quick-search palette state
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchIndex, setSearchIndex] = useState<{
+    factories: FactorySummary[];
+    items: ItemBalanceRow[];
+    stations: StationDetail[];
+    trains: TrainSummary[];
+  }>({
+    factories: [],
+    items: [],
+    stations: [],
+    trains: [],
+  });
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [activeSearchIdx, setActiveSearchIdx] = useState(0);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Live SSE event stream subscription
+  const eventStream = useEventStream({
+    enabled: true,
+    onEvent: (evt) => {
+      if (
+        evt.event_type === 'snapshot_ingested' ||
+        evt.event_type === 'alert_updated' ||
+        evt.event_type === 'export_verified'
+      ) {
+        bumpDataVersion();
+      }
+    },
+  });
+
+  useEffect(() => {
+    setSseStatus(eventStream.status, eventStream.lastEventAt);
+  }, [eventStream.status, eventStream.lastEventAt, setSseStatus]);
+
+  // Tick relative freshness clock every 15s
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 15000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  // Load health, snapshots, and live alert counts
+  useEffect(() => {
+    const ctrl = new AbortController();
+
+    api
+      .getHealth(ctrl.signal)
+      .then((h) => {
+        setApiKeyRequired(h.api_key_required);
+      })
+      .catch(() => {
+        // Ignore when backend offline
+      });
+
+    api
+      .listSnapshots(ctrl.signal)
+      .then((res) => {
+        const list = res.snapshots ?? [];
+        setSnapshots(list);
+        const current =
+          list.find((s) => s.id === activeSnapshotId) ??
+          list.find((s) => s.id === res.active_snapshot_id) ??
+          list[0];
+        if (current && current.id !== activeSnapshotId) {
+          setActiveSnapshot(current.id, current.save_hash);
+        }
+      })
+      .catch(() => {
+        // Ignore when backend offline
+      });
+
+    api
+      .getAlerts({ hide_legacy: hideLegacy, include_muted: false }, ctrl.signal)
+      .then((res) => {
+        setAlertCounts({
+          critical: res.critical_count,
+          warning: res.warning_count,
+          info: res.info_count,
+        });
+      })
+      .catch(() => {
+        // Ignore when backend offline
+      });
+
+    return () => ctrl.abort();
+  }, [dataVersion, hideLegacy, activeSnapshotId, setActiveSnapshot, setAlertCounts]);
+
+  // Cmd+K / Ctrl+K shortcut for Global Quick-Search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      } else if (e.key === 'Escape' && searchOpen) {
+        setSearchOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [searchOpen]);
+
+  // Populate quick-search index when opened
+  useEffect(() => {
+    if (!searchOpen) return;
+    window.setTimeout(() => searchInputRef.current?.focus(), 20);
+    const ctrl = new AbortController();
+    setSearchLoading(true);
+    Promise.all([
+      api.listFactories({ hide_legacy: false }, ctrl.signal).catch(() => null),
+      api.getBalanceSheet({ hide_legacy: false }, ctrl.signal).catch(() => null),
+      api.listStations(ctrl.signal).catch(() => null),
+      api.listTrains(ctrl.signal).catch(() => null),
+    ])
+      .then(([facs, bal, sts, trs]) => {
+        setSearchIndex({
+          factories: facs?.factories ?? [],
+          items: bal?.items ?? [],
+          stations: sts?.stations ?? [],
+          trains: trs?.trains ?? [],
+        });
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setSearchLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [searchOpen, dataVersion]);
+
+  const searchHits = useMemo<SearchHit[]>(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const hits: SearchHit[] = [];
+
+    for (const f of searchIndex.factories) {
+      if (hideLegacy && f.is_legacy) continue;
+      if (
+        !q ||
+        f.name.toLowerCase().includes(q) ||
+        f.factory_id.toLowerCase().includes(q) ||
+        (f.linked_plan_id && f.linked_plan_id.toLowerCase().includes(q))
+      ) {
+        hits.push({
+          id: `fac:${f.factory_id}`,
+          kind: 'factory',
+          title: f.name,
+          subtitle: `${f.machine_count} machines, ${Math.round(f.avg_efficiency)}% eff, ${f.health_status}`,
+          coords: { x: f.centroid_m.x, y: f.centroid_m.y },
+          entityId: f.factory_id,
+        });
+      }
+    }
+
+    for (const tr of searchIndex.trains) {
+      if (!q || tr.name.toLowerCase().includes(q) || tr.consist.toLowerCase().includes(q)) {
+        hits.push({
+          id: `tr:${tr.train_id}`,
+          kind: 'train',
+          title: tr.name,
+          subtitle: `Consist ${tr.consist}, ${tr.stop_count} stops, ${tr.issue_count} issues`,
+          entityId: tr.train_id,
+        });
+      }
+    }
+
+    for (const st of searchIndex.stations) {
+      if (!q || st.name.toLowerCase().includes(q) || st.station_id.toLowerCase().includes(q)) {
+        hits.push({
+          id: `st:${st.station_id}`,
+          kind: 'station',
+          title: st.name,
+          subtitle: `${st.platforms?.length ?? 0} bays${st.is_docked ? ', docked' : ''}`,
+          coords: { x: st.pos_m.x, y: st.pos_m.y },
+          entityId: st.station_id,
+        });
+      }
+    }
+
+    for (const item of searchIndex.items) {
+      if (
+        !q ||
+        item.display_name.toLowerCase().includes(q) ||
+        item.item_class.toLowerCase().includes(q)
+      ) {
+        hits.push({
+          id: `item:${item.item_class}`,
+          kind: 'item',
+          title: item.display_name,
+          subtitle: `Live ${item.live_prod.toFixed(1)} prod / ${item.live_cons.toFixed(1)} cons ${item.unit} (${item.status})`,
+          entityId: item.item_class,
+        });
+      }
+    }
+
+    return hits.slice(0, 24);
+  }, [searchIndex, searchQuery, hideLegacy]);
+
+  useEffect(() => {
+    setActiveSearchIdx(0);
+  }, [searchQuery, searchHits.length]);
+
+  const executeSearchHit = useCallback(
+    (hit: SearchHit) => {
+      if (hit.kind === 'factory') {
+        setSelectedFactoryId(hit.entityId);
+        if (hit.coords) {
+          focusMapOn(
+            {
+              x: hit.coords.x,
+              y: hit.coords.y,
+              zoom: 0.55,
+              entityType: 'factory',
+              entityId: hit.entityId,
+              label: hit.title,
+            },
+            true,
+          );
+        } else {
+          setActiveView('map');
+        }
+      } else if (hit.kind === 'station') {
+        setSelectedStationId(hit.entityId);
+        if (hit.coords) {
+          focusMapOn(
+            {
+              x: hit.coords.x,
+              y: hit.coords.y,
+              zoom: 0.55,
+              entityType: 'station',
+              entityId: hit.entityId,
+              label: hit.title,
+            },
+            true,
+          );
+        } else {
+          setActiveView('map');
+        }
+      } else if (hit.kind === 'train') {
+        setSelectedTrainId(hit.entityId);
+        if (getViewById('trains')) {
+          setActiveView('trains');
+        } else {
+          setActiveView('map');
+        }
+      } else if (hit.kind === 'item') {
+        setBalanceSearchQuery(hit.title);
+        if (getViewById('balance')) {
+          setActiveView('balance');
+        } else {
+          setActiveView('map');
+        }
+      }
+      setSearchOpen(false);
+      setSearchQuery('');
+    },
+    [
+      focusMapOn,
+      setActiveView,
+      setBalanceSearchQuery,
+      setSelectedFactoryId,
+      setSelectedStationId,
+      setSelectedTrainId,
+    ],
+  );
+
+  const handleRescan = async () => {
+    setRescanning(true);
+    try {
+      await api.rescanSnapshots();
+      bumpDataVersion();
+    } catch {
+      // Surface through SSE / status quietly
+    } finally {
+      setRescanning(false);
+    }
+  };
+
+  const handleSaveApiKey = (e: React.FormEvent) => {
+    e.preventDefault();
+    setStoredApiKey(apiKeyDraft);
+    setHasStoredKey(Boolean(apiKeyDraft.trim()));
+    setApiKeyOpen(false);
+  };
+
+  const registeredViews = getRegisteredViews();
+  const viewsByGroup = useMemo(() => {
+    const map = new Map<ViewGroup, ViewDefinition[]>();
+    for (const g of GROUP_ORDER) map.set(g, []);
+    for (const v of registeredViews) {
+      const list = map.get(v.group);
+      if (list) list.push(v);
+    }
+    return map;
+  }, [registeredViews]);
+
+  const activeSnapshot =
+    snapshots.find((s) => s.id === activeSnapshotId) ?? snapshots[0] ?? null;
+
+  const sseDotClass =
+    sseStatus === 'connected'
+      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(16,185,129,0.8)]'
+      : sseStatus === 'connecting' || sseStatus === 'reconnecting'
+        ? 'bg-amber-400 animate-pulse'
+        : 'bg-rose-500';
+
+  const sseLabel =
+    sseStatus === 'connected'
+      ? 'SSE Live'
+      : sseStatus === 'reconnecting'
+        ? `Reconnecting (#${eventStream.reconnectAttempt})`
+        : sseStatus === 'connecting'
+          ? 'Connecting'
+          : 'Offline';
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#080c12] text-slate-100">
+      {/* Top Telemetry Bar */}
+      <header className="z-30 flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[#1e2a3d] bg-[#0b1019] px-3">
+        {/* Left: Brand + Snapshot Selector + Freshness + SSE */}
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex items-center gap-2 pr-1">
+            <div className="flex h-7 w-7 items-center justify-center rounded border border-amber-500/45 bg-amber-500/15 font-mono text-xs font-bold text-amber-300">
+              SM
+            </div>
+            <div className="hidden sm:block">
+              <div className="font-mono text-xs font-semibold tracking-wider text-slate-100">
+                SATISFACTORY MAPPER
+              </div>
+              <div className="font-mono text-[9px] tracking-widest text-slate-500">
+                BUILD 1.2.6 TELEMETRY
+              </div>
+            </div>
+          </div>
+
+          <div className="h-5 w-px bg-[#1e2a3d]" />
+
+          {/* Snapshot selector + Rescan */}
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Active snapshot selector"
+              value={activeSnapshot?.id ?? ''}
+              onChange={(e) => {
+                const id = Number(e.target.value);
+                const found = snapshots.find((s) => s.id === id);
+                if (found) {
+                  setActiveSnapshot(found.id, found.save_hash);
+                  bumpDataVersion();
+                }
+              }}
+              className="max-w-[190px] rounded border border-[#243349] bg-[#0e141f] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-400 focus:outline-none"
+            >
+              {snapshots.length === 0 ? (
+                <option value="">No snapshots ingested</option>
+              ) : (
+                snapshots.map((snap) => (
+                  <option key={snap.id} value={snap.id}>
+                    #{snap.id} {snap.filename}
+                  </option>
+                ))
+              )}
+            </select>
+
+            <button
+              type="button"
+              onClick={handleRescan}
+              disabled={rescanning}
+              className="rounded border border-[#243349] bg-[#0e141f] p-1.5 text-slate-400 hover:border-slate-500 hover:text-slate-100 disabled:opacity-50"
+              title="Rescan save directory for newer autosaves"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin text-amber-400' : ''}`} />
+            </button>
+          </div>
+
+          {/* Freshness timestamp + play duration */}
+          {activeSnapshot && (
+            <div
+              className="hidden items-center gap-2 font-mono text-[11px] text-slate-400 lg:flex"
+              title={`Save timestamp: ${activeSnapshot.save_timestamp} | Play time: ${formatPlayDuration(activeSnapshot.play_duration_sec)}`}
+            >
+              <span className="cad-num text-slate-300">
+                {formatRelativeAge(activeSnapshot.save_timestamp, nowMs)}
+              </span>
+              {activeSnapshot.is_edited_save && (
+                <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[9px] uppercase text-amber-300">
+                  Edited Save
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Live SSE status dot */}
+          <div
+            className="flex items-center gap-1.5 rounded border border-[#1e2a3d] bg-[#0e141f] px-2 py-1 font-mono text-[10px] text-slate-300"
+            title={
+              eventStream.lastEvent
+                ? `Last event: ${eventStream.lastEvent.event_type} at ${eventStream.lastEvent.timestamp}`
+                : 'Server-Sent Events live stream (/api/events)'
+            }
+          >
+            <span className={`h-2 w-2 rounded-full ${sseDotClass}`} />
+            <span className="hidden md:inline">{sseLabel}</span>
+          </div>
+        </div>
+
+        {/* Right: Quick Search, Hide Legacy, Staged Patches Pill, API Key */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSearchOpen(true)}
+            className="flex items-center gap-2 rounded border border-[#243349] bg-[#0e141f] px-2.5 py-1 text-xs text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
+          >
+            <Search className="h-3.5 w-3.5 text-slate-400" />
+            <span className="hidden md:inline">Jump to factory, item, station, train...</span>
+            <kbd className="rounded border border-[#243349] bg-[#080c12] px-1 py-0.5 font-mono text-[10px] text-slate-400">
+              Ctrl+K
+            </kbd>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setHideLegacy(!hideLegacy)}
+            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+              hideLegacy
+                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+            }`}
+            title="Toggle global Hide Legacy filter across Map, Alerts, Balance, and Macro views"
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">Hide Legacy</span>
+            <span className="text-[10px] font-semibold">{hideLegacy ? 'ON' : 'OFF'}</span>
+          </button>
+
+          {/* Staged Patches Pill */}
+          <button
+            type="button"
+            onClick={() => setPatchReviewOpen(true)}
+            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+              stagedOperations.length > 0
+                ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.18)]'
+                : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:border-slate-500 hover:text-slate-200'
+            }`}
+            title="Review staged surgical .sav patch operations"
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">Staged Patches</span>
+            <span
+              className={`cad-num rounded px-1.5 py-0.2 text-[10px] font-semibold ${
+                stagedOperations.length > 0
+                  ? 'bg-amber-400 text-slate-950'
+                  : 'bg-slate-800 text-slate-300'
+              }`}
+            >
+              {stagedOperations.length}
+            </span>
+          </button>
+
+          {/* Optional API Key quick popover */}
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setApiKeyOpen((o) => !o)}
+              className={`rounded border p-1.5 transition ${
+                apiKeyRequired && !hasStoredKey
+                  ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
+                  : hasStoredKey
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                    : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+              }`}
+              title={
+                hasStoredKey
+                  ? 'API Key configured in localStorage (X-API-Key)'
+                  : apiKeyRequired
+                    ? 'Server requires MAPPER_API_KEY for write actions'
+                    : 'Configure optional X-API-Key for LAN authentication'
+              }
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+            </button>
+
+            {apiKeyOpen && (
+              <form
+                onSubmit={handleSaveApiKey}
+                className="cad-panel absolute right-0 top-9 z-40 w-72 space-y-2.5 rounded-lg p-3 shadow-2xl"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[11px] font-semibold uppercase text-slate-200">
+                    X-API-Key Header
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setApiKeyOpen(false)}
+                    className="text-slate-400 hover:text-slate-200"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <input
+                  type="password"
+                  value={apiKeyDraft}
+                  onChange={(e) => setApiKeyDraft(e.target.value)}
+                  placeholder="Enter MAPPER_API_KEY (stored locally)"
+                  className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                />
+                <div className="flex justify-end gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setApiKeyDraft('');
+                      setStoredApiKey('');
+                      setHasStoredKey(false);
+                      setApiKeyOpen(false);
+                    }}
+                    className="rounded border border-[#243349] px-2 py-1 font-mono text-[11px] text-slate-400 hover:text-slate-200"
+                  >
+                    Clear
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded border border-amber-500/45 bg-amber-500/20 px-2.5 py-1 font-mono text-[11px] text-amber-200 hover:bg-amber-500/30"
+                  >
+                    Save Key
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Main Workspace Area: Compact Left Nav Rail + Active View Content */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <aside
+          className={`flex shrink-0 flex-col border-r border-[#1e2a3d] bg-[#0b1019] transition-[width] duration-150 ${
+            railCollapsed ? 'w-14' : 'w-52'
+          }`}
+        >
+          <nav className="flex-1 space-y-4 overflow-y-auto px-2 py-3">
+            {GROUP_ORDER.map((group) => {
+              const items = viewsByGroup.get(group) ?? [];
+              if (items.length === 0) return null;
+              return (
+                <div key={group} className="space-y-1">
+                  {!railCollapsed && (
+                    <div className="px-2 font-mono text-[9px] font-semibold uppercase tracking-widest text-slate-500">
+                      {GROUP_LABELS[group]}
+                    </div>
+                  )}
+                  {items.map((view) => {
+                    const Icon = getViewIcon(view);
+                    const isActive = activeView === view.id;
+                    return (
+                      <button
+                        key={view.id}
+                        type="button"
+                        onClick={() => setActiveView(view.id as ViewId)}
+                        title={view.label}
+                        className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-xs transition ${
+                          isActive
+                            ? 'border border-amber-500/40 bg-amber-500/15 font-medium text-amber-200'
+                            : 'border border-transparent text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
+                        }`}
+                      >
+                        <Icon className="h-4 w-4 shrink-0" />
+                        {!railCollapsed && <span className="truncate">{view.label}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </nav>
+
+          {/* Dedicated Alert Center Trigger with Live Critical / Warning Badge */}
+          <div className="space-y-1.5 border-t border-[#1e2a3d] p-2">
+            <button
+              type="button"
+              onClick={() => setAlertDrawerOpen(!alertDrawerOpen)}
+              title="Open Alert Center"
+              className={`flex w-full items-center justify-between rounded-md border px-2.5 py-2 text-xs transition ${
+                alertDrawerOpen
+                  ? 'border-rose-500/50 bg-rose-500/15 text-rose-200'
+                  : alertCounts.critical > 0
+                    ? 'border-rose-500/35 bg-rose-500/10 text-rose-200 hover:bg-rose-500/15'
+                    : alertCounts.warning > 0
+                      ? 'border-amber-500/30 bg-amber-500/10 text-amber-200 hover:bg-amber-500/15'
+                      : 'border-transparent text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Bell className="h-4 w-4 shrink-0" />
+                {!railCollapsed && <span>Alerts</span>}
+              </span>
+              {!railCollapsed && (
+                <span className="flex items-center gap-1 font-mono text-[10px]">
+                  {alertCounts.critical > 0 && (
+                    <span className="cad-num rounded bg-rose-500 px-1.5 py-0.5 font-semibold text-white">
+                      {alertCounts.critical}
+                    </span>
+                  )}
+                  {alertCounts.warning > 0 && (
+                    <span className="cad-num rounded bg-amber-400 px-1.5 py-0.5 font-semibold text-slate-950">
+                      {alertCounts.warning}
+                    </span>
+                  )}
+                  {alertCounts.critical === 0 && alertCounts.warning === 0 && (
+                    <span className="cad-num text-slate-500">0</span>
+                  )}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setRailCollapsed((c) => !c)}
+              className="flex w-full items-center justify-center rounded-md py-1.5 text-slate-500 hover:bg-slate-800/60 hover:text-slate-200"
+              title={railCollapsed ? 'Expand navigation rail' : 'Collapse navigation rail'}
+            >
+              {railCollapsed ? (
+                <ChevronRight className="h-4 w-4" />
+              ) : (
+                <ChevronLeft className="h-4 w-4" />
+              )}
+            </button>
+          </div>
+        </aside>
+
+        {/* Active View Viewport */}
+        <main className="relative min-w-0 flex-1 overflow-auto bg-[#080c12]">
+          {children}
+        </main>
+      </div>
+
+      {/* Global Quick-Search Command Palette */}
+      {searchOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 pt-20 backdrop-blur-[2px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSearchOpen(false);
+          }}
+        >
+          <div className="cad-panel w-full max-w-xl overflow-hidden rounded-lg shadow-2xl">
+            <div className="flex items-center gap-2.5 border-b border-[#1e2a3d] bg-[#0b1019] px-3.5 py-2.5">
+              <Search className="h-4 w-4 text-amber-400" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    setActiveSearchIdx((i) => Math.min(i + 1, Math.max(0, searchHits.length - 1)));
+                  } else if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setActiveSearchIdx((i) => Math.max(0, i - 1));
+                  } else if (e.key === 'Enter' && searchHits[activeSearchIdx]) {
+                    e.preventDefault();
+                    executeSearchHit(searchHits[activeSearchIdx]);
+                  }
+                }}
+                placeholder="Search factories, items, stations, or trains..."
+                className="flex-1 bg-transparent text-sm text-slate-100 placeholder-slate-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setSearchOpen(false)}
+                className="text-slate-400 hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="max-h-80 overflow-y-auto p-1.5">
+              {searchLoading && searchHits.length === 0 ? (
+                <div className="px-3 py-6 text-center font-mono text-xs text-slate-400">
+                  Indexing factories, items, stations, and trains...
+                </div>
+              ) : searchHits.length === 0 ? (
+                <div className="px-3 py-6 text-center font-mono text-xs text-slate-500">
+                  No matching entities found.
+                </div>
+              ) : (
+                searchHits.map((hit, idx) => {
+                  const Icon =
+                    hit.kind === 'factory'
+                      ? Factory
+                      : hit.kind === 'train'
+                        ? TrainFront
+                        : hit.kind === 'station'
+                          ? MapPin
+                          : Package;
+                  const active = idx === activeSearchIdx;
+                  return (
+                    <button
+                      key={hit.id}
+                      type="button"
+                      onMouseEnter={() => setActiveSearchIdx(idx)}
+                      onClick={() => executeSearchHit(hit)}
+                      className={`flex w-full items-center justify-between gap-3 rounded px-3 py-2 text-left text-xs ${
+                        active ? 'bg-amber-500/15 text-amber-100' : 'text-slate-200 hover:bg-slate-800/70'
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <Icon className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                        <div className="min-w-0">
+                          <div className="truncate font-medium">{hit.title}</div>
+                          <div className="truncate font-mono text-[10px] text-slate-400">
+                            {hit.subtitle}
+                          </div>
+                        </div>
+                      </div>
+                      <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] uppercase text-slate-400">
+                        {hit.kind}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

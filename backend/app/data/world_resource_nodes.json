@@ -1,0 +1,13 @@
+{
+  "schema_version": "1.0",
+  "description": "Lookup table mapping Satisfactory persistent-level resource node actor instance_name to resource_class and purity. Exact 3D positions are read directly from the .sav actors (BP_ResourceNode_C, BP_ResourceNodeGeyser_C, BP_FrackingCore_C, BP_FrackingSatellite_C).",
+  "notes": "Base resource type and purity are EditInstanceOnly in UE headers and are not serialized in .sav files. Tapped nodes are enriched from connected extractors; upload a community or FModel-extracted instance_name -> {resource_class, purity} JSON file via Settings -> Resource Lookup to map untapped nodes. This bundled file intentionally contains zero fabricated coordinates or purities.",
+  "entry_format": {
+    "example_key": "Persistent_Level:PersistentLevel.BP_ResourceNode577",
+    "fields": {
+      "resource_class": "Canonical 1.2.6 item ClassName (e.g. Desc_OreIron_C)",
+      "purity": "One of: impure, normal, pure"
+    }
+  },
+  "nodes": {}
+}

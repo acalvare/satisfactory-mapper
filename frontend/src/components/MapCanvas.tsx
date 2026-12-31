@@ -1,0 +1,1666 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Compass,
+  Crosshair,
+  EyeOff,
+  Layers,
+  MapPin,
+  Maximize2,
+  Minus,
+  Plus,
+  RefreshCw,
+  TrainFront,
+  X,
+} from 'lucide-react';
+import {
+  api,
+  type MapActiveTrain,
+  type MapFactoryFootprint,
+  type MapPowerCircuitSummary,
+  type MapRailSignal,
+  type MapResourceNode,
+  type MapTrainStation,
+  type WorldMapResponse,
+} from '../api/client';
+import { useAppStore } from '../store';
+import type { MapLayerVisibility } from '../store/slices/mapSlice';
+import { getViewById } from '../views/registry';
+import {
+  HealthBadge,
+  InferredBadge,
+  LegacyBadge,
+  formatMw,
+  formatNumber,
+  formatRate,
+  getHealthStyle,
+} from './telemetry';
+
+interface CameraState {
+  x: number;
+  y: number;
+  zoom: number; // pixels per world meter
+}
+
+interface CameraAnimation {
+  startX: number;
+  startY: number;
+  startZoom: number;
+  targetX: number;
+  targetY: number;
+  targetZoom: number;
+  startTime: number;
+  durationMs: number;
+}
+
+type HoveredEntity =
+  | { kind: 'factory'; data: MapFactoryFootprint }
+  | { kind: 'train'; data: MapActiveTrain }
+  | { kind: 'station'; data: MapTrainStation }
+  | { kind: 'signal'; data: MapRailSignal }
+  | { kind: 'power'; data: MapPowerCircuitSummary }
+  | { kind: 'resource'; data: MapResourceNode };
+
+const MIN_ZOOM = 0.035;
+const MAX_ZOOM = 6.0;
+
+const RESOURCE_COLORS: Record<string, string> = {
+  Desc_OreIron_C: '#94a3b8',
+  Desc_OreCopper_C: '#ea580c',
+  Desc_Stone_C: '#d6d3d1',
+  Desc_Coal_C: '#475569',
+  Desc_OreGold_C: '#eab308',
+  Desc_RawQuartz_C: '#f472b6',
+  Desc_Sulfur_C: '#facc15',
+  Desc_OreBauxite_C: '#f97316',
+  Desc_OreUranium_C: '#4ade80',
+  Desc_SAM_C: '#a855f7',
+  Desc_LiquidOil_C: '#1e293b',
+  Desc_Water_C: '#38bdf8',
+  Desc_NitrogenGas_C: '#e2e8f0',
+};
+
+function getResourceColor(resourceClass: string | null | undefined): string {
+  if (!resourceClass) return '#64748b';
+  return RESOURCE_COLORS[resourceClass] ?? '#38bdf8';
+}
+
+function getPurityRingColor(purity: MapResourceNode['purity']): string {
+  switch (purity) {
+    case 'pure':
+      return '#10b981';
+    case 'normal':
+      return '#f59e0b';
+    case 'impure':
+      return '#f43f5e';
+    default:
+      return '#64748b';
+  }
+}
+
+function pointInPolygon(px: number, py: number, poly: Array<{ x: number; y: number }>): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i].x;
+    const yi = poly[i].y;
+    const xj = poly[j].x;
+    const yj = poly[j].y;
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function chooseGridSpacing(zoom: number): number {
+  const targetPx = 90;
+  const rawMeters = targetPx / Math.max(zoom, 0.001);
+  const steps = [10, 25, 50, 100, 250, 500, 1000, 2000, 5000];
+  for (const s of steps) {
+    if (s >= rawMeters) return s;
+  }
+  return 5000;
+}
+
+function computeScaleBar(zoom: number): { meters: number; pixels: number; label: string } {
+  const targetPx = 110;
+  const rawMeters = targetPx / Math.max(zoom, 0.001);
+  const steps = [10, 20, 50, 100, 200, 500, 1000, 2000, 5000];
+  let best = steps[steps.length - 1];
+  for (const s of steps) {
+    if (s >= rawMeters * 0.65) {
+      best = s;
+      break;
+    }
+  }
+  const label = best >= 1000 ? `${best / 1000} km` : `${best} m`;
+  return { meters: best, pixels: best * zoom, label };
+}
+
+const LAYER_ITEMS: Array<{ key: keyof MapLayerVisibility; label: string; accent: string }> = [
+  { key: 'terrain', label: 'Terrain Backdrop', accent: 'bg-emerald-500/70' },
+  { key: 'railTracks', label: 'Rail Tracks', accent: 'bg-slate-400' },
+  { key: 'railSignals', label: 'Signal Directions', accent: 'bg-cyan-400' },
+  { key: 'trafficHeatmap', label: 'Traffic Heatmap', accent: 'bg-amber-400' },
+  { key: 'trains', label: 'Active Trains', accent: 'bg-sky-400' },
+  { key: 'stations', label: 'Stations', accent: 'bg-indigo-400' },
+  { key: 'factories', label: 'Factory Footprints', accent: 'bg-emerald-400' },
+  { key: 'powerCircuits', label: 'Power Circuits', accent: 'bg-yellow-400' },
+  { key: 'resourceNodes', label: 'Resource Nodes', accent: 'bg-purple-400' },
+];
+
+export function MapCanvas() {
+  const hideLegacy = useAppStore((s) => s.hideLegacy);
+  const setHideLegacy = useAppStore((s) => s.setHideLegacy);
+  const layers = useAppStore((s) => s.layers);
+  const toggleLayer = useAppStore((s) => s.toggleLayer);
+  const setLayerVisibility = useAppStore((s) => s.setLayerVisibility);
+  const terrainOpacity = useAppStore((s) => s.terrainOpacity);
+  const setTerrainOpacity = useAppStore((s) => s.setTerrainOpacity);
+  const selectedFactoryId = useAppStore((s) => s.selectedFactoryId);
+  const setSelectedFactoryId = useAppStore((s) => s.setSelectedFactoryId);
+  const selectedTrainId = useAppStore((s) => s.selectedTrainId);
+  const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
+  const selectedStationId = useAppStore((s) => s.selectedStationId);
+  const setSelectedStationId = useAppStore((s) => s.setSelectedStationId);
+  const mapFocusTarget = useAppStore((s) => s.mapFocusTarget);
+  const highlightedRoutePolyline = useAppStore((s) => s.highlightedRoutePolyline);
+  const highlightedRouteLabel = useAppStore((s) => s.highlightedRouteLabel);
+  const setHighlightedRoute = useAppStore((s) => s.setHighlightedRoute);
+  const setActiveView = useAppStore((s) => s.setActiveView);
+  const dataVersion = useAppStore((s) => s.dataVersion);
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cameraRef = useRef<CameraState>({ x: 0, y: 0, zoom: 0.14 });
+  const animRef = useRef<CameraAnimation | null>(null);
+  const focusPingRef = useRef<{ x: number; y: number; startTime: number } | null>(null);
+  const sizeRef = useRef<{ width: number; height: number }>({ width: 1200, height: 760 });
+  const terrainImgRef = useRef<{ url: string; img: HTMLImageElement; ready: boolean } | null>(null);
+  const initializedBoundsRef = useRef(false);
+  const syncedTerrainDefaultRef = useRef(false);
+
+  const dragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    camStartX: number;
+    camStartY: number;
+  }>({
+    active: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    camStartX: 0,
+    camStartY: 0,
+  });
+
+  const [worldMap, setWorldMap] = useState<WorldMapResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [layerPanelOpen, setLayerPanelOpen] = useState(true);
+  const [hovered, setHovered] = useState<{
+    entity: HoveredEntity;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
+  const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number } | null>(null);
+  const [hudZoom, setHudZoom] = useState(0.14);
+
+  // Fetch world map data
+  const fetchWorldMap = useCallback(
+    (signal?: AbortSignal) => {
+      setLoading(true);
+      setError(null);
+      api
+        .getWorldMap({ hide_legacy: hideLegacy }, signal)
+        .then((res) => {
+          setWorldMap(res);
+          if (
+            !syncedTerrainDefaultRef.current &&
+            res.terrain_calibration?.enabled &&
+            res.terrain_calibration?.image_url
+          ) {
+            syncedTerrainDefaultRef.current = true;
+            setLayerVisibility('terrain', true);
+            setTerrainOpacity(res.terrain_calibration.opacity ?? 0.45);
+          }
+        })
+        .catch((err: unknown) => {
+          if (signal?.aborted) return;
+          setError(err instanceof Error ? err.message : 'Unable to load world map telemetry.');
+        })
+        .finally(() => {
+          if (!signal?.aborted) setLoading(false);
+        });
+    },
+    [hideLegacy, setLayerVisibility, setTerrainOpacity],
+  );
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    fetchWorldMap(ctrl.signal);
+    return () => ctrl.abort();
+  }, [fetchWorldMap, dataVersion]);
+
+  // Load 2-point calibrated terrain backdrop image if configured
+  useEffect(() => {
+    const url = worldMap?.terrain_calibration?.image_url;
+    if (!url) {
+      terrainImgRef.current = null;
+      return;
+    }
+    if (terrainImgRef.current?.url === url) return;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    const entry = { url, img, ready: false };
+    terrainImgRef.current = entry;
+    img.onload = () => {
+      if (terrainImgRef.current === entry) {
+        entry.ready = true;
+      }
+    };
+    img.src = url;
+  }, [worldMap?.terrain_calibration?.image_url]);
+
+  // Fetch selected train route polyline for live animated route pulse
+  useEffect(() => {
+    if (!selectedTrainId) return;
+    const ctrl = new AbortController();
+    api
+      .getTrainDetail(selectedTrainId, ctrl.signal)
+      .then((detail) => {
+        if (detail.route_polyline && detail.route_polyline.length >= 2) {
+          setHighlightedRoute(detail.route_polyline, detail.name);
+        }
+      })
+      .catch(() => {
+        // Ignore if train detail endpoint is not yet live
+      });
+    return () => ctrl.abort();
+  }, [selectedTrainId, setHighlightedRoute]);
+
+  const animateCameraTo = useCallback((targetX: number, targetY: number, targetZoom: number) => {
+    const cam = cameraRef.current;
+    animRef.current = {
+      startX: cam.x,
+      startY: cam.y,
+      startZoom: cam.zoom,
+      targetX,
+      targetY,
+      targetZoom: Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, targetZoom)),
+      startTime: performance.now(),
+      durationMs: 420,
+    };
+  }, []);
+
+  const fitToWorld = useCallback(
+    (animate = true) => {
+      const bounds = worldMap?.bounds_m ?? {
+        min_x: -3200,
+        min_y: -3000,
+        max_x: 3800,
+        max_y: 3200,
+      };
+      const { width, height } = sizeRef.current;
+      const spanX = Math.max(bounds.max_x - bounds.min_x, 400);
+      const spanY = Math.max(bounds.max_y - bounds.min_y, 400);
+      const pad = 0.86;
+      const zoom = Math.max(
+        MIN_ZOOM,
+        Math.min(MAX_ZOOM, Math.min((width * pad) / spanX, (height * pad) / spanY)),
+      );
+      const cx = (bounds.min_x + bounds.max_x) / 2;
+      const cy = (bounds.min_y + bounds.max_y) / 2;
+      if (animate) {
+        animateCameraTo(cx, cy, zoom);
+      } else {
+        cameraRef.current = { x: cx, y: cy, zoom };
+        setHudZoom(zoom);
+      }
+    },
+    [worldMap?.bounds_m, animateCameraTo],
+  );
+
+  // Auto-fit once when world map first arrives
+  useEffect(() => {
+    if (worldMap && !initializedBoundsRef.current) {
+      initializedBoundsRef.current = true;
+      fitToWorld(false);
+    }
+  }, [worldMap, fitToWorld]);
+
+  // Respond to cross-view programmatic camera focus
+  useEffect(() => {
+    if (!mapFocusTarget) return;
+    const targetZoom = mapFocusTarget.zoom ?? Math.max(cameraRef.current.zoom, 0.45);
+    animateCameraTo(mapFocusTarget.x, mapFocusTarget.y, targetZoom);
+    focusPingRef.current = {
+      x: mapFocusTarget.x,
+      y: mapFocusTarget.y,
+      startTime: performance.now(),
+    };
+  }, [mapFocusTarget, animateCameraTo]);
+
+  // Filtered arrays respecting hideLegacy
+  const visibleFactories = useMemo(() => {
+    const all = worldMap?.factories ?? [];
+    return hideLegacy ? all.filter((f) => !f.is_legacy) : all;
+  }, [worldMap?.factories, hideLegacy]);
+
+  const railTracks = worldMap?.rail_tracks ?? [];
+  const railSignals = worldMap?.rail_signals ?? [];
+  const stations = worldMap?.stations ?? [];
+  const trains = worldMap?.trains ?? [];
+  const powerCircuits = worldMap?.power_circuits ?? [];
+  const resourceNodes = worldMap?.resource_nodes ?? [];
+
+  const maxTraffic = useMemo(() => {
+    let m = 1;
+    for (const t of railTracks) {
+      if (t.traffic_count > m) m = t.traffic_count;
+    }
+    return m;
+  }, [railTracks]);
+
+  const selectedTrain = useMemo(
+    () => trains.find((t) => t.train_id === selectedTrainId) ?? null,
+    [trains, selectedTrainId],
+  );
+  const selectedStation = useMemo(
+    () => stations.find((s) => s.station_id === selectedStationId) ?? null,
+    [stations, selectedStationId],
+  );
+
+  // World <-> Screen conversions (Y-flipped north-up: Unreal -Y is North at top of canvas, +Y is South at bottom)
+  const screenToWorld = useCallback((sx: number, sy: number) => {
+    const cam = cameraRef.current;
+    const { width, height } = sizeRef.current;
+    return {
+      x: (sx - width / 2) / cam.zoom + cam.x,
+      y: (sy - height / 2) / cam.zoom + cam.y,
+    };
+  }, []);
+
+  // Spatial hit-testing prioritized by entity size and interactivity
+  const hitTest = useCallback(
+    (sx: number, sy: number): HoveredEntity | null => {
+      const cam = cameraRef.current;
+      const { width, height } = sizeRef.current;
+      const toScreen = (wx: number, wy: number) => ({
+        x: (wx - cam.x) * cam.zoom + width / 2,
+        y: (wy - cam.y) * cam.zoom + height / 2,
+      });
+
+      // 1. Active trains
+      if (layers.trains) {
+        for (const train of trains) {
+          const p = toScreen(train.pos_m.x, train.pos_m.y);
+          if (Math.hypot(p.x - sx, p.y - sy) <= 14) {
+            return { kind: 'train', data: train };
+          }
+        }
+      }
+
+      // 2. Stations
+      if (layers.stations) {
+        for (const station of stations) {
+          const p = toScreen(station.pos_m.x, station.pos_m.y);
+          if (Math.hypot(p.x - sx, p.y - sy) <= 13) {
+            return { kind: 'station', data: station };
+          }
+        }
+      }
+
+      // 3. Factories (polygon hit or centroid badge hit)
+      if (layers.factories) {
+        const w = screenToWorld(sx, sy);
+        for (const fac of visibleFactories) {
+          if (fac.polygon_m && fac.polygon_m.length >= 3 && pointInPolygon(w.x, w.y, fac.polygon_m)) {
+            return { kind: 'factory', data: fac };
+          }
+          const c = toScreen(fac.centroid_m.x, fac.centroid_m.y);
+          if (Math.hypot(c.x - sx, c.y - sy) <= 18) {
+            return { kind: 'factory', data: fac };
+          }
+        }
+      }
+
+      // 4. Rail signals
+      if (layers.railSignals) {
+        for (const sig of railSignals) {
+          const p = toScreen(sig.pos_m.x, sig.pos_m.y);
+          if (Math.hypot(p.x - sx, p.y - sy) <= 9) {
+            return { kind: 'signal', data: sig };
+          }
+        }
+      }
+
+      // 5. Power circuits
+      if (layers.powerCircuits) {
+        for (const pc of powerCircuits) {
+          const p = toScreen(pc.centroid_m.x, pc.centroid_m.y);
+          if (Math.hypot(p.x - sx, p.y - sy) <= 16) {
+            return { kind: 'power', data: pc };
+          }
+        }
+      }
+
+      // 6. Resource nodes
+      if (layers.resourceNodes) {
+        for (const node of resourceNodes) {
+          const p = toScreen(node.pos_m.x, node.pos_m.y);
+          if (Math.hypot(p.x - sx, p.y - sy) <= 9) {
+            return { kind: 'resource', data: node };
+          }
+        }
+      }
+
+      return null;
+    },
+    [
+      layers,
+      trains,
+      stations,
+      visibleFactories,
+      railSignals,
+      powerCircuits,
+      resourceNodes,
+      screenToWorld,
+    ],
+  );
+
+  // ResizeObserver for crisp HiDPI canvas sizing
+  useEffect(() => {
+    const container = containerRef.current;
+    const canvas = canvasRef.current;
+    if (!container || !canvas) return;
+
+    const updateSize = () => {
+      const rect = container.getBoundingClientRect();
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      sizeRef.current = { width: Math.max(rect.width, 1), height: Math.max(rect.height, 1) };
+      canvas.width = Math.floor(rect.width * dpr);
+      canvas.height = Math.floor(rect.height * dpr);
+      canvas.style.width = `${rect.width}px`;
+      canvas.style.height = `${rect.height}px`;
+    };
+
+    updateSize();
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(container);
+    return () => ro.disconnect();
+  }, []);
+
+  // Main 60 FPS Canvas render loop
+  useEffect(() => {
+    let rafId = 0;
+
+    const renderFrame = (now: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) {
+        rafId = requestAnimationFrame(renderFrame);
+        return;
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      // Advance camera animation if active
+      const anim = animRef.current;
+      if (anim) {
+        const elapsed = now - anim.startTime;
+        const t = Math.min(1, elapsed / anim.durationMs);
+        const ease = 1 - Math.pow(1 - t, 3);
+        cameraRef.current = {
+          x: anim.startX + (anim.targetX - anim.startX) * ease,
+          y: anim.startY + (anim.targetY - anim.startY) * ease,
+          zoom: anim.startZoom + (anim.targetZoom - anim.startZoom) * ease,
+        };
+        if (t >= 1) {
+          animRef.current = null;
+          setHudZoom(cameraRef.current.zoom);
+        }
+      }
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const { width, height } = sizeRef.current;
+      const cam = cameraRef.current;
+
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      // Deep dark CAD background
+      ctx.fillStyle = '#070b11';
+      ctx.fillRect(0, 0, width, height);
+
+      const wxToSx = (wx: number) => (wx - cam.x) * cam.zoom + width / 2;
+      const wyToSy = (wy: number) => (wy - cam.y) * cam.zoom + height / 2;
+
+      // 1. Optional 2-point calibrated terrain backdrop
+      const cal = worldMap?.terrain_calibration;
+      const tEntry = terrainImgRef.current;
+      if (layers.terrain && cal && tEntry && tEntry.ready) {
+        const p1i = cal.p1_img ?? { x: 0, y: 0 };
+        const p2i = cal.p2_img ?? { x: 1, y: 1 };
+        const p1w = cal.p1_world_m ?? { x: -3246, y: -3750 };
+        const p2w = cal.p2_world_m ?? { x: 4253, y: 3750 };
+        const diX = p2i.x - p1i.x;
+        const diY = p2i.y - p1i.y;
+        if (Math.abs(diX) > 1e-6 && Math.abs(diY) > 1e-6) {
+          const scaleX = (p2w.x - p1w.x) / diX;
+          const scaleY = (p2w.y - p1w.y) / diY;
+          const worldLeft = p1w.x - p1i.x * scaleX;
+          const worldTop = p1w.y - p1i.y * scaleY;
+          const sx1 = wxToSx(worldLeft);
+          const sy1 = wyToSy(worldTop);
+          const sw = scaleX * cam.zoom;
+          const sh = scaleY * cam.zoom;
+          ctx.save();
+          ctx.globalAlpha = terrainOpacity;
+          ctx.drawImage(tEntry.img, sx1, sy1, sw, sh);
+          ctx.restore();
+        }
+      }
+
+      // 2. Adaptive CAD world coordinate grid
+      const gridStep = chooseGridSpacing(cam.zoom);
+      const minWorldX = cam.x - width / (2 * cam.zoom);
+      const maxWorldX = cam.x + width / (2 * cam.zoom);
+      const minWorldY = cam.y - height / (2 * cam.zoom);
+      const maxWorldY = cam.y + height / (2 * cam.zoom);
+
+      const startX = Math.floor(minWorldX / gridStep) * gridStep;
+      const startY = Math.floor(minWorldY / gridStep) * gridStep;
+
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.065)';
+      ctx.beginPath();
+      for (let gx = startX; gx <= maxWorldX; gx += gridStep) {
+        const sx = Math.round(wxToSx(gx)) + 0.5;
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, height);
+      }
+      for (let gy = startY; gy <= maxWorldY; gy += gridStep) {
+        const sy = Math.round(wyToSy(gy)) + 0.5;
+        ctx.moveTo(0, sy);
+        ctx.lineTo(width, sy);
+      }
+      ctx.stroke();
+
+      // Origin axes (0, 0) subtle cyan crosshair
+      const originSx = wxToSx(0);
+      const originSy = wyToSy(0);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.beginPath();
+      if (originSx >= 0 && originSx <= width) {
+        ctx.moveTo(originSx, 0);
+        ctx.lineTo(originSx, height);
+      }
+      if (originSy >= 0 && originSy <= height) {
+        ctx.moveTo(0, originSy);
+        ctx.lineTo(width, originSy);
+      }
+      ctx.stroke();
+
+      // 3. Power circuits layer
+      if (layers.powerCircuits) {
+        for (const pc of powerCircuits) {
+          const sx = wxToSx(pc.centroid_m.x);
+          const sy = wyToSy(pc.centroid_m.y);
+          const util = pc.capacity_mw > 0 ? Math.min(1, pc.consumption_mw / pc.capacity_mw) : 0;
+          const ringColor = pc.deficit_inferred ? '#f43f5e' : '#eab308';
+          const pulse = pc.deficit_inferred ? 0.5 + 0.5 * Math.sin(now / 260) : 0.3;
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.setLineDash([5, 5]);
+          ctx.arc(sx, sy, 26, 0, Math.PI * 2);
+          ctx.strokeStyle = pc.deficit_inferred
+            ? `rgba(244, 63, 94, ${0.4 + pulse * 0.45})`
+            : 'rgba(234, 179, 8, 0.35)';
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Utilization arc
+          ctx.beginPath();
+          ctx.arc(sx, sy, 15, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * util);
+          ctx.strokeStyle = ringColor;
+          ctx.lineWidth = 3;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(sx, sy, 11, 0, Math.PI * 2);
+          ctx.fillStyle = '#0e141f';
+          ctx.fill();
+          ctx.strokeStyle = ringColor;
+          ctx.lineWidth = 1.25;
+          ctx.stroke();
+
+          ctx.fillStyle = '#fef08a';
+          ctx.font = '600 9px JetBrains Mono, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(`P${pc.circuit_id}`, sx, sy);
+
+          if (cam.zoom >= 0.14) {
+            ctx.fillStyle = '#cbd5e1';
+            ctx.font = '500 10px JetBrains Mono, monospace';
+            ctx.fillText(
+              `${Math.round(pc.consumption_mw)}/${Math.round(pc.capacity_mw)} MW`,
+              sx,
+              sy + 24,
+            );
+          }
+          ctx.restore();
+        }
+      }
+
+      // 4. Resource nodes layer
+      if (layers.resourceNodes) {
+        for (const node of resourceNodes) {
+          const sx = wxToSx(node.pos_m.x);
+          const sy = wyToSy(node.pos_m.y);
+          if (sx < -20 || sx > width + 20 || sy < -20 || sy > height + 20) continue;
+
+          const fill = getResourceColor(node.resource_class);
+          const ring = getPurityRingColor(node.purity);
+          const r = cam.zoom >= 0.35 ? 6 : 4.5;
+
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.rotate(Math.PI / 4);
+          ctx.fillStyle = node.is_tapped ? fill : 'rgba(15, 23, 42, 0.85)';
+          ctx.strokeStyle = ring;
+          ctx.lineWidth = 1.6;
+          ctx.fillRect(-r, -r, r * 2, r * 2);
+          ctx.strokeRect(-r, -r, r * 2, r * 2);
+          ctx.restore();
+
+          if (cam.zoom >= 0.45) {
+            ctx.fillStyle = '#cbd5e1';
+            ctx.font = '500 10px JetBrains Mono, monospace';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(node.resource_name, sx + r + 5, sy);
+          }
+        }
+      }
+
+      // 5. Factory footprints & health badges layer
+      if (layers.factories) {
+        for (const fac of visibleFactories) {
+          const style = getHealthStyle(fac.health_status);
+          const isSelected = fac.factory_id === selectedFactoryId;
+          const isHovered =
+            hovered?.entity.kind === 'factory' &&
+            hovered.entity.data.factory_id === fac.factory_id;
+
+          ctx.save();
+          if (fac.polygon_m && fac.polygon_m.length >= 3) {
+            ctx.beginPath();
+            fac.polygon_m.forEach((pt, idx) => {
+              const px = wxToSx(pt.x);
+              const py = wyToSy(pt.y);
+              if (idx === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            });
+            ctx.closePath();
+
+            ctx.fillStyle = fac.is_legacy
+              ? 'rgba(100, 116, 139, 0.14)'
+              : isSelected || isHovered
+                ? style.fillHex.replace('0.16', '0.28').replace('0.18', '0.3')
+                : style.fillHex;
+            ctx.fill();
+
+            if (fac.is_legacy) {
+              ctx.setLineDash([4, 4]);
+            }
+            ctx.strokeStyle = isSelected ? '#f8fafc' : style.hex;
+            ctx.lineWidth = isSelected ? 2.4 : isHovered ? 2 : 1.4;
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          // Centroid health badge & label
+          const cx = wxToSx(fac.centroid_m.x);
+          const cy = wyToSy(fac.centroid_m.y);
+
+          if (isSelected) {
+            const pulseR = 14 + 4 * Math.sin(now / 280);
+            ctx.beginPath();
+            ctx.arc(cx, cy, pulseR, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
+
+          ctx.beginPath();
+          ctx.arc(cx, cy, isSelected ? 7.5 : 6, 0, Math.PI * 2);
+          ctx.fillStyle = '#0b111b';
+          ctx.fill();
+          ctx.strokeStyle = style.hex;
+          ctx.lineWidth = 2.2;
+          ctx.stroke();
+
+          ctx.beginPath();
+          ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+          ctx.fillStyle = style.hex;
+          ctx.fill();
+
+          // Alert pip on factory badge
+          if (fac.alert_count > 0) {
+            ctx.beginPath();
+            ctx.arc(cx + 7, cy - 7, 5, 0, Math.PI * 2);
+            ctx.fillStyle = '#f43f5e';
+            ctx.fill();
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '700 8px JetBrains Mono, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(fac.alert_count), cx + 7, cy - 6.5);
+          }
+
+          if (cam.zoom >= 0.1 || isSelected || isHovered) {
+            const effText = `${Math.round(fac.avg_efficiency)}%`;
+            const title = fac.name;
+            ctx.font = '600 11px Inter, system-ui, sans-serif';
+            const titleW = ctx.measureText(title).width;
+            ctx.font = '600 10px JetBrains Mono, monospace';
+            const effW = ctx.measureText(effText).width;
+
+            const boxW = Math.min(titleW + effW + 22, 230);
+            const boxH = 20;
+            const bx = cx - boxW / 2;
+            const by = cy + 12;
+
+            ctx.fillStyle = 'rgba(11, 17, 27, 0.9)';
+            ctx.strokeStyle = isSelected ? '#f59e0b' : 'rgba(51, 65, 85, 0.85)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(bx, by, boxW, boxH, 4);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = '#e2e8f0';
+            ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            const clippedTitle =
+              title.length > 24 && !isSelected && !isHovered ? `${title.slice(0, 22)}..` : title;
+            ctx.fillText(clippedTitle, bx + 6, by + boxH / 2);
+
+            ctx.fillStyle = style.hex;
+            ctx.font = '600 10px JetBrains Mono, monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText(effText, bx + boxW - 6, by + boxH / 2);
+          }
+          ctx.restore();
+        }
+      }
+
+      // 6. Rail tracks & Traffic Corridor Heatmap
+      if (layers.railTracks || layers.trafficHeatmap) {
+        for (const track of railTracks) {
+          if (!track.points || track.points.length < 2) continue;
+          ctx.beginPath();
+          track.points.forEach((pt, idx) => {
+            const px = wxToSx(pt.x);
+            const py = wyToSy(pt.y);
+            if (idx === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+
+          if (layers.trafficHeatmap && track.traffic_count > 0) {
+            const ratio = Math.min(1, track.traffic_count / maxTraffic);
+            const heatColor =
+              ratio > 0.7
+                ? `rgba(244, 63, 94, ${0.35 + ratio * 0.45})`
+                : ratio > 0.35
+                  ? `rgba(245, 158, 11, ${0.3 + ratio * 0.45})`
+                  : `rgba(56, 189, 248, ${0.28 + ratio * 0.4})`;
+            ctx.save();
+            ctx.strokeStyle = heatColor;
+            ctx.lineWidth = Math.max(4, 3 + ratio * 9);
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          if (layers.railTracks) {
+            ctx.save();
+            ctx.strokeStyle = track.has_signal_issue
+              ? 'rgba(245, 158, 11, 0.85)'
+              : 'rgba(148, 163, 184, 0.55)';
+            ctx.lineWidth = Math.max(1.35, Math.min(3.2, cam.zoom * 4.5));
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+
+      // 7. Selected train route pulse overlay
+      if (highlightedRoutePolyline && highlightedRoutePolyline.length >= 2) {
+        ctx.save();
+        ctx.beginPath();
+        highlightedRoutePolyline.forEach((pt, idx) => {
+          const px = wxToSx(pt.x);
+          const py = wyToSy(pt.y);
+          if (idx === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+
+        // Soft glowing base halo
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.28)';
+        ctx.lineWidth = 7;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+
+        // Animated marching pulse dash
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([12, 10]);
+        ctx.lineDashOffset = -((now / 28) % 22);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 8. Rail signals with direction chevrons
+      if (layers.railSignals) {
+        for (const sig of railSignals) {
+          const sx = wxToSx(sig.pos_m.x);
+          const sy = wyToSy(sig.pos_m.y);
+          if (sx < -20 || sx > width + 20 || sy < -20 || sy > height + 20) continue;
+
+          const aspectColor =
+            sig.aspect === 'clear'
+              ? '#10b981'
+              : sig.aspect === 'occupied'
+                ? '#f59e0b'
+                : sig.aspect === 'error'
+                  ? '#f43f5e'
+                  : '#64748b';
+          const rad = (sig.heading_deg * Math.PI) / 180;
+
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.rotate(rad);
+
+          if (sig.is_path_signal) {
+            // Path signal: diamond with forward nose
+            ctx.beginPath();
+            ctx.moveTo(7, 0);
+            ctx.lineTo(0, 4.5);
+            ctx.lineTo(-5, 0);
+            ctx.lineTo(0, -4.5);
+            ctx.closePath();
+            ctx.fillStyle = '#0e141f';
+            ctx.fill();
+            ctx.strokeStyle = aspectColor;
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
+          } else {
+            // Block signal: crisp directional chevron
+            ctx.beginPath();
+            ctx.moveTo(6.5, 0);
+            ctx.lineTo(-4.5, 4.2);
+            ctx.lineTo(-2.2, 0);
+            ctx.lineTo(-4.5, -4.2);
+            ctx.closePath();
+            ctx.fillStyle = aspectColor;
+            ctx.fill();
+          }
+
+          if (sig.is_bidirectional) {
+            ctx.beginPath();
+            ctx.moveTo(-8, 0);
+            ctx.lineTo(-4, 3);
+            ctx.lineTo(-4, -3);
+            ctx.closePath();
+            ctx.fillStyle = '#38bdf8';
+            ctx.fill();
+          }
+          ctx.restore();
+        }
+      }
+
+      // 9. Stations layer
+      if (layers.stations) {
+        for (const st of stations) {
+          const sx = wxToSx(st.pos_m.x);
+          const sy = wyToSy(st.pos_m.y);
+          if (sx < -40 || sx > width + 40 || sy < -40 || sy > height + 40) continue;
+
+          const isSelected = st.station_id === selectedStationId;
+          const rad = (st.heading_deg * Math.PI) / 180;
+
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.rotate(rad);
+
+          if (st.is_docked) {
+            const pulse = 0.4 + 0.5 * Math.sin(now / 300);
+            ctx.beginPath();
+            ctx.arc(0, 0, 12, 0, Math.PI * 2);
+            ctx.strokeStyle = `rgba(56, 189, 248, ${pulse})`;
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
+          }
+
+          const len = Math.min(24, 10 + st.platform_count * 3);
+          ctx.fillStyle = isSelected ? '#818cf8' : '#1e293b';
+          ctx.strokeStyle = st.direction_ambiguous
+            ? '#f59e0b'
+            : isSelected
+              ? '#e0e7ff'
+              : '#818cf8';
+          ctx.lineWidth = isSelected ? 2 : 1.5;
+          ctx.beginPath();
+          ctx.roundRect(-len / 2, -4.5, len, 9, 2);
+          ctx.fill();
+          ctx.stroke();
+
+          // Forward head nose indicator
+          ctx.fillStyle = '#c7d2fe';
+          ctx.beginPath();
+          ctx.moveTo(len / 2 + 4, 0);
+          ctx.lineTo(len / 2 - 1, 3.5);
+          ctx.lineTo(len / 2 - 1, -3.5);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.restore();
+
+          if (cam.zoom >= 0.22 || isSelected) {
+            ctx.save();
+            ctx.fillStyle = '#c7d2fe';
+            ctx.font = '500 10px JetBrains Mono, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(st.name, sx, sy - 10);
+            ctx.restore();
+          }
+        }
+      }
+
+      // 10. Active trains layer
+      if (layers.trains) {
+        for (const tr of trains) {
+          const sx = wxToSx(tr.pos_m.x);
+          const sy = wyToSy(tr.pos_m.y);
+          if (sx < -30 || sx > width + 30 || sy < -30 || sy > height + 30) continue;
+
+          const isSelected = tr.train_id === selectedTrainId;
+          const rad = (tr.heading_deg * Math.PI) / 180;
+          const bodyColor = tr.is_derailed
+            ? '#f43f5e'
+            : tr.stalled_inferred
+              ? '#f59e0b'
+              : tr.is_docked
+                ? '#38bdf8'
+                : '#10b981';
+
+          ctx.save();
+          if (isSelected || tr.is_derailed || tr.stalled_inferred) {
+            const haloR = 13 + 3.5 * Math.sin(now / 260);
+            ctx.beginPath();
+            ctx.arc(sx, sy, haloR, 0, Math.PI * 2);
+            ctx.strokeStyle = isSelected ? '#fbbf24' : bodyColor;
+            ctx.globalAlpha = 0.65;
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          }
+
+          ctx.translate(sx, sy);
+          ctx.rotate(rad);
+
+          // Sleek locomotive capsule
+          ctx.fillStyle = bodyColor;
+          ctx.strokeStyle = '#080c12';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.roundRect(-9, -4.5, 16, 9, 3);
+          ctx.fill();
+          ctx.stroke();
+
+          // Nose highlight
+          ctx.fillStyle = '#f8fafc';
+          ctx.beginPath();
+          ctx.moveTo(9, 0);
+          ctx.lineTo(5, 3);
+          ctx.lineTo(5, -3);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+
+          if (cam.zoom >= 0.16 || isSelected) {
+            ctx.save();
+            ctx.fillStyle = isSelected ? '#fde68a' : '#e2e8f0';
+            ctx.font = '600 10px JetBrains Mono, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'top';
+            ctx.fillText(tr.name, sx, sy + 11);
+            ctx.restore();
+          }
+        }
+      }
+
+      // 11. Programmatic focus radar ping
+      const ping = focusPingRef.current;
+      if (ping) {
+        const age = now - ping.startTime;
+        if (age > 2400) {
+          focusPingRef.current = null;
+        } else {
+          const sx = wxToSx(ping.x);
+          const sy = wyToSy(ping.y);
+          const cycle = (age % 800) / 800;
+          const r = 10 + cycle * 42;
+          const alpha = (1 - cycle) * 0.85;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(251, 191, 36, ${alpha})`;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      ctx.restore();
+      rafId = requestAnimationFrame(renderFrame);
+    };
+
+    rafId = requestAnimationFrame(renderFrame);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    worldMap,
+    layers,
+    terrainOpacity,
+    visibleFactories,
+    railTracks,
+    railSignals,
+    stations,
+    trains,
+    powerCircuits,
+    resourceNodes,
+    maxTraffic,
+    selectedFactoryId,
+    selectedTrainId,
+    selectedStationId,
+    highlightedRoutePolyline,
+    hovered,
+  ]);
+
+  // Non-passive wheel zoom anchored under cursor
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      animRef.current = null;
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const before = screenToWorld(sx, sy);
+
+      const factor = Math.exp(-e.deltaY * 0.0014);
+      const cam = cameraRef.current;
+      const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, cam.zoom * factor));
+      const { width, height } = sizeRef.current;
+
+      cameraRef.current = {
+        x: before.x - (sx - width / 2) / nextZoom,
+        y: before.y - (sy - height / 2) / nextZoom,
+        zoom: nextZoom,
+      };
+      setHudZoom(nextZoom);
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [screenToWorld]);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
+    animRef.current = null;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      active: true,
+      moved: false,
+      startX: e.clientX,
+      startY: e.clientY,
+      camStartX: cameraRef.current.x,
+      camStartY: cameraRef.current.y,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+
+    if (dragRef.current.active) {
+      const dx = e.clientX - dragRef.current.startX;
+      const dy = e.clientY - dragRef.current.startY;
+      if (Math.hypot(dx, dy) > 4) {
+        dragRef.current.moved = true;
+      }
+      const cam = cameraRef.current;
+      cameraRef.current = {
+        ...cam,
+        x: dragRef.current.camStartX - dx / cam.zoom,
+        y: dragRef.current.camStartY - dy / cam.zoom,
+      };
+      setHovered(null);
+      return;
+    }
+
+    setCursorWorld(screenToWorld(sx, sy));
+    const hit = hitTest(sx, sy);
+    if (hit) {
+      setHovered({ entity: hit, clientX: sx, clientY: sy });
+    } else {
+      setHovered(null);
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragRef.current.active) return;
+    const wasDrag = dragRef.current.moved;
+    dragRef.current.active = false;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (wasDrag) return;
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+    const hit = hitTest(sx, sy);
+
+    if (!hit) {
+      setSelectedFactoryId(null);
+      setSelectedTrainId(null);
+      setSelectedStationId(null);
+      return;
+    }
+
+    if (hit.kind === 'factory') {
+      setSelectedFactoryId(hit.data.factory_id);
+    } else if (hit.kind === 'train') {
+      setSelectedTrainId(hit.data.train_id);
+    } else if (hit.kind === 'station') {
+      setSelectedStationId(hit.data.station_id);
+    }
+  };
+
+  const zoomBy = (factor: number) => {
+    const cam = cameraRef.current;
+    animateCameraTo(cam.x, cam.y, cam.zoom * factor);
+  };
+
+  const scaleBar = computeScaleBar(hudZoom);
+  const trainsViewRegistered = Boolean(getViewById('trains'));
+
+  return (
+    <div ref={containerRef} className="relative h-full w-full overflow-hidden bg-[#070b11] select-none">
+      <canvas
+        ref={canvasRef}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerLeave={() => {
+          setHovered(null);
+          setCursorWorld(null);
+        }}
+        className={`block h-full w-full ${
+          hovered ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
+        }`}
+      />
+
+      {/* Top-Left Collapsible Layer Toggle Panel */}
+      <div className="absolute left-3 top-3 z-20 flex flex-col gap-2">
+        <div className="cad-panel w-60 rounded-lg shadow-xl">
+          <button
+            type="button"
+            onClick={() => setLayerPanelOpen((o) => !o)}
+            className="flex w-full items-center justify-between px-3 py-2 text-left"
+          >
+            <span className="flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+              <Layers className="h-3.5 w-3.5 text-amber-400" />
+              Map Layers
+            </span>
+            <span className="font-mono text-[10px] text-slate-400">
+              {layerPanelOpen ? 'HIDE' : 'SHOW'}
+            </span>
+          </button>
+
+          {layerPanelOpen && (
+            <div className="space-y-1.5 border-t border-[#1e2a3d] px-3 py-2.5">
+              {LAYER_ITEMS.map((item) => {
+                const enabled = layers[item.key];
+                const isTerrain = item.key === 'terrain';
+                const hasTerrainImage = Boolean(worldMap?.terrain_calibration?.image_url);
+                return (
+                  <div key={item.key} className="space-y-1">
+                    <label className="flex cursor-pointer items-center justify-between rounded px-1.5 py-1 text-xs hover:bg-slate-800/60">
+                      <span className="flex items-center gap-2 text-slate-200">
+                        <span className={`h-2 w-2 rounded-full ${item.accent}`} />
+                        <span>{item.label}</span>
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        onChange={() => toggleLayer(item.key)}
+                        className="h-3.5 w-3.5 accent-amber-400"
+                      />
+                    </label>
+                    {isTerrain && enabled && (
+                      <div className="px-1.5 pb-1">
+                        <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
+                          <span>Opacity</span>
+                          <span className="cad-num">{Math.round(terrainOpacity * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={terrainOpacity}
+                          onChange={(e) => setTerrainOpacity(Number(e.target.value))}
+                          className="mt-1 w-full accent-amber-400"
+                        />
+                        {!hasTerrainImage && (
+                          <p className="mt-0.5 text-[10px] text-slate-500">
+                            Upload a 2-point calibrated map image in Settings.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="border-t border-[#1e2a3d] pt-2">
+                <label className="flex cursor-pointer items-center justify-between rounded px-1.5 py-1 text-xs hover:bg-slate-800/60">
+                  <span className="flex items-center gap-2 text-slate-200">
+                    <EyeOff className="h-3.5 w-3.5 text-slate-400" />
+                    <span>Hide Legacy</span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={hideLegacy}
+                    onChange={(e) => setHideLegacy(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-amber-400"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Active route pulse pill */}
+        {highlightedRoutePolyline && highlightedRoutePolyline.length >= 2 && (
+          <div className="cad-panel flex items-center justify-between gap-2 rounded-md border-amber-500/40 px-3 py-1.5 text-xs">
+            <span className="flex items-center gap-1.5 truncate font-mono text-[11px] text-amber-300">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+              Route: {highlightedRouteLabel ?? 'Selected Train'}
+            </span>
+            <button
+              type="button"
+              onClick={() => setHighlightedRoute(null)}
+              className="text-slate-400 hover:text-slate-200"
+              title="Clear route highlight"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom-Left Camera Controls, Compass, Scale Bar & World Coordinates */}
+      <div className="absolute bottom-3 left-3 z-20 flex flex-wrap items-end gap-2">
+        <div className="cad-panel flex items-center gap-1 rounded-md p-1 shadow-lg">
+          <button
+            type="button"
+            onClick={() => zoomBy(1.4)}
+            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+            title="Zoom in"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => zoomBy(1 / 1.4)}
+            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+            title="Zoom out"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => fitToWorld(true)}
+            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+            title="Fit world bounds"
+          >
+            <Maximize2 className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => animateCameraTo(0, 0, 0.25)}
+            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+            title="Center on world origin (0, 0)"
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        <div className="cad-panel flex items-center gap-3 rounded-md px-3 py-1.5 font-mono text-[11px] text-slate-300 shadow-lg">
+          <span className="flex items-center gap-1 text-amber-300" title="North is up (Unreal -Y)">
+            <Compass className="h-3.5 w-3.5" />
+            N
+          </span>
+          <div className="flex items-center gap-2">
+            <div
+              className="h-1.5 border-b border-l border-r border-slate-400"
+              style={{ width: `${Math.max(32, Math.min(140, Math.round(scaleBar.pixels)))}px` }}
+            />
+            <span className="cad-num text-[10px] text-slate-400">{scaleBar.label}</span>
+          </div>
+          {cursorWorld && (
+            <span className="cad-num border-l border-[#1e2a3d] pl-2.5 text-[10px] text-slate-400">
+              X {Math.round(cursorWorld.x)}m, Y {Math.round(cursorWorld.y)}m
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Selected Train or Station quick-card (bottom-right) */}
+      {(selectedTrain || selectedStation) && !selectedFactoryId && (
+        <div className="cad-panel absolute bottom-3 right-3 z-20 w-80 rounded-lg p-3.5 shadow-2xl">
+          {selectedTrain && (
+            <div className="space-y-2.5">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <TrainFront className="h-4 w-4 text-sky-400" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">{selectedTrain.name}</div>
+                    <div className="font-mono text-[10px] text-slate-400">
+                      Consist {selectedTrain.consist}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedTrainId(null)}
+                  className="text-slate-400 hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+                <div className="cad-surface rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">Speed</div>
+                  <div className="cad-num text-slate-100">
+                    {formatNumber(selectedTrain.speed_m_s, 1)} m/s
+                  </div>
+                </div>
+                <div className="cad-surface rounded px-2 py-1.5">
+                  <div className="text-[10px] text-slate-400">Issues</div>
+                  <div
+                    className={`cad-num ${
+                      selectedTrain.issue_count > 0 ? 'text-amber-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {selectedTrain.issue_count}
+                  </div>
+                </div>
+              </div>
+              {selectedTrain.next_station_name && (
+                <div className="text-[11px] text-slate-300">
+                  Next: <span className="font-mono text-slate-100">{selectedTrain.next_station_name}</span>
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selectedTrain.is_docked && (
+                  <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                    DOCKED
+                  </span>
+                )}
+                {selectedTrain.is_derailed && (
+                  <span className="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">
+                    DERAILED
+                  </span>
+                )}
+                {selectedTrain.stalled_inferred && (
+                  <InferredBadge label="stalled (inferred)" />
+                )}
+              </div>
+              {trainsViewRegistered && (
+                <button
+                  type="button"
+                  onClick={() => setActiveView('trains')}
+                  className="w-full rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1.5 font-mono text-xs text-amber-200 hover:bg-amber-500/25"
+                >
+                  Inspect Train & Timetable
+                </button>
+              )}
+            </div>
+          )}
+
+          {selectedStation && (
+            <div className="space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <MapPin className="h-4 w-4 text-indigo-400" />
+                  <div>
+                    <div className="text-xs font-semibold text-slate-100">{selectedStation.name}</div>
+                    <div className="font-mono text-[10px] text-slate-400">
+                      {selectedStation.platform_count} platforms, heading {Math.round(selectedStation.heading_deg)} deg
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedStationId(null)}
+                  className="text-slate-400 hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {selectedStation.is_docked && (
+                  <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                    TRAIN DOCKED
+                  </span>
+                )}
+                {selectedStation.direction_ambiguous && (
+                  <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                    DIRECTION AMBIGUOUS
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Hover Telemetry Tooltip */}
+      {hovered && (
+        <div
+          className="cad-panel pointer-events-none absolute z-30 w-64 rounded-md p-2.5 text-xs shadow-2xl"
+          style={{
+            left: Math.min(hovered.clientX + 16, sizeRef.current.width - 270),
+            top: Math.min(hovered.clientY + 16, sizeRef.current.height - 190),
+          }}
+        >
+          {hovered.entity.kind === 'factory' && (
+            <div className="space-y-1.5">
+              <div className="flex items-start justify-between gap-2">
+                <span className="font-semibold text-slate-100">{hovered.entity.data.name}</span>
+                <HealthBadge status={hovered.entity.data.health_status} compact />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {hovered.entity.data.is_legacy && <LegacyBadge />}
+                {(hovered.entity.data.inferred_flags ?? []).map((flag) => (
+                  <InferredBadge key={flag} label={flag} />
+                ))}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 border-y border-[#1e2a3d] py-1.5 font-mono text-[10px]">
+                <div>
+                  <div className="text-slate-400">Eff</div>
+                  <div className="cad-num text-slate-100">
+                    {formatNumber(hovered.entity.data.avg_efficiency, 1)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">Machines</div>
+                  <div className="cad-num text-slate-100">
+                    {hovered.entity.data.active_machines}/{hovered.entity.data.machine_count}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-400">Power</div>
+                  <div className="cad-num text-sky-300">
+                    {formatMw(hovered.entity.data.power_mw)}
+                  </div>
+                </div>
+              </div>
+              {(hovered.entity.data.primary_outputs ?? []).length > 0 && (
+                <div className="space-y-0.5">
+                  <div className="font-mono text-[10px] uppercase text-slate-400">Outputs</div>
+                  {(hovered.entity.data.primary_outputs ?? []).slice(0, 3).map((out) => (
+                    <div
+                      key={out.item_class}
+                      className="flex items-center justify-between gap-2 font-mono text-[11px]"
+                    >
+                      <span className="flex items-center gap-1.5 truncate text-slate-200">
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full"
+                          style={{ backgroundColor: out.color }}
+                        />
+                        <span className="truncate">{out.display_name}</span>
+                      </span>
+                      <span className="cad-num shrink-0 text-emerald-300">
+                        {formatRate(out.rate_per_min, out.unit)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="font-mono text-[10px] text-slate-400">
+                Click to inspect factory
+              </div>
+            </div>
+          )}
+
+          {hovered.entity.kind === 'train' && (
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-100">{hovered.entity.data.name}</div>
+              <div className="font-mono text-[11px] text-slate-300">
+                {hovered.entity.data.consist} | {formatNumber(hovered.entity.data.speed_m_s, 1)} m/s
+              </div>
+              {hovered.entity.data.next_station_name && (
+                <div className="text-[11px] text-slate-400">
+                  Next: {hovered.entity.data.next_station_name}
+                </div>
+              )}
+              {hovered.entity.data.stalled_inferred && <InferredBadge label="stalled" />}
+            </div>
+          )}
+
+          {hovered.entity.kind === 'station' && (
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-100">{hovered.entity.data.name}</div>
+              <div className="font-mono text-[11px] text-slate-300">
+                {hovered.entity.data.platform_count} platforms |{' '}
+                {hovered.entity.data.is_docked ? 'Docked' : 'Clear'}
+              </div>
+            </div>
+          )}
+
+          {hovered.entity.kind === 'signal' && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-100">
+                  {hovered.entity.data.is_path_signal ? 'Path Signal' : 'Block Signal'}
+                </span>
+                {hovered.entity.data.inferred && <InferredBadge />}
+              </div>
+              <div className="font-mono text-[11px] text-slate-300">
+                Aspect: {hovered.entity.data.aspect} | Heading{' '}
+                {Math.round(hovered.entity.data.heading_deg)} deg
+              </div>
+              {hovered.entity.data.is_bidirectional && (
+                <div className="font-mono text-[10px] text-cyan-300">Bidirectional pair</div>
+              )}
+            </div>
+          )}
+
+          {hovered.entity.kind === 'power' && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-slate-100">
+                  Power Circuit #{hovered.entity.data.circuit_id}
+                </span>
+                {hovered.entity.data.deficit_inferred && <InferredBadge label="deficit" />}
+              </div>
+              <div className="cad-num text-[11px] text-slate-300">
+                {formatMw(hovered.entity.data.consumption_mw)} /{' '}
+                {formatMw(hovered.entity.data.capacity_mw)}
+              </div>
+            </div>
+          )}
+
+          {hovered.entity.kind === 'resource' && (
+            <div className="space-y-1">
+              <div className="font-semibold text-slate-100">
+                {hovered.entity.data.resource_name}
+              </div>
+              <div className="font-mono text-[11px] text-slate-300">
+                Purity: {hovered.entity.data.purity} |{' '}
+                {hovered.entity.data.is_tapped
+                  ? `${formatNumber(hovered.entity.data.extraction_rate_per_min, 1)}/min`
+                  : 'Untapped'}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Loading & Error states */}
+      {loading && !worldMap && (
+        <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+          <div className="cad-panel flex items-center gap-2.5 rounded-lg px-4 py-2.5 font-mono text-xs text-slate-300">
+            <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-400" />
+            Loading spatial world telemetry...
+          </div>
+        </div>
+      )}
+
+      {error && !worldMap && (
+        <div className="absolute inset-0 z-10 flex items-center justify-center p-6">
+          <div className="cad-panel max-w-md space-y-3 rounded-lg p-5 text-center">
+            <div className="font-mono text-xs font-semibold uppercase tracking-wider text-amber-300">
+              World Map Telemetry Unavailable
+            </div>
+            <p className="text-xs text-slate-400">{error}</p>
+            <button
+              type="button"
+              onClick={() => fetchWorldMap()}
+              className="inline-flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 font-mono text-xs text-amber-200 hover:bg-amber-500/25"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Retry Connection
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

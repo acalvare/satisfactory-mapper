@@ -1,1 +1,78 @@
-"""Infrastructure package (catalog, sqlite db, watcher, server api, auth, plan loader)."""
+"""Infrastructure package exports (catalog, sqlite db, watcher, server api, auth, plan loader)."""
+
+from app.infra.auth import make_api_key_dependency, require_api_key, verify_api_key_for_settings
+from app.infra.catalog import GameCatalog, get_catalog, import_docs_json, set_catalog
+from app.infra.db import Database
+from app.infra.plan_loader import (
+    PlanValidationError,
+    ResolvedFactoryPlan,
+    load_plan_bytes,
+    load_plan_file,
+    parse_and_validate_plan,
+)
+from app.infra.server_api import (
+    DedicatedServerAPIError,
+    DedicatedServerClient,
+    LightweightServerState,
+    SaveNameCollisionError,
+    TLSPinningError,
+    build_udp_poll_packet,
+    compute_cert_sha256,
+    normalize_fingerprint,
+    parse_udp_poll_response,
+    query_lightweight_udp,
+    verify_or_pin_fingerprint,
+)
+from app.infra.watcher import (
+    FrmTelemetryProvider,
+    SaveCandidate,
+    SaveHeaderInfo,
+    SaveValidationResult,
+    SavWatcherProvider,
+    TelemetryEvent,
+    TelemetryProvider,
+    read_save_header,
+    read_save_header_bytes,
+    ticks_to_iso_utc,
+    validate_save_bytes,
+    validate_save_file,
+)
+
+__all__ = [
+    "Database",
+    "DedicatedServerAPIError",
+    "DedicatedServerClient",
+    "FrmTelemetryProvider",
+    "GameCatalog",
+    "LightweightServerState",
+    "PlanValidationError",
+    "ResolvedFactoryPlan",
+    "SavWatcherProvider",
+    "SaveCandidate",
+    "SaveHeaderInfo",
+    "SaveNameCollisionError",
+    "SaveValidationResult",
+    "TLSPinningError",
+    "TelemetryEvent",
+    "TelemetryProvider",
+    "build_udp_poll_packet",
+    "compute_cert_sha256",
+    "get_catalog",
+    "import_docs_json",
+    "load_plan_bytes",
+    "load_plan_file",
+    "make_api_key_dependency",
+    "normalize_fingerprint",
+    "parse_and_validate_plan",
+    "parse_udp_poll_response",
+    "query_lightweight_udp",
+    "read_save_header",
+    "read_save_header_bytes",
+    "require_api_key",
+    "set_catalog",
+    "ticks_to_iso_utc",
+    "validate_save_bytes",
+    "validate_save_file",
+    "verify_api_key_for_settings",
+    "verify_or_pin_fingerprint",
+]

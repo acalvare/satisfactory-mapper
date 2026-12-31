@@ -1,16 +1,26 @@
-"""Factories, overrides, 3D layout, and 2D logical flow routes.
+"""Factories, overrides, 3D layout, and 2D logical flow FastAPI routes.
 
-Wave 0 stub returning realistic mock fixtures; replaced by analysis-factories-3d in Wave 2.
+Wires all /api/factories endpoints to analysis/factories.py and
+analysis/layout3d.py via lazy `app.runtime.get_runtime()`, with a clean mock
+fallback when runtime is not yet initialized during isolated unit tests.
 """
 
 from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
+from typing import Any
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from app.analysis.factories import FactoryAnalysisResult, analyze_factories
+from app.analysis.layout3d import (
+    build_factory_flow2d,
+    build_factory_layout3d,
+    load_building_specs_3d,
+)
 from app.api._mock_loader import load_mock_bundle
+from app.infra import auth as _auth_mod
 from app.schemas import (
     FactoryDetail,
     FactoryFlow2D,
@@ -20,29 +30,205 @@ from app.schemas import (
     FactoryOverrideResponse,
 )
 
+# Resolve write auth guard from infra.auth (require_write_auth or require_api_key)
+_require_write_auth = getattr(_auth_mod, "require_write_auth", _auth_mod.require_api_key)
+
 router = APIRouter(prefix="/api/factories", tags=["factories"])
+
+
+def _get_live_runtime() -> Any | None:
+    """Import and return AppRuntime lazily; return None if unavailable or unloaded."""
+    try:
+        from app.runtime import get_runtime  # type: ignore[import-not-found]
+
+        rt = get_runtime()
+    except Exception:
+        return None
+    if rt is None or getattr(rt, "world", None) is None:
+        return None
+    return rt
+
+
+def _get_runtime_db() -> Any | None:
+    """Return runtime SQLite DB handle if runtime is initialized (even without active world)."""
+    try:
+        from app.runtime import get_runtime  # type: ignore[import-not-found]
+
+        rt = get_runtime()
+    except Exception:
+        return None
+    return getattr(rt, "db", None) if rt is not None else None
+
+
+def _get_factory_analysis(rt: Any, *, hide_legacy: bool) -> FactoryAnalysisResult:
+    """Fetch cached FactoryAnalysisResult from runtime or compute on demand."""
+    # Check if runtime provides an explicit helper method
+    getter = getattr(rt, "get_factory_analysis", None)
+    if callable(getter):
+        res = getter(hide_legacy=hide_legacy)
+        if isinstance(res, FactoryAnalysisResult):
+            return res
+
+    # Check if runtime caches an unfiltered FactoryAnalysisResult
+    cached = getattr(rt, "factories", None)
+    if isinstance(cached, FactoryAnalysisResult) and cached.all_factories:
+        if not hide_legacy:
+            return cached
+        visible = [f for f in cached.all_factories if not f.is_legacy]
+        visible_ids = {f.factory_id for f in visible}
+        return FactoryAnalysisResult(
+            factories=visible,
+            summaries=[s for s in cached.summaries if s.factory_id in visible_ids],
+            machine_to_factory=cached.machine_to_factory,
+            station_to_factory=cached.station_to_factory,
+            belt_item_map=cached.belt_item_map,
+            net_item_flows=cached.net_item_flows,
+            all_factories=cached.all_factories,
+            factory_members=cached.factory_members,
+            factory_stations=cached.factory_stations,
+            factory_polygons_m=cached.factory_polygons_m,
+            unpowered_machine_ids=cached.unpowered_machine_ids,
+            extracted=cached.extracted,
+        )
+
+    db = getattr(rt, "db", None)
+    overrides = db.list_factory_overrides() if db is not None else None
+    power_circuits = getattr(rt, "power", None)
+    if power_circuits is not None and not isinstance(power_circuits, dict):
+        if hasattr(power_circuits, "model_dump"):
+            power_circuits = power_circuits.model_dump()
+        elif hasattr(power_circuits, "__dict__"):
+            power_circuits = vars(power_circuits)
+        else:
+            power_circuits = None
+
+    belt_cut = 120.0
+    if db is not None:
+        try:
+            saved_cut = db.get_setting("belt_cut_threshold_m")
+            if saved_cut is not None:
+                belt_cut = float(saved_cut)
+        except Exception:
+            pass
+
+    analysis = analyze_factories(
+        rt.world,
+        rt.catalog,
+        overrides=overrides,
+        hide_legacy=False,
+        power_circuits=power_circuits,
+        belt_cut_threshold_m=belt_cut,
+    )
+    try:
+        rt.factories = analysis
+    except Exception:
+        pass
+
+    if not hide_legacy:
+        return analysis
+
+    visible = [f for f in analysis.all_factories if not f.is_legacy]
+    visible_ids = {f.factory_id for f in visible}
+    return FactoryAnalysisResult(
+        factories=visible,
+        summaries=[s for s in analysis.summaries if s.factory_id in visible_ids],
+        machine_to_factory=analysis.machine_to_factory,
+        station_to_factory=analysis.station_to_factory,
+        belt_item_map=analysis.belt_item_map,
+        net_item_flows=analysis.net_item_flows,
+        all_factories=analysis.all_factories,
+        factory_members=analysis.factory_members,
+        factory_stations=analysis.factory_stations,
+        factory_polygons_m=analysis.factory_polygons_m,
+        unpowered_machine_ids=analysis.unpowered_machine_ids,
+        extracted=analysis.extracted,
+    )
+
+
+def _snapshot_meta(rt: Any) -> tuple[int, str]:
+    snap_id = int(getattr(rt, "active_snapshot_id", None) or 0)
+    meta = getattr(rt, "active_snapshot_meta", None) or {}
+    save_hash = str(meta.get("save_hash") or getattr(rt.world, "md5_hex", "") or "")
+    return snap_id, save_hash
 
 
 @router.get("", response_model=FactoryListResponse)
 async def list_factories(hide_legacy: bool = Query(default=True)) -> FactoryListResponse:
-    data = json.loads(json.dumps(load_mock_bundle("factories")["factories_list"]))
-    data["hide_legacy"] = hide_legacy
-    if hide_legacy:
-        data["factories"] = [f for f in data["factories"] if not f.get("is_legacy")]
-    return FactoryListResponse.model_validate(data)
+    rt = _get_live_runtime()
+    if rt is None:
+        data = json.loads(json.dumps(load_mock_bundle("factories")["factories_list"]))
+        data["hide_legacy"] = hide_legacy
+        if hide_legacy:
+            data["factories"] = [f for f in data["factories"] if not f.get("is_legacy")]
+        return FactoryListResponse.model_validate(data)
+
+    analysis = _get_factory_analysis(rt, hide_legacy=hide_legacy)
+    snap_id, save_hash = _snapshot_meta(rt)
+    return FactoryListResponse(
+        snapshot_id=snap_id,
+        save_hash=save_hash,
+        hide_legacy=hide_legacy,
+        factories=analysis.summaries,
+    )
 
 
 @router.get("/{factory_id}", response_model=FactoryDetail)
 async def get_factory_detail(factory_id: str) -> FactoryDetail:
-    data = json.loads(json.dumps(load_mock_bundle("factories")["factory_detail"]))
-    data["factory_id"] = factory_id
-    return FactoryDetail.model_validate(data)
+    rt = _get_live_runtime()
+    if rt is None:
+        data = json.loads(json.dumps(load_mock_bundle("factories")["factory_detail"]))
+        data["factory_id"] = factory_id
+        return FactoryDetail.model_validate(data)
+
+    analysis = _get_factory_analysis(rt, hide_legacy=False)
+    detail = analysis.get_factory(factory_id)
+    if detail is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Factory {factory_id!r} not found in active snapshot.",
+        )
+    return detail
 
 
-@router.patch("/{factory_id}/override", response_model=FactoryOverrideResponse)
+@router.patch(
+    "/{factory_id}/override",
+    response_model=FactoryOverrideResponse,
+    dependencies=[Depends(_require_write_auth)],
+)
 async def patch_factory_override(
     factory_id: str, body: FactoryOverrideRequest
 ) -> FactoryOverrideResponse:
+    db = _get_runtime_db()
+    if db is not None:
+        record = db.upsert_factory_override(
+            factory_id,
+            custom_name=body.custom_name,
+            is_legacy=body.is_legacy,
+            merged_into_key=body.merged_into_key,
+            manual_actor_ids=body.manual_actor_ids,
+            linked_plan_id=body.linked_plan_id,
+            notes=body.notes,
+        )
+        rt = _get_live_runtime()
+        if rt is not None:
+            invalidate = getattr(rt, "invalidate_analysis_cache", None)
+            if callable(invalidate):
+                invalidate()
+            elif hasattr(rt, "factories"):
+                try:
+                    rt.factories = None
+                except Exception:
+                    pass
+        return FactoryOverrideResponse(
+            factory_id=factory_id,
+            custom_name=record.get("custom_name"),
+            is_legacy=bool(record.get("is_legacy", False)),
+            merged_into_key=record.get("merged_into_key"),
+            linked_plan_id=record.get("linked_plan_id"),
+            notes=record.get("notes"),
+            updated_at=str(record.get("updated_at") or datetime.now(timezone.utc).isoformat()),
+        )
+
     return FactoryOverrideResponse(
         factory_id=factory_id,
         custom_name=body.custom_name,
@@ -56,13 +242,51 @@ async def patch_factory_override(
 
 @router.get("/{factory_id}/layout3d", response_model=FactoryLayout3D)
 async def get_factory_layout3d(factory_id: str) -> FactoryLayout3D:
-    data = json.loads(json.dumps(load_mock_bundle("factories")["layout3d"]))
-    data["factory_id"] = factory_id
-    return FactoryLayout3D.model_validate(data)
+    rt = _get_live_runtime()
+    if rt is None:
+        data = json.loads(json.dumps(load_mock_bundle("factories")["layout3d"]))
+        data["factory_id"] = factory_id
+        return FactoryLayout3D.model_validate(data)
+
+    analysis = _get_factory_analysis(rt, hide_legacy=False)
+    if analysis.get_factory(factory_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Factory {factory_id!r} not found in active snapshot.",
+        )
+
+    specs = getattr(rt, "building_specs_3d", None) or load_building_specs_3d()
+    snap_id, _save_hash = _snapshot_meta(rt)
+    return build_factory_layout3d(
+        rt.world,
+        rt.catalog,
+        specs,
+        factory_id,
+        analysis,
+        snapshot_id=snap_id,
+    )
 
 
 @router.get("/{factory_id}/flow2d", response_model=FactoryFlow2D)
 async def get_factory_flow2d(factory_id: str) -> FactoryFlow2D:
-    data = json.loads(json.dumps(load_mock_bundle("factories")["flow2d"]))
-    data["factory_id"] = factory_id
-    return FactoryFlow2D.model_validate(data)
+    rt = _get_live_runtime()
+    if rt is None:
+        data = json.loads(json.dumps(load_mock_bundle("factories")["flow2d"]))
+        data["factory_id"] = factory_id
+        return FactoryFlow2D.model_validate(data)
+
+    analysis = _get_factory_analysis(rt, hide_legacy=False)
+    if analysis.get_factory(factory_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Factory {factory_id!r} not found in active snapshot.",
+        )
+
+    snap_id, _save_hash = _snapshot_meta(rt)
+    return build_factory_flow2d(
+        rt.world,
+        rt.catalog,
+        factory_id,
+        analysis,
+        snapshot_id=snap_id,
+    )

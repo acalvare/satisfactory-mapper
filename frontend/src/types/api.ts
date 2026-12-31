@@ -181,8 +181,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get History Trends */
-        get: operations["get_history_trends_api_history_trends_get"];
+        /** Get History Trends Endpoint */
+        get: operations["get_history_trends_endpoint_api_history_trends_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -198,8 +198,8 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get History Diff */
-        get: operations["get_history_diff_api_history_diff_get"];
+        /** Get History Diff Endpoint */
+        get: operations["get_history_diff_endpoint_api_history_diff_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -504,10 +504,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Settings */
-        get: operations["get_settings_api_settings_get"];
-        /** Update Settings */
-        put: operations["update_settings_api_settings_put"];
+        /** Get Settings Endpoint */
+        get: operations["get_settings_endpoint_api_settings_get"];
+        /** Update Settings Endpoint */
+        put: operations["update_settings_endpoint_api_settings_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -543,6 +543,23 @@ export interface paths {
         put?: never;
         /** Upload Terrain Map */
         post: operations["upload_terrain_map_api_settings_terrain_map_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/terrain-map/image": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Terrain Map Image */
+        get: operations["get_terrain_map_image_api_settings_terrain_map_image_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -626,7 +643,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Upload Save To Server */
+        /**
+         * Upload Save To Server
+         * @description Upload a verified, locally tested export to the Dedicated Server with LoadSaveGame=false.
+         */
         post: operations["upload_save_to_server_api_server_upload_post"];
         delete?: never;
         options?: never;
@@ -3837,7 +3857,10 @@ export interface operations {
     patch_factory_override_api_factories__factory_id__override_patch: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path: {
                 factory_id: string;
             };
@@ -3964,7 +3987,9 @@ export interface operations {
     };
     get_item_locations_api_balance__item_class__locations_get: {
         parameters: {
-            query?: never;
+            query?: {
+                hide_legacy?: boolean;
+            };
             header?: never;
             path: {
                 item_class: string;
@@ -4064,9 +4089,11 @@ export interface operations {
             };
         };
     };
-    get_history_trends_api_history_trends_get: {
+    get_history_trends_endpoint_api_history_trends_get: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -4082,13 +4109,22 @@ export interface operations {
                     "application/json": components["schemas"]["HistoryTrendsResponse"];
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
         };
     };
-    get_history_diff_api_history_diff_get: {
+    get_history_diff_endpoint_api_history_diff_get: {
         parameters: {
-            query?: {
-                from_id?: number;
-                to_id?: number;
+            query: {
+                from_id: number;
+                to_id: number;
             };
             header?: never;
             path?: never;
@@ -4171,7 +4207,10 @@ export interface operations {
     mute_alert_api_alerts__fingerprint__mute_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path: {
                 fingerprint: string;
             };
@@ -4297,7 +4336,10 @@ export interface operations {
     optimize_train_loop_api_trains__train_id__optimize_loop_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path: {
                 train_id: string;
             };
@@ -4332,7 +4374,10 @@ export interface operations {
     preview_patch_api_patch_preview_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4365,7 +4410,10 @@ export interface operations {
     export_patch_api_patch_export_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4418,7 +4466,10 @@ export interface operations {
     mark_export_tested_api_patch_exports__export_id__mark_tested_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path: {
                 export_id: number;
             };
@@ -4472,7 +4523,9 @@ export interface operations {
     };
     stream_events_api_events_get: {
         parameters: {
-            query?: never;
+            query?: {
+                once?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -4486,6 +4539,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EventPayload"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -4513,7 +4575,10 @@ export interface operations {
     rescan_snapshots_api_snapshots_rescan_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4526,6 +4591,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RescanResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -4561,7 +4635,7 @@ export interface operations {
             };
         };
     };
-    get_settings_api_settings_get: {
+    get_settings_endpoint_api_settings_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -4581,10 +4655,13 @@ export interface operations {
             };
         };
     };
-    update_settings_api_settings_put: {
+    update_settings_endpoint_api_settings_put: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4617,7 +4694,10 @@ export interface operations {
     upload_docs_json_api_settings_docs_json_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4650,7 +4730,10 @@ export interface operations {
     upload_terrain_map_api_settings_terrain_map_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4680,10 +4763,33 @@ export interface operations {
             };
         };
     };
-    upload_resource_lookup_api_settings_resource_lookup_post: {
+    get_terrain_map_image_api_settings_terrain_map_image_get: {
         parameters: {
             query?: never;
             header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    upload_resource_lookup_api_settings_resource_lookup_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4716,7 +4822,10 @@ export interface operations {
     upload_plan_file_api_settings_plan_file_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4769,7 +4878,10 @@ export interface operations {
     trigger_server_save_api_server_save_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };
@@ -4802,7 +4914,10 @@ export interface operations {
     upload_save_to_server_api_server_upload_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
             path?: never;
             cookie?: never;
         };

@@ -1,0 +1,828 @@
+"""SQLite persistence layer, schema migrations, and repository methods.
+
+Implements Section 6 of the architecture plan:
+- snapshots (with save_hash UNIQUE and is_edited_save)
+- snapshot_factory_metrics (with inferred_flags_json)
+- snapshot_item_metrics
+- snapshot_power_metrics (with deficit_inferred; NO fuse_triggered column)
+- snapshot_train_metrics (with stalled_inferred)
+- factory_overrides
+- alert_mutes
+- export_audit_log (with source_snapshot_id and local_client_tested)
+- app_settings (forbids storing server API tokens or secrets)
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+FORBIDDEN_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        "server_api_token",
+        "api_token",
+        "mapper_api_key",
+        "api_key",
+        "password",
+        "server_password",
+        "bearer_token",
+    }
+)
+
+MIGRATIONS: list[tuple[int, str]] = [
+    (
+        1,
+        """
+        CREATE TABLE IF NOT EXISTS snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT NOT NULL,
+            save_hash TEXT NOT NULL UNIQUE,
+            save_timestamp TEXT NOT NULL,
+            ingested_at TEXT NOT NULL,
+            build_version INTEGER NOT NULL DEFAULT 0,
+            play_duration_sec INTEGER NOT NULL DEFAULT 0,
+            is_edited_save INTEGER NOT NULL DEFAULT 0,
+            total_power_capacity_mw REAL NOT NULL DEFAULT 0.0,
+            total_power_consumption_mw REAL NOT NULL DEFAULT 0.0,
+            factory_count INTEGER NOT NULL DEFAULT 0,
+            train_count INTEGER NOT NULL DEFAULT 0,
+            alert_count_critical INTEGER NOT NULL DEFAULT 0,
+            alert_count_warning INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_snapshots_timestamp
+            ON snapshots (save_timestamp DESC);
+
+        CREATE TABLE IF NOT EXISTS snapshot_factory_metrics (
+            snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+            factory_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            is_legacy INTEGER NOT NULL DEFAULT 0,
+            machine_count INTEGER NOT NULL DEFAULT 0,
+            active_machines INTEGER NOT NULL DEFAULT 0,
+            avg_efficiency REAL NOT NULL DEFAULT 0.0,
+            health_status TEXT NOT NULL DEFAULT 'healthy',
+            inferred_flags_json TEXT NOT NULL DEFAULT '[]',
+            power_mw REAL NOT NULL DEFAULT 0.0,
+            outputs_json TEXT NOT NULL DEFAULT '[]',
+            inputs_json TEXT NOT NULL DEFAULT '[]',
+            PRIMARY KEY (snapshot_id, factory_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS snapshot_item_metrics (
+            snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+            item_class TEXT NOT NULL,
+            max_prod REAL NOT NULL DEFAULT 0.0,
+            live_prod REAL NOT NULL DEFAULT 0.0,
+            max_cons REAL NOT NULL DEFAULT 0.0,
+            live_cons REAL NOT NULL DEFAULT 0.0,
+            rail_capacity REAL NOT NULL DEFAULT 0.0,
+            sink_rate REAL NOT NULL DEFAULT 0.0,
+            stored_total REAL NOT NULL DEFAULT 0.0,
+            PRIMARY KEY (snapshot_id, item_class)
+        );
+
+        CREATE TABLE IF NOT EXISTS snapshot_power_metrics (
+            snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+            circuit_id INTEGER NOT NULL,
+            capacity_mw REAL NOT NULL DEFAULT 0.0,
+            production_mw REAL NOT NULL DEFAULT 0.0,
+            consumption_mw REAL NOT NULL DEFAULT 0.0,
+            max_consumption_mw REAL NOT NULL DEFAULT 0.0,
+            battery_pct REAL NOT NULL DEFAULT 0.0,
+            deficit_inferred INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (snapshot_id, circuit_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS snapshot_train_metrics (
+            snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+            train_id TEXT NOT NULL,
+            train_name TEXT NOT NULL,
+            loop_distance_m REAL NOT NULL DEFAULT 0.0,
+            est_loop_min REAL NOT NULL DEFAULT 0.0,
+            total_load_delta_rate REAL,
+            total_unload_delta_rate REAL,
+            max_car_fill_pct REAL NOT NULL DEFAULT 0.0,
+            issue_count INTEGER NOT NULL DEFAULT 0,
+            stalled_inferred INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (snapshot_id, train_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS factory_overrides (
+            factory_key TEXT PRIMARY KEY,
+            custom_name TEXT,
+            is_legacy INTEGER NOT NULL DEFAULT 0,
+            merged_into_key TEXT,
+            manual_actor_ids_json TEXT NOT NULL DEFAULT '[]',
+            linked_plan_id TEXT,
+            notes TEXT,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS alert_mutes (
+            alert_fingerprint TEXT PRIMARY KEY,
+            reason TEXT,
+            muted_until TEXT,
+            created_at TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS export_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT NOT NULL,
+            source_snapshot_id INTEGER NOT NULL REFERENCES snapshots(id),
+            source_save TEXT NOT NULL,
+            output_save_name TEXT NOT NULL DEFAULT '',
+            output_path TEXT NOT NULL,
+            backup_path TEXT NOT NULL,
+            verified INTEGER NOT NULL DEFAULT 0,
+            local_client_tested INTEGER NOT NULL DEFAULT 0,
+            uploaded_as TEXT,
+            summary_json TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_export_audit_source_snapshot
+            ON export_audit_log (source_snapshot_id);
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        """,
+    ),
+]
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _dumps(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"))
+
+
+class Database:
+    """SQLite database repository for Satisfactory Mapper."""
+
+    def __init__(self, db_path: Path | str) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.migrate()
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def migrate(self) -> list[int]:
+        """Apply pending schema migrations idempotently and return applied versions."""
+        applied_now: list[int] = []
+        with self.connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at TEXT NOT NULL
+                );
+                """
+            )
+            existing = {
+                int(row["version"])
+                for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+            }
+            for version, sql in MIGRATIONS:
+                if version in existing:
+                    continue
+                conn.executescript(sql)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                    (version, _utc_now_iso()),
+                )
+                applied_now.append(version)
+        return applied_now
+
+    # ------------------------------------------------------------------
+    # Snapshots
+    # ------------------------------------------------------------------
+
+    def insert_snapshot(
+        self,
+        *,
+        filename: str,
+        save_hash: str,
+        save_timestamp: str,
+        build_version: int = 0,
+        play_duration_sec: int = 0,
+        is_edited_save: bool = False,
+        total_power_capacity_mw: float = 0.0,
+        total_power_consumption_mw: float = 0.0,
+        factory_count: int = 0,
+        train_count: int = 0,
+        alert_count_critical: int = 0,
+        alert_count_warning: int = 0,
+        ingested_at: str | None = None,
+    ) -> tuple[int, bool]:
+        """Insert a snapshot deduplicated by save_hash.
+
+        Returns (snapshot_id, created). If save_hash already exists, returns the
+        existing snapshot_id and created=False without duplicating rows.
+        """
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM snapshots WHERE save_hash = ?",
+                (save_hash,),
+            ).fetchone()
+            if existing is not None:
+                return int(existing["id"]), False
+
+            cur = conn.execute(
+                """
+                INSERT INTO snapshots (
+                    filename, save_hash, save_timestamp, ingested_at,
+                    build_version, play_duration_sec, is_edited_save,
+                    total_power_capacity_mw, total_power_consumption_mw,
+                    factory_count, train_count, alert_count_critical, alert_count_warning
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    filename,
+                    save_hash,
+                    save_timestamp,
+                    ingested_at or _utc_now_iso(),
+                    int(build_version),
+                    int(play_duration_sec),
+                    1 if is_edited_save else 0,
+                    float(total_power_capacity_mw),
+                    float(total_power_consumption_mw),
+                    int(factory_count),
+                    int(train_count),
+                    int(alert_count_critical),
+                    int(alert_count_warning),
+                ),
+            )
+            return int(cur.lastrowid), True
+
+    @staticmethod
+    def _row_to_snapshot(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["is_edited_save"] = bool(d["is_edited_save"])
+        return d
+
+    def get_snapshot(self, snapshot_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM snapshots WHERE id = ?", (snapshot_id,)
+            ).fetchone()
+            return self._row_to_snapshot(row) if row else None
+
+    def get_snapshot_by_hash(self, save_hash: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM snapshots WHERE save_hash = ?", (save_hash,)
+            ).fetchone()
+            return self._row_to_snapshot(row) if row else None
+
+    def get_latest_snapshot(self) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM snapshots ORDER BY save_timestamp DESC, id DESC LIMIT 1"
+            ).fetchone()
+            return self._row_to_snapshot(row) if row else None
+
+    def list_snapshots(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM snapshots ORDER BY save_timestamp DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._row_to_snapshot(r) for r in rows]
+
+    def update_snapshot_totals(
+        self,
+        snapshot_id: int,
+        *,
+        total_power_capacity_mw: float | None = None,
+        total_power_consumption_mw: float | None = None,
+        factory_count: int | None = None,
+        train_count: int | None = None,
+        alert_count_critical: int | None = None,
+        alert_count_warning: int | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {}
+        if total_power_capacity_mw is not None:
+            fields["total_power_capacity_mw"] = float(total_power_capacity_mw)
+        if total_power_consumption_mw is not None:
+            fields["total_power_consumption_mw"] = float(total_power_consumption_mw)
+        if factory_count is not None:
+            fields["factory_count"] = int(factory_count)
+        if train_count is not None:
+            fields["train_count"] = int(train_count)
+        if alert_count_critical is not None:
+            fields["alert_count_critical"] = int(alert_count_critical)
+        if alert_count_warning is not None:
+            fields["alert_count_warning"] = int(alert_count_warning)
+        if not fields:
+            return
+        set_clause = ", ".join(f"{col} = ?" for col in fields)
+        params = list(fields.values()) + [snapshot_id]
+        with self.connect() as conn:
+            conn.execute(f"UPDATE snapshots SET {set_clause} WHERE id = ?", params)
+
+    # ------------------------------------------------------------------
+    # Snapshot Factory Metrics
+    # ------------------------------------------------------------------
+
+    def save_factory_metrics(self, snapshot_id: int, rows: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM snapshot_factory_metrics WHERE snapshot_id = ?", (snapshot_id,)
+            )
+            conn.executemany(
+                """
+                INSERT INTO snapshot_factory_metrics (
+                    snapshot_id, factory_key, name, is_legacy, machine_count,
+                    active_machines, avg_efficiency, health_status,
+                    inferred_flags_json, power_mw, outputs_json, inputs_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        snapshot_id,
+                        r["factory_key"],
+                        r["name"],
+                        1 if r.get("is_legacy", False) else 0,
+                        int(r.get("machine_count", 0)),
+                        int(r.get("active_machines", 0)),
+                        float(r.get("avg_efficiency", 0.0)),
+                        str(r.get("health_status", "healthy")),
+                        _dumps(r.get("inferred_flags", [])),
+                        float(r.get("power_mw", 0.0)),
+                        _dumps(r.get("outputs", [])),
+                        _dumps(r.get("inputs", [])),
+                    )
+                    for r in rows
+                ],
+            )
+
+    def get_factory_metrics(self, snapshot_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM snapshot_factory_metrics
+                WHERE snapshot_id = ?
+                ORDER BY factory_key
+                """,
+                (snapshot_id,),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                d = dict(row)
+                d["is_legacy"] = bool(d["is_legacy"])
+                d["inferred_flags"] = json.loads(d["inferred_flags_json"])
+                d["outputs"] = json.loads(d["outputs_json"])
+                d["inputs"] = json.loads(d["inputs_json"])
+                result.append(d)
+            return result
+
+    # ------------------------------------------------------------------
+    # Snapshot Item Metrics
+    # ------------------------------------------------------------------
+
+    def save_item_metrics(self, snapshot_id: int, rows: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM snapshot_item_metrics WHERE snapshot_id = ?", (snapshot_id,)
+            )
+            conn.executemany(
+                """
+                INSERT INTO snapshot_item_metrics (
+                    snapshot_id, item_class, max_prod, live_prod, max_cons,
+                    live_cons, rail_capacity, sink_rate, stored_total
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        snapshot_id,
+                        r["item_class"],
+                        float(r.get("max_prod", 0.0)),
+                        float(r.get("live_prod", 0.0)),
+                        float(r.get("max_cons", 0.0)),
+                        float(r.get("live_cons", 0.0)),
+                        float(r.get("rail_capacity", 0.0)),
+                        float(r.get("sink_rate", 0.0)),
+                        float(r.get("stored_total", 0.0)),
+                    )
+                    for r in rows
+                ],
+            )
+
+    def get_item_metrics(self, snapshot_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM snapshot_item_metrics
+                WHERE snapshot_id = ?
+                ORDER BY item_class
+                """,
+                (snapshot_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Snapshot Power Metrics (NO fuse_triggered; uses deficit_inferred)
+    # ------------------------------------------------------------------
+
+    def save_power_metrics(self, snapshot_id: int, rows: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM snapshot_power_metrics WHERE snapshot_id = ?", (snapshot_id,)
+            )
+            conn.executemany(
+                """
+                INSERT INTO snapshot_power_metrics (
+                    snapshot_id, circuit_id, capacity_mw, production_mw,
+                    consumption_mw, max_consumption_mw, battery_pct, deficit_inferred
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        snapshot_id,
+                        int(r["circuit_id"]),
+                        float(r.get("capacity_mw", 0.0)),
+                        float(r.get("production_mw", 0.0)),
+                        float(r.get("consumption_mw", 0.0)),
+                        float(r.get("max_consumption_mw", 0.0)),
+                        float(r.get("battery_pct", 0.0)),
+                        1 if r.get("deficit_inferred", False) else 0,
+                    )
+                    for r in rows
+                ],
+            )
+
+    def get_power_metrics(self, snapshot_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM snapshot_power_metrics
+                WHERE snapshot_id = ?
+                ORDER BY circuit_id
+                """,
+                (snapshot_id,),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                d = dict(row)
+                d["deficit_inferred"] = bool(d["deficit_inferred"])
+                result.append(d)
+            return result
+
+    # ------------------------------------------------------------------
+    # Snapshot Train Metrics
+    # ------------------------------------------------------------------
+
+    def save_train_metrics(self, snapshot_id: int, rows: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM snapshot_train_metrics WHERE snapshot_id = ?", (snapshot_id,)
+            )
+            conn.executemany(
+                """
+                INSERT INTO snapshot_train_metrics (
+                    snapshot_id, train_id, train_name, loop_distance_m,
+                    est_loop_min, total_load_delta_rate, total_unload_delta_rate,
+                    max_car_fill_pct, issue_count, stalled_inferred
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        snapshot_id,
+                        r["train_id"],
+                        r["train_name"],
+                        float(r.get("loop_distance_m", 0.0)),
+                        float(r.get("est_loop_min", 0.0)),
+                        (
+                            float(r["total_load_delta_rate"])
+                            if r.get("total_load_delta_rate") is not None
+                            else None
+                        ),
+                        (
+                            float(r["total_unload_delta_rate"])
+                            if r.get("total_unload_delta_rate") is not None
+                            else None
+                        ),
+                        float(r.get("max_car_fill_pct", 0.0)),
+                        int(r.get("issue_count", 0)),
+                        1 if r.get("stalled_inferred", False) else 0,
+                    )
+                    for r in rows
+                ],
+            )
+
+    def get_train_metrics(self, snapshot_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM snapshot_train_metrics
+                WHERE snapshot_id = ?
+                ORDER BY train_id
+                """,
+                (snapshot_id,),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                d = dict(row)
+                d["stalled_inferred"] = bool(d["stalled_inferred"])
+                result.append(d)
+            return result
+
+    # ------------------------------------------------------------------
+    # Factory Overrides
+    # ------------------------------------------------------------------
+
+    def upsert_factory_override(
+        self,
+        factory_key: str,
+        *,
+        custom_name: str | None = None,
+        is_legacy: bool | None = None,
+        merged_into_key: str | None = None,
+        manual_actor_ids: list[str] | None = None,
+        linked_plan_id: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        existing = self.get_factory_override(factory_key)
+        final_custom_name = custom_name if custom_name is not None else (existing["custom_name"] if existing else None)
+        final_is_legacy = is_legacy if is_legacy is not None else (existing["is_legacy"] if existing else False)
+        final_merged = merged_into_key if merged_into_key is not None else (existing["merged_into_key"] if existing else None)
+        final_actors = manual_actor_ids if manual_actor_ids is not None else (existing["manual_actor_ids"] if existing else [])
+        final_plan = linked_plan_id if linked_plan_id is not None else (existing["linked_plan_id"] if existing else None)
+        final_notes = notes if notes is not None else (existing["notes"] if existing else None)
+
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO factory_overrides (
+                    factory_key, custom_name, is_legacy, merged_into_key,
+                    manual_actor_ids_json, linked_plan_id, notes, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(factory_key) DO UPDATE SET
+                    custom_name = excluded.custom_name,
+                    is_legacy = excluded.is_legacy,
+                    merged_into_key = excluded.merged_into_key,
+                    manual_actor_ids_json = excluded.manual_actor_ids_json,
+                    linked_plan_id = excluded.linked_plan_id,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    factory_key,
+                    final_custom_name,
+                    1 if final_is_legacy else 0,
+                    final_merged,
+                    _dumps(final_actors),
+                    final_plan,
+                    final_notes,
+                    now,
+                ),
+            )
+        result = self.get_factory_override(factory_key)
+        assert result is not None
+        return result
+
+    @staticmethod
+    def _row_to_override(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["is_legacy"] = bool(d["is_legacy"])
+        d["manual_actor_ids"] = json.loads(d["manual_actor_ids_json"])
+        return d
+
+    def get_factory_override(self, factory_key: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM factory_overrides WHERE factory_key = ?", (factory_key,)
+            ).fetchone()
+            return self._row_to_override(row) if row else None
+
+    def list_factory_overrides(self) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM factory_overrides ORDER BY factory_key").fetchall()
+            return {row["factory_key"]: self._row_to_override(row) for row in rows}
+
+    def delete_factory_override(self, factory_key: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM factory_overrides WHERE factory_key = ?", (factory_key,)
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Alert Mutes
+    # ------------------------------------------------------------------
+
+    def set_alert_mute(
+        self,
+        alert_fingerprint: str,
+        *,
+        muted: bool = True,
+        reason: str | None = None,
+        muted_until: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            if not muted:
+                conn.execute(
+                    "DELETE FROM alert_mutes WHERE alert_fingerprint = ?",
+                    (alert_fingerprint,),
+                )
+                return None
+            now = _utc_now_iso()
+            conn.execute(
+                """
+                INSERT INTO alert_mutes (alert_fingerprint, reason, muted_until, created_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(alert_fingerprint) DO UPDATE SET
+                    reason = excluded.reason,
+                    muted_until = excluded.muted_until,
+                    created_at = excluded.created_at
+                """,
+                (alert_fingerprint, reason, muted_until, now),
+            )
+        return self.get_alert_mute(alert_fingerprint)
+
+    def get_alert_mute(self, alert_fingerprint: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM alert_mutes WHERE alert_fingerprint = ?",
+                (alert_fingerprint,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_active_alert_mutes(self, now_iso: str | None = None) -> dict[str, dict[str, Any]]:
+        cutoff = now_iso or _utc_now_iso()
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM alert_mutes
+                WHERE muted_until IS NULL OR muted_until > ?
+                ORDER BY created_at DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+            return {row["alert_fingerprint"]: dict(row) for row in rows}
+
+    # ------------------------------------------------------------------
+    # Export Audit Log
+    # ------------------------------------------------------------------
+
+    def record_export(
+        self,
+        *,
+        source_snapshot_id: int,
+        source_save: str,
+        output_save_name: str,
+        output_path: str,
+        backup_path: str,
+        verified: bool,
+        local_client_tested: bool = False,
+        uploaded_as: str | None = None,
+        summary: dict[str, Any] | None = None,
+        created_at: str | None = None,
+    ) -> int:
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO export_audit_log (
+                    created_at, source_snapshot_id, source_save, output_save_name,
+                    output_path, backup_path, verified, local_client_tested,
+                    uploaded_as, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    created_at or _utc_now_iso(),
+                    int(source_snapshot_id),
+                    source_save,
+                    output_save_name,
+                    output_path,
+                    backup_path,
+                    1 if verified else 0,
+                    1 if local_client_tested else 0,
+                    uploaded_as,
+                    _dumps(summary or {}),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    @staticmethod
+    def _row_to_export(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["verified"] = bool(d["verified"])
+        d["local_client_tested"] = bool(d["local_client_tested"])
+        d["summary"] = json.loads(d["summary_json"])
+        return d
+
+    def get_export(self, export_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM export_audit_log WHERE id = ?", (export_id,)
+            ).fetchone()
+            return self._row_to_export(row) if row else None
+
+    def list_exports(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM export_audit_log ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [self._row_to_export(r) for r in rows]
+
+    def mark_export_local_client_tested(
+        self, export_id: int, *, tested: bool = True, notes: str | None = None
+    ) -> dict[str, Any] | None:
+        record = self.get_export(export_id)
+        if record is None:
+            return None
+        summary = dict(record["summary"])
+        if notes is not None:
+            summary["local_client_test_notes"] = notes
+        summary["local_client_tested_at"] = _utc_now_iso() if tested else None
+        with self.connect() as conn:
+            conn.execute(
+                """
+                UPDATE export_audit_log
+                SET local_client_tested = ?, summary_json = ?
+                WHERE id = ?
+                """,
+                (1 if tested else 0, _dumps(summary), export_id),
+            )
+        return self.get_export(export_id)
+
+    def mark_export_uploaded(self, export_id: int, uploaded_as: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "UPDATE export_audit_log SET uploaded_as = ? WHERE id = ?",
+                (uploaded_as, export_id),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_export(export_id)
+
+    # ------------------------------------------------------------------
+    # App Settings (strictly forbids storing server API tokens)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _validate_setting_key(key: str) -> None:
+        norm = key.strip().lower()
+        if not norm:
+            raise ValueError("Setting key cannot be empty.")
+        if norm in FORBIDDEN_SETTING_KEYS or "token" in norm or "secret" in norm:
+            raise ValueError(
+                f"Refusing to persist secret setting {key!r} in SQLite app_settings; "
+                "use environment variables or a secret file instead."
+            )
+
+    def set_setting(self, key: str, value: Any) -> None:
+        self._validate_setting_key(key)
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, _dumps(value), _utc_now_iso()),
+            )
+
+    def get_setting(self, key: str, default: Any = None) -> Any:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT value_json FROM app_settings WHERE key = ?", (key,)
+            ).fetchone()
+            if row is None:
+                return default
+            return json.loads(row["value_json"])
+
+    def get_all_settings(self) -> dict[str, Any]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT key, value_json FROM app_settings ORDER BY key").fetchall()
+            return {row["key"]: json.loads(row["value_json"]) for row in rows}
+
+    def delete_setting(self, key: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute("DELETE FROM app_settings WHERE key = ?", (key,))
+            return cur.rowcount > 0

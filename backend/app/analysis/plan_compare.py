@@ -1,0 +1,515 @@
+"""Phase 4 Plan Comparison engine (live save vs. factory-plan.v1.json).
+
+Matches live factories, stations/bays, global targets, and train routes against
+a validated ResolvedFactoryPlan using deterministic priority matching:
+  1. SQLite factory_overrides.linked_plan_id  (confidence: "manual")
+  2. match_hints.station_names substring match (confidence: "station")
+  3. primary output item + closest coords within radius_m (confidence: "coords")
+  4. primary output item best match alone (confidence: "output")
+
+Gracefully returns plan_loaded=False when no plan is configured.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Literal
+
+from app.infra.catalog import GameCatalog
+from app.infra.plan_loader import ResolvedFactoryPlan
+from app.parser.domain_extract import short_class_name
+from app.schemas import (
+    PlanCompareResponse,
+    PlanFactoryComparison,
+    PlanStationComparison,
+    PlanTargetComparison,
+    PlanTrainComparison,
+)
+
+FG_NONE_DESCRIPTOR = "FGNoneDescriptor"
+
+
+def _dist_2d_m(x1: float, y1: float, x2: float, y2: float) -> float:
+    return math.hypot(x1 - x2, y1 - y2)
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.strip().lower().split())
+
+
+def _factory_output_rate(factory: Any, item_class: str) -> float:
+    for out in getattr(factory, "outputs", []) or []:
+        if out.item_class == item_class:
+            return float(out.rate_per_min)
+    return 0.0
+
+
+def _compare_global_targets(
+    plan: ResolvedFactoryPlan,
+    balance_result: Any | None,
+) -> list[PlanTargetComparison]:
+    tol_frac = plan.tolerance_pct / 100.0
+    net_live_by_item: dict[str, float] = {}
+    if balance_result is not None:
+        resp = getattr(balance_result, "response", balance_result)
+        for row in getattr(resp, "items", []) or []:
+            net_live_by_item[row.item_class] = float(row.net_live)
+
+    results: list[PlanTargetComparison] = []
+    for gt in plan.global_targets:
+        ic = gt["item_class"]
+        target = float(gt["target_net_per_min"])
+        actual = net_live_by_item.get(ic, 0.0)
+        delta = actual - target
+        tol = abs(target) * tol_frac
+        if actual < target - tol:
+            status: Literal["met", "shortfall", "surplus"] = "shortfall"
+        elif actual > target + tol and target > 0.0:
+            status = "surplus"
+        else:
+            status = "met"
+
+        results.append(
+            PlanTargetComparison(
+                item_class=ic,
+                item_name=gt.get("display_name", ic),
+                unit=gt.get("unit", "items/min"),
+                purpose=str(gt.get("purpose", "other")),
+                priority=str(gt.get("priority", "medium")),
+                target_net_per_min=round(target, 2),
+                actual_net_per_min=round(actual, 2),
+                delta_per_min=round(delta, 2),
+                status=status,
+            )
+        )
+    return results
+
+
+def _compare_factories(
+    plan: ResolvedFactoryPlan,
+    factories_result: Any | None,
+    overrides: dict[str, dict[str, Any]] | None,
+) -> tuple[list[PlanFactoryComparison], dict[str, int]]:
+    live_factories: list[Any] = []
+    if factories_result is not None:
+        live_factories = list(
+            getattr(factories_result, "summaries", None)
+            or getattr(factories_result, "factories", None)
+            or []
+        )
+
+    ov_map = overrides or {}
+    # Index manual SQLite linked_plan_id -> factory_key
+    manual_by_plan_id: dict[str, str] = {}
+    for fkey, ov in ov_map.items():
+        lp = ov.get("linked_plan_id")
+        if lp:
+            manual_by_plan_id[str(lp)] = fkey
+    for lf in live_factories:
+        lp = getattr(lf, "linked_plan_id", None)
+        if lp and str(lp) not in manual_by_plan_id:
+            manual_by_plan_id[str(lp)] = lf.factory_id
+
+    live_by_id = {lf.factory_id: lf for lf in live_factories}
+    used_live_ids: set[str] = set()
+    tol_frac = plan.tolerance_pct / 100.0
+
+    comparisons: list[PlanFactoryComparison] = []
+    built_count = 0
+    on_target_count = 0
+
+    for pf in plan.factories:
+        plan_id = str(pf["plan_id"])
+        plan_name = str(pf["name"])
+        priority = str(pf.get("priority", "medium"))
+        planned_status = str(pf.get("status", "planned"))
+        hints = pf.get("match_hints") or {}
+
+        # Primary output target
+        primary_out: dict[str, Any] | None = None
+        for out in pf.get("outputs", []):
+            if out.get("is_primary"):
+                primary_out = out
+                break
+        if primary_out is None and pf.get("outputs"):
+            primary_out = pf["outputs"][0]
+
+        primary_cls: str | None = (
+            hints.get("primary_output_item_class")
+            or (primary_out["item_class"] if primary_out else None)
+        )
+        primary_name: str | None = (
+            primary_out.get("display_name") if primary_out else None
+        )
+        target_rate = float(primary_out["target_per_min"]) if primary_out else 0.0
+        target_power = (
+            float(pf["target_power_mw"]) if pf.get("target_power_mw") is not None else None
+        )
+
+        matched: Any | None = None
+        confidence: Literal["manual", "station", "coords", "output", "unmatched"] = "unmatched"
+
+        # Priority 1: SQLite linked_plan_id
+        manual_fid = manual_by_plan_id.get(plan_id)
+        if manual_fid and manual_fid in live_by_id:
+            matched = live_by_id[manual_fid]
+            confidence = "manual"
+
+        # Priority 2: match_hints.station_names substring match
+        if matched is None and hints.get("station_names"):
+            hint_tokens = [_norm(s) for s in hints["station_names"] if s]
+            best_score = 0
+            for lf in live_factories:
+                if lf.factory_id in used_live_ids:
+                    continue
+                serving = [_norm(st) for st in (getattr(lf, "serving_stations", []) or [])]
+                lname = _norm(lf.name)
+                score = 0
+                for tok in hint_tokens:
+                    if any(tok in st_n for st_n in serving) or tok in lname:
+                        score += 1
+                if score > best_score:
+                    best_score = score
+                    matched = lf
+                    confidence = "station"
+
+        # Priority 3: primary output item + closest coords within radius_m
+        if matched is None and primary_cls:
+            approx = hints.get("approx_coords_m")
+            radius_m = float(hints.get("radius_m", 250.0))
+            if isinstance(approx, dict) and "x" in approx and "y" in approx:
+                ax = float(approx["x"])
+                ay = float(approx["y"])
+                best_dist = radius_m
+                for lf in live_factories:
+                    if lf.factory_id in used_live_ids:
+                        continue
+                    if _factory_output_rate(lf, primary_cls) <= 0.0:
+                        continue
+                    d = _dist_2d_m(lf.centroid_m.x, lf.centroid_m.y, ax, ay)
+                    if d <= best_dist:
+                        best_dist = d
+                        matched = lf
+                        confidence = "coords"
+
+        # Priority 4: primary output item alone (closest rate)
+        if matched is None and primary_cls:
+            best_diff = float("inf")
+            for lf in live_factories:
+                if lf.factory_id in used_live_ids:
+                    continue
+                rate = _factory_output_rate(lf, primary_cls)
+                if rate <= 0.0:
+                    continue
+                diff = abs(rate - target_rate)
+                if diff < best_diff:
+                    best_diff = diff
+                    matched = lf
+                    confidence = "output"
+
+        if matched is not None:
+            used_live_ids.add(matched.factory_id)
+            built_count += 1
+            actual_rate = _factory_output_rate(matched, primary_cls) if primary_cls else 0.0
+            delta_rate = actual_rate - target_rate
+            actual_power = round(float(matched.power_mw), 2)
+            tol = abs(target_rate) * tol_frac
+            if target_rate <= 0.0:
+                status: Literal[
+                    "on_target", "under_producing", "over_producing", "missing", "unmatched"
+                ] = "on_target"
+                on_target_count += 1
+            elif actual_rate < target_rate - tol:
+                status = "under_producing"
+            elif actual_rate > target_rate + tol:
+                status = "over_producing"
+                on_target_count += 1
+            else:
+                status = "on_target"
+                on_target_count += 1
+
+            comparisons.append(
+                PlanFactoryComparison(
+                    plan_id=plan_id,
+                    plan_name=plan_name,
+                    priority=priority,
+                    planned_status=planned_status,
+                    matched_factory_id=matched.factory_id,
+                    matched_factory_name=matched.name,
+                    match_confidence=confidence,
+                    primary_item_name=primary_name,
+                    target_per_min=round(target_rate, 2),
+                    actual_per_min=round(actual_rate, 2),
+                    delta_per_min=round(delta_rate, 2),
+                    target_power_mw=round(target_power, 2) if target_power is not None else None,
+                    actual_power_mw=actual_power,
+                    status=status,
+                )
+            )
+        else:
+            comparisons.append(
+                PlanFactoryComparison(
+                    plan_id=plan_id,
+                    plan_name=plan_name,
+                    priority=priority,
+                    planned_status=planned_status,
+                    matched_factory_id=None,
+                    matched_factory_name=None,
+                    match_confidence="unmatched",
+                    primary_item_name=primary_name,
+                    target_per_min=round(target_rate, 2),
+                    actual_per_min=0.0,
+                    delta_per_min=round(-target_rate, 2),
+                    target_power_mw=round(target_power, 2) if target_power is not None else None,
+                    actual_power_mw=None,
+                    status="missing" if planned_status == "planned" else "unmatched",
+                )
+            )
+
+    total = len(plan.factories)
+    stats = {
+        "factories_total": total,
+        "factories_matched": built_count,
+        "factories_on_target": on_target_count,
+        "build_pct": int(round((built_count / total) * 100.0)) if total > 0 else 100,
+        "completion_pct": int(round((on_target_count / total) * 100.0)) if total > 0 else 100,
+    }
+    return comparisons, stats
+
+
+def _compare_stations(
+    plan: ResolvedFactoryPlan,
+    trains_result: Any | None,
+) -> list[PlanStationComparison]:
+    live_stations = list(getattr(trains_result, "stations", []) or []) if trains_result else []
+    results: list[PlanStationComparison] = []
+
+    for ps in plan.stations:
+        sid = str(ps["station_id"])
+        hint = str(ps["name_hint"])
+        hint_norm = _norm(hint)
+        is_merged = bool(ps.get("is_merged", False))
+
+        matched = None
+        for ls in live_stations:
+            ln = _norm(ls.name)
+            if ln == hint_norm or hint_norm in ln or ln in hint_norm:
+                matched = ls
+                break
+
+        if matched is None:
+            results.append(
+                PlanStationComparison(
+                    station_id=sid,
+                    name_hint=hint,
+                    is_merged=is_merged,
+                    matched_station_id=None,
+                    matched_station_name=None,
+                    bay_mismatches=[],
+                    status="missing",
+                )
+            )
+            continue
+
+        plat_by_bay = {p.bay_index: p for p in matched.platforms}
+        mismatches: list[str] = []
+        for bay in ps.get("bays", []):
+            b_idx = int(bay["bay_index"])
+            expected_dir = str(bay["direction"])
+            expected_item = bay.get("item_class")
+            plat = plat_by_bay.get(b_idx)
+            if plat is None:
+                mismatches.append(f"Bay {b_idx}: missing platform (expected {expected_dir})")
+                continue
+            if expected_dir == "empty":
+                if plat.platform_kind != "empty":
+                    mismatches.append(f"Bay {b_idx}: expected empty platform, found {plat.platform_kind}")
+                continue
+            expected_is_load = expected_dir == "load"
+            if plat.is_load_mode is not None and plat.is_load_mode != expected_is_load:
+                actual_dir = "load" if plat.is_load_mode else "unload"
+                mismatches.append(
+                    f"Bay {b_idx}: mode is {actual_dir.upper()}, plan expects {expected_dir.upper()}"
+                )
+            if expected_item and plat.inventory:
+                inv_classes = {i.item_class for i in plat.inventory}
+                if expected_item not in inv_classes:
+                    mismatches.append(
+                        f"Bay {b_idx}: inventory holds {sorted(inv_classes)}, plan expects {expected_item}"
+                    )
+
+        results.append(
+            PlanStationComparison(
+                station_id=sid,
+                name_hint=hint,
+                is_merged=is_merged,
+                matched_station_id=matched.station_id,
+                matched_station_name=matched.name,
+                bay_mismatches=mismatches,
+                status="matched" if not mismatches else "mismatch",
+            )
+        )
+
+    return results
+
+
+def _compare_trains(
+    plan: ResolvedFactoryPlan,
+    trains_result: Any | None,
+) -> list[PlanTrainComparison]:
+    live_trains = list(getattr(trains_result, "trains", []) or []) if trains_result else []
+    results: list[PlanTrainComparison] = []
+
+    for pr in plan.train_routes:
+        route_id = str(pr["route_id"])
+        plan_name = str(pr["name"])
+        locked = bool(pr.get("locked", False))
+        fleet_planned = int(pr.get("fleet_count", 1))
+        consist_planned = pr.get("consist")
+        expected_loop = (
+            float(pr["expected_loop_min"]) if pr.get("expected_loop_min") is not None else None
+        )
+        name_hint = _norm(str(pr.get("train_name_hint") or plan_name))
+        planned_stop_hints = [
+            _norm(str(s.get("station_name_hint") or s.get("station_id") or ""))
+            for s in pr.get("stops", [])
+        ]
+
+        matched_trains: list[Any] = []
+        for lt in live_trains:
+            tn = _norm(lt.name)
+            if name_hint and (name_hint in tn or tn in name_hint):
+                matched_trains.append(lt)
+                continue
+            # Secondary match: >= 2 planned stops appear in the train's timetable
+            if len(planned_stop_hints) >= 2:
+                live_stop_names = [_norm(s.station_name) for s in (getattr(lt, "stops", []) or [])]
+                overlap = sum(
+                    1
+                    for sh in planned_stop_hints
+                    if sh and any(sh in ln or ln in sh for ln in live_stop_names)
+                )
+                if overlap >= min(2, len(planned_stop_hints)):
+                    matched_trains.append(lt)
+
+        if not matched_trains:
+            results.append(
+                PlanTrainComparison(
+                    route_id=route_id,
+                    plan_name=plan_name,
+                    locked=locked,
+                    fleet_count_planned=fleet_planned,
+                    fleet_count_actual=0,
+                    matched_train_ids=[],
+                    consist_planned=consist_planned,
+                    consist_actual=None,
+                    expected_loop_min=expected_loop,
+                    actual_loop_min=None,
+                    issues=["No matching live train found."],
+                    status="missing",
+                )
+            )
+            continue
+
+        issues: list[str] = []
+        if len(matched_trains) != fleet_planned:
+            issues.append(
+                f"Fleet size mismatch: {len(matched_trains)} live vs {fleet_planned} planned."
+            )
+
+        lead = matched_trains[0]
+        actual_consist = lead.consist
+        if consist_planned and actual_consist.replace("r", "") != consist_planned.replace("r", ""):
+            issues.append(f"Consist {actual_consist} differs from planned {consist_planned}.")
+
+        actual_loop = round(float(lead.est_loop_min), 2) if lead.est_loop_min else None
+        if expected_loop is not None and actual_loop is not None:
+            if actual_loop > expected_loop * (1.0 + plan.tolerance_pct / 100.0):
+                issues.append(
+                    f"Loop time {actual_loop:.1f} min exceeds planned {expected_loop:.1f} min."
+                )
+
+        # Check stop coverage on lead train
+        live_stops = getattr(lead, "stops", []) or []
+        live_stop_names = [_norm(s.station_name) for s in live_stops]
+        for sh in planned_stop_hints:
+            if sh and not any(sh in ln or ln in sh for ln in live_stop_names):
+                issues.append(f"Missing planned stop matching '{sh}'.")
+
+        results.append(
+            PlanTrainComparison(
+                route_id=route_id,
+                plan_name=plan_name,
+                locked=locked,
+                fleet_count_planned=fleet_planned,
+                fleet_count_actual=len(matched_trains),
+                matched_train_ids=[t.train_id for t in matched_trains],
+                consist_planned=consist_planned,
+                consist_actual=actual_consist,
+                expected_loop_min=expected_loop,
+                actual_loop_min=actual_loop,
+                issues=issues,
+                status="matched" if not issues else "mismatch",
+            )
+        )
+
+    return results
+
+
+def compare_plan(
+    plan: ResolvedFactoryPlan | None,
+    catalog: GameCatalog,
+    *,
+    snapshot_id: int = 0,
+    save_hash: str = "",
+    factories_result: Any | None = None,
+    trains_result: Any | None = None,
+    balance_result: Any | None = None,
+    overrides: dict[str, dict[str, Any]] | None = None,
+) -> PlanCompareResponse:
+    """Compare live save analysis results against a loaded factory-plan.v1.json."""
+    _ = catalog
+    if plan is None:
+        return PlanCompareResponse(
+            snapshot_id=snapshot_id,
+            save_hash=save_hash,
+            plan_loaded=False,
+            plan_name=None,
+            phase=None,
+            tolerance_pct=5.0,
+            global_targets=[],
+            factories=[],
+            trains=[],
+            stations=[],
+            summary={"configured": 0},
+        )
+
+    targets = _compare_global_targets(plan, balance_result)
+    factories, fac_stats = _compare_factories(plan, factories_result, overrides)
+    stations = _compare_stations(plan, trains_result)
+    trains = _compare_trains(plan, trains_result)
+
+    summary = {
+        "configured": 1,
+        "targets_total": len(targets),
+        "targets_met": sum(1 for t in targets if t.status in ("met", "surplus")),
+        **fac_stats,
+        "stations_total": len(stations),
+        "stations_matched": sum(1 for s in stations if s.status == "matched"),
+        "trains_total": len(trains),
+        "trains_matched": sum(1 for t in trains if t.status == "matched"),
+    }
+
+    return PlanCompareResponse(
+        snapshot_id=snapshot_id,
+        save_hash=save_hash,
+        plan_loaded=True,
+        plan_name=plan.plan_name,
+        phase=plan.phase,
+        tolerance_pct=plan.tolerance_pct,
+        global_targets=targets,
+        factories=factories,
+        trains=trains,
+        stations=stations,
+        summary=summary,
+    )

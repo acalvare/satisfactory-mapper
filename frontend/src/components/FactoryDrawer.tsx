@@ -1,0 +1,642 @@
+import { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  Box,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  GitBranch,
+  Link2,
+  MapPin,
+  RefreshCw,
+  Save,
+  Sliders,
+  X,
+} from 'lucide-react';
+import {
+  api,
+  type FactoryDetail,
+  type FactorySummary,
+  type ItemRate,
+  type MachineDetail,
+} from '../api/client';
+import { useAppStore } from '../store';
+import {
+  HealthBadge,
+  InferredBadge,
+  LegacyBadge,
+  SeverityBadge,
+  formatMw,
+  formatNumber,
+  formatRate,
+} from './telemetry';
+
+interface RecipeSummaryRow {
+  recipe_class?: string;
+  recipe_name?: string;
+  building_name?: string;
+  machine_count?: number;
+  avg_efficiency?: number;
+}
+
+function FlowList({
+  title,
+  items,
+  tone,
+}: {
+  title: string;
+  items: ItemRate[];
+  tone: 'output' | 'input';
+}) {
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
+        <span>{title}</span>
+        <span>Live / Max</span>
+      </div>
+      {items.length === 0 ? (
+        <div className="rounded border border-dashed border-[#1e2a3d] px-2.5 py-2 font-mono text-[11px] text-slate-500">
+          None detected at cluster boundary
+        </div>
+      ) : (
+        <div className="space-y-1">
+          {items.map((item) => (
+            <div
+              key={`${title}-${item.item_class}`}
+              className="cad-surface flex items-center justify-between gap-2 rounded px-2.5 py-1.5"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                  style={{ backgroundColor: item.color }}
+                />
+                <span className="truncate text-xs text-slate-200">{item.display_name}</span>
+                {item.inferred && <InferredBadge />}
+              </div>
+              <div className="cad-num shrink-0 text-[11px]">
+                <span className={tone === 'output' ? 'text-emerald-300' : 'text-sky-300'}>
+                  {formatRate(item.rate_per_min, item.unit)}
+                </span>
+                {item.max_rate_per_min !== null && item.max_rate_per_min !== undefined && (
+                  <span className="text-slate-500">
+                    {' '}
+                    / {formatNumber(item.max_rate_per_min, 1)}
+                  </span>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MachineRow({ machine }: { machine: MachineDetail }) {
+  return (
+    <div className="cad-surface space-y-1.5 rounded p-2.5 text-xs">
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="truncate font-medium text-slate-200">{machine.building_name}</div>
+          <div className="truncate font-mono text-[10px] text-slate-400">
+            {machine.recipe_name ?? 'No recipe selected'}
+          </div>
+        </div>
+        <HealthBadge status={machine.health_status} compact />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-slate-400">
+        <span className="cad-num">Eff {formatNumber(machine.efficiency_5m, 1)}%</span>
+        <span className="cad-num">Clock {formatNumber(machine.clock_pct, 0)}%</span>
+        {machine.somersloop_count > 0 && (
+          <span className="text-purple-300">Sloops x{machine.somersloop_count}</span>
+        )}
+        <span className="cad-num text-sky-300">{formatMw(machine.power_mw)}</span>
+        {machine.power_source === 'formula_inferred' && (
+          <InferredBadge label="power inferred" />
+        )}
+        {(machine.inferred_flags ?? []).map((flag) => (
+          <InferredBadge key={flag} label={flag} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+export function FactoryDrawer() {
+  const selectedFactoryId = useAppStore((s) => s.selectedFactoryId);
+  const setSelectedFactoryId = useAppStore((s) => s.setSelectedFactoryId);
+  const openFactory3D = useAppStore((s) => s.openFactory3D);
+  const setAlertDrawerOpen = useAppStore((s) => s.setAlertDrawerOpen);
+  const focusMapOn = useAppStore((s) => s.focusMapOn);
+  const dataVersion = useAppStore((s) => s.dataVersion);
+  const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
+
+  const [detail, setDetail] = useState<FactoryDetail | null>(null);
+  const [allFactories, setAllFactories] = useState<FactorySummary[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'recipes' | 'machines'>('recipes');
+  const [overridesOpen, setOverridesOpen] = useState(true);
+
+  // Override form state
+  const [customName, setCustomName] = useState('');
+  const [isLegacy, setIsLegacy] = useState(false);
+  const [mergedIntoKey, setMergedIntoKey] = useState('');
+  const [linkedPlanId, setLinkedPlanId] = useState('');
+  const [notes, setNotes] = useState('');
+  const [splitActorIdsText, setSplitActorIdsText] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveMessage, setSaveMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!selectedFactoryId) {
+      setDetail(null);
+      setError(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    setLoading(true);
+    setError(null);
+    setSaveMessage(null);
+
+    Promise.all([
+      api.getFactoryDetail(selectedFactoryId, ctrl.signal),
+      api.listFactories({ hide_legacy: false }, ctrl.signal).catch(() => null),
+    ])
+      .then(([facDetail, facList]) => {
+        setDetail(facDetail);
+        setAllFactories(facList?.factories ?? []);
+        setCustomName(facDetail.custom_name ?? facDetail.name ?? '');
+        setIsLegacy(facDetail.is_legacy);
+        setMergedIntoKey(facDetail.merged_into_key ?? '');
+        setLinkedPlanId(facDetail.linked_plan_id ?? '');
+        setNotes(facDetail.notes ?? '');
+        setSplitActorIdsText('');
+      })
+      .catch((err: unknown) => {
+        if (ctrl.signal.aborted) return;
+        setError(err instanceof Error ? err.message : 'Failed to load factory details.');
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setLoading(false);
+      });
+
+    return () => ctrl.abort();
+  }, [selectedFactoryId, dataVersion]);
+
+  if (!selectedFactoryId) return null;
+
+  const handleSaveOverrides = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    setSaving(true);
+    setSaveMessage(null);
+    try {
+      const manualActors = splitActorIdsText
+        .split(/[\n,]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+      await api.patchFactoryOverride(detail.factory_id, {
+        custom_name: customName.trim() || null,
+        is_legacy: isLegacy,
+        merged_into_key: mergedIntoKey.trim() || null,
+        linked_plan_id: linkedPlanId.trim() || null,
+        notes: notes.trim() || null,
+        manual_actor_ids: manualActors.length > 0 ? manualActors : null,
+      });
+      setSaveMessage({ kind: 'ok', text: 'Factory overrides saved.' });
+      bumpDataVersion();
+    } catch (err: unknown) {
+      setSaveMessage({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Unable to save override.',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const recipes = (detail?.recipe_summary ?? []) as RecipeSummaryRow[];
+  const machines = detail?.machines ?? [];
+  const alerts = detail?.alerts ?? [];
+  const outputs = detail?.outputs ?? [];
+  const inputs = detail?.inputs ?? [];
+  const servingStations = detail?.serving_stations ?? [];
+  const mergeCandidates = allFactories.filter((f) => f.factory_id !== detail?.factory_id);
+
+  return (
+    <aside
+      className="cad-panel absolute bottom-0 right-0 top-0 z-30 flex w-full max-w-[430px] flex-col border-l border-[#1e2a3d] shadow-2xl"
+      aria-label="Factory Inspector Drawer"
+    >
+      {/* Header */}
+      <div className="border-b border-[#1e2a3d] bg-[#0b1019] px-4 py-3">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h2 className="truncate text-sm font-semibold text-slate-100">
+                {detail?.name ?? selectedFactoryId}
+              </h2>
+              {detail?.is_legacy && <LegacyBadge />}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-400">
+              <span>{selectedFactoryId}</span>
+              {detail && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    focusMapOn({
+                      x: detail.centroid_m.x,
+                      y: detail.centroid_m.y,
+                      zoom: 0.65,
+                      entityType: 'factory',
+                      entityId: detail.factory_id,
+                    })
+                  }
+                  className="inline-flex items-center gap-1 text-amber-300 hover:underline"
+                  title="Center map on this factory"
+                >
+                  <MapPin className="h-3 w-3" />
+                  {Math.round(detail.centroid_m.x)}, {Math.round(detail.centroid_m.y)}m
+                </button>
+              )}
+              {detail?.linked_plan_id && (
+                <span className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">
+                  <Link2 className="h-2.5 w-2.5" />
+                  {detail.linked_plan_id}
+                </span>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSelectedFactoryId(null)}
+            className="rounded border border-[#1e2a3d] p-1 text-slate-400 hover:border-slate-600 hover:text-slate-100"
+            aria-label="Close factory inspector"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Prominent Inspect 3D Layout CTA */}
+        <div className="mt-3 flex gap-2">
+          <button
+            type="button"
+            onClick={() => openFactory3D(selectedFactoryId, '3d')}
+            className="flex flex-1 items-center justify-center gap-2 rounded-md border border-amber-400/50 bg-amber-500/20 px-3 py-2 font-mono text-xs font-semibold text-amber-200 shadow-sm transition hover:bg-amber-500/30"
+          >
+            <Box className="h-4 w-4" />
+            Inspect 3D Layout
+          </button>
+          <button
+            type="button"
+            onClick={() => openFactory3D(selectedFactoryId, 'flow2d')}
+            className="flex items-center justify-center gap-1.5 rounded-md border border-[#2c3e59] bg-[#131d2d] px-3 py-2 font-mono text-xs text-slate-200 transition hover:border-slate-500 hover:text-white"
+            title="Open 2D Logical Flow DAG"
+          >
+            <GitBranch className="h-3.5 w-3.5" />
+            2D Flow
+          </button>
+        </div>
+      </div>
+
+      {/* Body */}
+      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+        {loading && !detail && (
+          <div className="flex items-center gap-2 py-8 font-mono text-xs text-slate-400">
+            <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-400" />
+            Loading factory telemetry...
+          </div>
+        )}
+
+        {error && !detail && (
+          <div className="rounded border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
+            {error}
+          </div>
+        )}
+
+        {detail && (
+          <>
+            {/* Health & KPI Strip */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <HealthBadge status={detail.health_status} />
+                  {(detail.inferred_flags ?? []).map((flag) => (
+                    <InferredBadge key={flag} label={flag} />
+                  ))}
+                </div>
+                <span className="cad-num font-mono text-xs text-slate-300">
+                  {detail.active_machines} / {detail.machine_count} active
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                <div className="cad-surface rounded p-2.5">
+                  <div className="font-mono text-[10px] uppercase text-slate-400">Efficiency</div>
+                  <div className="cad-num mt-0.5 text-sm font-semibold text-emerald-300">
+                    {formatNumber(detail.avg_efficiency, 1)}%
+                  </div>
+                  <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full bg-emerald-400"
+                      style={{ width: `${Math.max(0, Math.min(100, detail.avg_efficiency))}%` }}
+                    />
+                  </div>
+                </div>
+                <div className="cad-surface rounded p-2.5">
+                  <div className="font-mono text-[10px] uppercase text-slate-400">Power Draw</div>
+                  <div className="cad-num mt-0.5 text-sm font-semibold text-sky-300">
+                    {formatMw(detail.power_mw)}
+                  </div>
+                </div>
+                <div className="cad-surface rounded p-2.5">
+                  <div className="font-mono text-[10px] uppercase text-slate-400">Alerts</div>
+                  <div
+                    className={`cad-num mt-0.5 text-sm font-semibold ${
+                      detail.alert_count > 0 ? 'text-amber-300' : 'text-slate-300'
+                    }`}
+                  >
+                    {detail.alert_count}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Net Boundary Outputs & Inputs */}
+            <div className="space-y-3">
+              <FlowList title="Net Boundary Outputs" items={outputs} tone="output" />
+              <FlowList title="Net Boundary Inputs" items={inputs} tone="input" />
+            </div>
+
+            {/* Related Alerts */}
+            {alerts.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  <span className="flex items-center gap-1.5">
+                    <AlertTriangle className="h-3 w-3 text-amber-400" />
+                    Related Alerts ({alerts.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAlertDrawerOpen(true)}
+                    className="text-amber-300 hover:underline"
+                  >
+                    Open Alert Center
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  {alerts.map((al) => (
+                    <div
+                      key={al.fingerprint}
+                      className="cad-surface flex items-start justify-between gap-2 rounded p-2.5 text-xs"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <SeverityBadge severity={al.severity} />
+                          <span className="font-mono text-[10px] text-slate-400">{al.code}</span>
+                          {al.inferred && <InferredBadge />}
+                        </div>
+                        <div className="text-slate-200">{al.title}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Recipes / Machines Tabs */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between border-b border-[#1e2a3d]">
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('recipes')}
+                    className={`border-b-2 px-2.5 py-1.5 font-mono text-[11px] transition ${
+                      activeTab === 'recipes'
+                        ? 'border-amber-400 text-amber-300'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Recipes ({recipes.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('machines')}
+                    className={`border-b-2 px-2.5 py-1.5 font-mono text-[11px] transition ${
+                      activeTab === 'machines'
+                        ? 'border-amber-400 text-amber-300'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Machines ({machines.length})
+                  </button>
+                </div>
+              </div>
+
+              {activeTab === 'recipes' ? (
+                recipes.length === 0 ? (
+                  <div className="rounded border border-dashed border-[#1e2a3d] p-3 font-mono text-[11px] text-slate-500">
+                    No recipe breakdown available.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {recipes.map((r, idx) => (
+                      <div
+                        key={r.recipe_class ?? `recipe-${idx}`}
+                        className="cad-surface flex items-center justify-between gap-2 rounded px-2.5 py-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-slate-200">
+                            {r.recipe_name ?? r.recipe_class ?? 'Unknown Recipe'}
+                          </div>
+                          <div className="font-mono text-[10px] text-slate-400">
+                            <Cpu className="mr-1 inline h-3 w-3" />
+                            {r.building_name ?? 'Building'} x{r.machine_count ?? 0}
+                          </div>
+                        </div>
+                        <div className="cad-num shrink-0 font-mono text-xs text-emerald-300">
+                          {formatNumber(r.avg_efficiency ?? 0, 1)}%
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <div className="max-h-64 space-y-1.5 overflow-y-auto pr-1">
+                  {machines.length === 0 ? (
+                    <div className="rounded border border-dashed border-[#1e2a3d] p-3 font-mono text-[11px] text-slate-500">
+                      No machine telemetry loaded.
+                    </div>
+                  ) : (
+                    machines.map((m) => <MachineRow key={m.actor_id} machine={m} />)
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Serving Stations */}
+            {servingStations.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  Serving Train Stations
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {servingStations.map((stId) => (
+                    <span
+                      key={stId}
+                      className="rounded border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] text-indigo-200"
+                    >
+                      {stId}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Inline Factory Overrides (PATCH /api/factories/{id}/override) */}
+            <div className="rounded-md border border-[#1e2a3d] bg-[#0b1019]">
+              <button
+                type="button"
+                onClick={() => setOverridesOpen((o) => !o)}
+                className="flex w-full items-center justify-between px-3 py-2 text-left"
+              >
+                <span className="flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+                  <Sliders className="h-3.5 w-3.5 text-amber-400" />
+                  Factory Overrides
+                </span>
+                {overridesOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                )}
+              </button>
+
+              {overridesOpen && (
+                <form
+                  onSubmit={handleSaveOverrides}
+                  className="space-y-3 border-t border-[#1e2a3d] p-3 text-xs"
+                >
+                  <div>
+                    <label className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+                      Custom Name
+                    </label>
+                    <input
+                      type="text"
+                      value={customName}
+                      onChange={(e) => setCustomName(e.target.value)}
+                      placeholder="Factory display name"
+                      className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                  </div>
+
+                  <label className="flex cursor-pointer items-center justify-between rounded border border-[#1e2a3d] bg-[#0e141f] px-2.5 py-2">
+                    <div>
+                      <div className="font-medium text-slate-200">Mark as Legacy Factory</div>
+                      <div className="text-[10px] text-slate-400">
+                        Hidden from Map, Alerts, and Balance when Hide Legacy is active.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={isLegacy}
+                      onChange={(e) => setIsLegacy(e.target.checked)}
+                      className="ml-2 h-4 w-4 accent-amber-400"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div>
+                      <label className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+                        Merge Into Factory
+                      </label>
+                      <select
+                        value={mergedIntoKey}
+                        onChange={(e) => setMergedIntoKey(e.target.value)}
+                        className="w-full rounded border border-[#243349] bg-[#080c12] px-2 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
+                      >
+                        <option value="">None (Standalone)</option>
+                        {mergeCandidates.map((cand) => (
+                          <option key={cand.factory_id} value={cand.factory_id}>
+                            {cand.name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+                        Link Plan ID
+                      </label>
+                      <input
+                        type="text"
+                        value={linkedPlanId}
+                        onChange={(e) => setLinkedPlanId(e.target.value)}
+                        placeholder="e.g. mf-hmf-main"
+                        className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+                      Split / Pin Actor IDs (Optional, comma-separated)
+                    </label>
+                    <input
+                      type="text"
+                      value={splitActorIdsText}
+                      onChange={(e) => setSplitActorIdsText(e.target.value)}
+                      placeholder="Leave empty to keep auto-clustered machines"
+                      className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 font-mono text-[11px] text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+                      Notes
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Operational notes for this microfactory..."
+                      className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                    />
+                  </div>
+
+                  {saveMessage && (
+                    <div
+                      className={`flex items-center gap-1.5 rounded px-2.5 py-1.5 font-mono text-[11px] ${
+                        saveMessage.kind === 'ok'
+                          ? 'border border-emerald-500/35 bg-emerald-500/10 text-emerald-300'
+                          : 'border border-rose-500/35 bg-rose-500/10 text-rose-300'
+                      }`}
+                    >
+                      {saveMessage.kind === 'ok' && <Check className="h-3.5 w-3.5" />}
+                      <span>{saveMessage.text}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="flex w-full items-center justify-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {saving ? 'Saving Overrides...' : 'Save Factory Overrides'}
+                  </button>
+                </form>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </aside>
+  );
+}

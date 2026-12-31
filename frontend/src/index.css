@@ -3,7 +3,85 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    color-scheme: dark;
+    --cad-bg: #080c12;
+    --cad-surface: #0e141f;
+    --cad-surface-elevated: #141d2c;
+    --cad-border: #1e2a3d;
+    --cad-border-bright: #2c3e59;
+    --cad-grid: rgba(56, 189, 248, 0.05);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--cad-bg);
+    color: #e2e8f0;
+  }
+
   body {
     font-feature-settings: "tnum" on, "lnum" on;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
+}
+
+@layer components {
+  .cad-panel {
+    @apply bg-[#0e141f]/95 border border-[#1e2a3d] backdrop-blur-md;
+  }
+
+  .cad-surface {
+    @apply bg-[#121a28] border border-[#1e2a3d];
+  }
+
+  .cad-badge-inferred {
+    @apply inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wider
+      bg-cyan-500/10 text-cyan-300 border border-cyan-500/35;
+  }
+
+  .cad-badge-legacy {
+    @apply inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono uppercase tracking-wider
+      bg-slate-700/40 text-slate-300 border border-slate-600/50;
+  }
+
+  .cad-num {
+    font-variant-numeric: tabular-nums;
+    @apply font-mono;
+  }
+
+  .cad-grid-bg {
+    background-image:
+      linear-gradient(to right, rgba(148, 163, 184, 0.04) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(148, 163, 184, 0.04) 1px, transparent 1px);
+    background-size: 24px 24px;
+  }
+}
+
+/* Precision thin industrial scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #243349 #0a1018;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: #0a1018;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: #243349;
+  border-radius: 3px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #334866;
 }

@@ -1,0 +1,31 @@
+services:
+  satisfactory-mapper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: satisfactory-mapper
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${MAPPER_PORT:-8000}:8000"
+    volumes:
+      # Hard OS-level read-only mount for live server saves
+      - "${HOST_SAVE_DIR:-./data/test-saves}:/saves:ro"
+      # Local SQLite database, cache index, custom Docs/plan uploads, and verified exports
+      - "${HOST_DATA_DIR:-./data}:/data:rw"
+    environment:
+      SAVE_DIR: /saves
+      DATA_DIR: /data
+      PLAN_PATH: "${PLAN_PATH:-}"
+      POLL_INTERVAL_SEC: "${POLL_INTERVAL_SEC:-15}"
+      BIND_HOST: "0.0.0.0"
+      BIND_PORT: "8000"
+      # Required when bound to 0.0.0.0 / LAN for all mutating endpoints
+      MAPPER_API_KEY: "${MAPPER_API_KEY:-}"
+      # Optional vanilla Dedicated Server HTTPS API (application token from server.GenerateAPIToken)
+      SERVER_API_URL: "${SERVER_API_URL:-}"
+      SERVER_API_TOKEN: "${SERVER_API_TOKEN:-}"
+      SERVER_API_TOKEN_FILE: "${SERVER_API_TOKEN_FILE:-}"
+      SERVER_TLS_FINGERPRINT: "${SERVER_TLS_FINGERPRINT:-}"
+      SERVER_UDP_PORT: "${SERVER_UDP_PORT:-7777}"

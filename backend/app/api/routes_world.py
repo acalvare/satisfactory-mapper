@@ -1,36 +1,63 @@
-"""World, snapshots, SSE events, settings, and Dedicated Server API routes.
-
-Wave 0 stub returning realistic mock fixtures; replaced with real engines in Wave 2.
-"""
+"""World, snapshots, SSE events, settings, uploads, and Dedicated Server API routes."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import AsyncGenerator
 
-from fastapi import APIRouter, File, Query, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse, StreamingResponse
 
-from app.api._mock_loader import load_mock_bundle
+from app.analysis.diff import _dict_to_snapshot_summary
+from app.analysis.resources import (
+    DEFAULT_RESOURCE_LOOKUP_PATH,
+    load_resource_node_lookup,
+)
+from app.infra.auth import require_api_key
+from app.infra.catalog import set_catalog
+from app.infra.plan_loader import PlanValidationError, load_plan_bytes
+from app.infra.server_api import DedicatedServerAPIError, SaveNameCollisionError
+from app.parser.domain_extract import (
+    extract_rail_signals,
+    extract_rail_tracks,
+    extract_train_stations,
+    extract_trains,
+    heading_deg_from_xy,
+    local_to_world_unreal,
+    quat_rotate_vec,
+    unreal_to_map_2d,
+)
+from app.runtime import get_runtime
 from app.schemas import (
     AppSettings,
     AppSettingsUpdate,
+    Bounds2D,
     CatalogUploadResponse,
     EventPayload,
     HealthResponse,
+    MapActiveTrain,
+    MapFactoryFootprint,
+    MapPowerCircuitSummary,
+    MapRailSignal,
+    MapRailTrack,
+    MapResourceNode,
+    MapTrainStation,
     PlanUploadResponse,
     RescanResponse,
     ResourceLookupUploadResponse,
     ServerSaveRequest,
     ServerSaveResponse,
+    ServerSessionInfo,
     ServerStateResponse,
     ServerUploadRequest,
     ServerUploadResponse,
     SnapshotListResponse,
     TerrainCalibration,
     TerrainMapUploadResponse,
+    Vec2M,
     WorldMapResponse,
 )
 
@@ -39,7 +66,18 @@ router = APIRouter(prefix="/api", tags=["world"])
 
 @router.get("/health", response_model=HealthResponse)
 async def get_health() -> HealthResponse:
-    return HealthResponse.model_validate(load_mock_bundle("world")["health"])
+    rt = get_runtime()
+    return HealthResponse(
+        status="ok",
+        version="0.1.0",
+        game_version=str(rt.catalog.data.get("game_version", "1.2.6")),
+        active_snapshot_id=rt.active_snapshot_id,
+        active_save_hash=rt.active_save_hash or None,
+        watcher_running=bool(rt.watcher and rt.watcher.is_running),
+        catalog_items_count=len(rt.catalog.items),
+        catalog_recipes_count=len(rt.catalog.recipes),
+        api_key_required=rt.settings.requires_api_key,
+    )
 
 
 @router.get(
@@ -51,115 +89,755 @@ async def get_health() -> HealthResponse:
         }
     },
 )
-async def stream_events() -> StreamingResponse:
+async def stream_events(once: bool = Query(default=False)) -> StreamingResponse:
+    rt = get_runtime()
+
     async def _gen() -> AsyncGenerator[str, None]:
-        payload = EventPayload(
-            event_type="heartbeat",
-            timestamp=datetime.now(timezone.utc).isoformat(),
-            snapshot_id=2,
-            save_hash="d3765babe7e7387ff84782f1c35184c9",
-            message="connected",
-        )
-        yield f"event: heartbeat\ndata: {payload.model_dump_json()}\n\n"
-        await asyncio.sleep(0.01)
+        queue = rt.subscribe_events()
+        try:
+            initial = EventPayload(
+                event_type="heartbeat",
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                snapshot_id=rt.active_snapshot_id,
+                save_hash=rt.active_save_hash or None,
+                message="connected",
+            )
+            yield f"event: heartbeat\ndata: {initial.model_dump_json()}\n\n"
+            if once:
+                return
+            while True:
+                try:
+                    ev = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    yield f"event: {ev.event_type}\ndata: {ev.model_dump_json()}\n\n"
+                except asyncio.TimeoutError:
+                    hb = EventPayload(
+                        event_type="heartbeat",
+                        timestamp=datetime.now(timezone.utc).isoformat(),
+                        snapshot_id=rt.active_snapshot_id,
+                        save_hash=rt.active_save_hash or None,
+                        message="keepalive",
+                    )
+                    yield f"event: heartbeat\ndata: {hb.model_dump_json()}\n\n"
+        finally:
+            rt.unsubscribe_events(queue)
 
     return StreamingResponse(_gen(), media_type="text/event-stream")
 
 
 @router.get("/snapshots", response_model=SnapshotListResponse)
 async def list_snapshots() -> SnapshotListResponse:
-    return SnapshotListResponse.model_validate(load_mock_bundle("world")["snapshots"])
+    rt = get_runtime()
+    rows = rt.db.list_snapshots(limit=100)
+    summaries = [
+        _dict_to_snapshot_summary(r, active_snapshot_id=rt.active_snapshot_id)
+        for r in rows
+    ]
+    return SnapshotListResponse(
+        active_snapshot_id=rt.active_snapshot_id,
+        snapshots=summaries,
+    )
 
 
-@router.post("/snapshots/rescan", response_model=RescanResponse)
+@router.post(
+    "/snapshots/rescan",
+    response_model=RescanResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def rescan_snapshots() -> RescanResponse:
+    rt = get_runtime()
+    if rt.watcher is None:
+        if rt.settings.save_dir is None or not rt.settings.save_dir.is_dir():
+            return RescanResponse(
+                status="unchanged",
+                snapshot_id=rt.active_snapshot_id,
+                save_hash=rt.active_save_hash or None,
+                filename=(
+                    rt.active_snapshot_meta["filename"] if rt.active_snapshot_meta else None
+                ),
+                message="SAVE_DIR is not configured or unavailable.",
+            )
+        await rt.startup()
+        return RescanResponse(
+            status="ingested" if rt.active_snapshot_id is not None else "unchanged",
+            snapshot_id=rt.active_snapshot_id,
+            save_hash=rt.active_save_hash or None,
+            filename=(
+                rt.active_snapshot_meta["filename"] if rt.active_snapshot_meta else None
+            ),
+            message="Watcher initialized and scanned SAVE_DIR.",
+        )
+
+    candidate = await rt.watcher.poll_once()
+    if candidate is None:
+        return RescanResponse(
+            status="unchanged",
+            snapshot_id=rt.active_snapshot_id,
+            save_hash=rt.active_save_hash or None,
+            filename=(
+                rt.active_snapshot_meta["filename"] if rt.active_snapshot_meta else None
+            ),
+            message="No newer save detected.",
+        )
     return RescanResponse(
-        status="unchanged",
-        snapshot_id=2,
-        save_hash="d3765babe7e7387ff84782f1c35184c9",
-        filename="latest.sav",
-        message="Mock rescan: active snapshot is up to date.",
+        status="ingested",
+        snapshot_id=rt.active_snapshot_id,
+        save_hash=candidate.save_hash,
+        filename=candidate.filename,
+        message=f"Ingested {candidate.filename}.",
     )
 
 
 @router.get("/world/map", response_model=WorldMapResponse)
 async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResponse:
-    data = json.loads(json.dumps(load_mock_bundle("world")["world_map"]))
-    if hide_legacy:
-        data["factories"] = [f for f in data["factories"] if not f.get("is_legacy")]
-    return WorldMapResponse.model_validate(data)
+    rt = get_runtime()
+    cal = rt.get_terrain_calibration()
+    if rt.world is None:
+        return WorldMapResponse(
+            snapshot_id=rt.active_snapshot_id or 0,
+            save_hash=rt.active_save_hash,
+            save_timestamp=(
+                str(rt.active_snapshot_meta["save_timestamp"])
+                if rt.active_snapshot_meta
+                else ""
+            ),
+            bounds_m=Bounds2D(min_x=-3250.0, min_y=-3750.0, max_x=4250.0, max_y=3750.0),
+            terrain_calibration=cal,
+        )
+
+    world = rt.world
+    xs: list[float] = []
+    ys: list[float] = []
+
+    def _track_pt(x: float, y: float) -> Vec2M:
+        xs.append(x)
+        ys.append(y)
+        return Vec2M(x=round(x, 2), y=round(y, 2))
+
+    # 1. Rail tracks & signals (prefer RailGraph if available, else domain_extract)
+    rg = rt.get_rail_graph()
+    trains_res = rt.get_trains()
+    map_tracks: list[MapRailTrack] = []
+    map_signals: list[MapRailSignal] = []
+
+    if rg is not None and hasattr(rg, "get_map_tracks"):
+        heatmap: dict[str, int] = {}
+        if trains_res is not None and hasattr(rg, "compute_corridor_heatmap"):
+            try:
+                heatmap = rg.compute_corridor_heatmap(trains_res.trains)
+            except Exception:
+                heatmap = {}
+        for trk in rg.get_map_tracks():
+            pts = [_track_pt(p["x"], p["y"]) for p in trk.get("points", [])]
+            tid = str(trk.get("actor_id", ""))
+            map_tracks.append(
+                MapRailTrack(
+                    actor_id=tid,
+                    points=pts,
+                    length_m=round(float(trk.get("length_m", 0.0)), 2),
+                    traffic_count=int(heatmap.get(tid, trk.get("traffic_count", 0))),
+                    has_signal_issue=bool(trk.get("has_signal_issue", False)),
+                )
+            )
+    else:
+        for trk in extract_rail_tracks(world):
+            pts: list[Vec2M] = []
+            for sp in trk.spline_data:
+                wx, wy, _wz = local_to_world_unreal(trk.pos_cm, trk.quat, sp.location)
+                mx, my = unreal_to_map_2d((wx, wy, 0.0))
+                pts.append(_track_pt(mx, my))
+            if not pts:
+                mx, my = unreal_to_map_2d(trk.pos_cm)
+                pts.append(_track_pt(mx, my))
+            map_tracks.append(
+                MapRailTrack(
+                    actor_id=trk.actor_id,
+                    points=pts,
+                    length_m=0.0,
+                    traffic_count=0,
+                    has_signal_issue=False,
+                )
+            )
+
+    if rg is not None and hasattr(rg, "get_map_signals"):
+        for sig in rg.get_map_signals():
+            pos = sig.get("pos_m", {"x": 0.0, "y": 0.0})
+            map_signals.append(
+                MapRailSignal(
+                    actor_id=str(sig.get("actor_id", "")),
+                    pos_m=_track_pt(float(pos["x"]), float(pos["y"])),
+                    heading_deg=float(sig.get("heading_deg", 0.0)),
+                    is_path_signal=bool(sig.get("is_path_signal", False)),
+                    is_bidirectional=bool(sig.get("is_bidirectional", False)),
+                    aspect=sig.get("aspect", "unknown"),
+                    inferred=bool(sig.get("inferred", True)),
+                )
+            )
+    else:
+        for sig in extract_rail_signals(world):
+            mx, my = unreal_to_map_2d(sig.pos_cm)
+            fwd = quat_rotate_vec(sig.quat, (1.0, 0.0, 0.0))
+            map_signals.append(
+                MapRailSignal(
+                    actor_id=sig.actor_id,
+                    pos_m=_track_pt(mx, my),
+                    heading_deg=round(heading_deg_from_xy(fwd[0], -fwd[1]), 1),
+                    is_path_signal=sig.is_path_signal,
+                    is_bidirectional=sig.is_bidirectional,
+                    aspect="unknown",
+                    inferred=True,
+                )
+            )
+
+    # 2. Stations & Active Trains
+    map_stations: list[MapTrainStation] = []
+    map_trains: list[MapActiveTrain] = []
+    if trains_res is not None and getattr(trains_res, "stations", None):
+        for st in trains_res.stations:
+            map_stations.append(
+                MapTrainStation(
+                    station_id=st.station_id,
+                    name=st.name,
+                    pos_m=_track_pt(st.pos_m.x, -st.pos_m.y),
+                    heading_deg=st.heading_deg,
+                    platform_count=len(st.platforms),
+                    is_docked=st.is_docked,
+                    direction_ambiguous=st.direction_ambiguous,
+                )
+            )
+        for tr in trains_res.trains:
+            next_st = (
+                tr.stops[tr.current_stop_index].station_name
+                if (tr.stops and 0 <= tr.current_stop_index < len(tr.stops))
+                else None
+            )
+            map_trains.append(
+                MapActiveTrain(
+                    train_id=tr.train_id,
+                    name=tr.name,
+                    pos_m=_track_pt(tr.pos_m.x, -tr.pos_m.y),
+                    heading_deg=0.0,
+                    consist=tr.consist,
+                    speed_m_s=0.0,
+                    is_derailed=tr.is_derailed,
+                    stalled_inferred=tr.stalled_inferred,
+                    is_docked=tr.is_docked,
+                    next_station_name=next_st,
+                    issue_count=tr.issue_count,
+                )
+            )
+    else:
+        raw_stations = extract_train_stations(world)
+        st_name_by_ident = {s.identifier_path: s.name for s in raw_stations}
+        for st in raw_stations:
+            mx, my = unreal_to_map_2d(st.pos_cm)
+            map_stations.append(
+                MapTrainStation(
+                    station_id=st.actor_id,
+                    name=st.name,
+                    pos_m=_track_pt(mx, my),
+                    heading_deg=round(st.heading_deg, 1),
+                    platform_count=len(st.platform_chain),
+                    is_docked=bool(st.docking_locomotive),
+                    direction_ambiguous=False,
+                )
+            )
+        for tr in extract_trains(world, include_inventories=False):
+            pos_cm = tr.vehicles[0].pos_cm if tr.vehicles else (0.0, 0.0, 0.0)
+            mx, my = unreal_to_map_2d(pos_cm)
+            next_st: str | None = None
+            if tr.timetable and tr.timetable.stops:
+                idx = min(tr.timetable.current_stop, len(tr.timetable.stops) - 1)
+                next_st = st_name_by_ident.get(tr.timetable.stops[idx].station_identifier_path)
+            map_trains.append(
+                MapActiveTrain(
+                    train_id=tr.actor_id,
+                    name=tr.name,
+                    pos_m=_track_pt(mx, my),
+                    heading_deg=0.0,
+                    consist=tr.consist,
+                    speed_m_s=round(abs(tr.velocity) / 100.0, 2),
+                    is_derailed=tr.is_derailed,
+                    stalled_inferred=False,
+                    is_docked=False,
+                    next_station_name=next_st,
+                    issue_count=1 if tr.is_derailed else 0,
+                )
+            )
+
+    # 3. Factory footprints
+    map_factories: list[MapFactoryFootprint] = []
+    factories_res = rt.get_factories(hide_legacy=hide_legacy)
+    if factories_res is not None:
+        details_by_id = {
+            f.factory_id: f for f in (getattr(factories_res, "factories", []) or [])
+        }
+        polygons_by_id = getattr(factories_res, "factory_polygons_m", {}) or {}
+        for summary in getattr(factories_res, "summaries", []) or []:
+            if hide_legacy and summary.is_legacy:
+                continue
+            cx = summary.centroid_m.x
+            cy = -summary.centroid_m.y
+            centroid = _track_pt(cx, cy)
+            # Prefer precomputed convex-hull polygon from factories.py when present
+            pre_poly = polygons_by_id.get(summary.factory_id)
+            if pre_poly:
+                poly = [
+                    Vec2M(x=round(p.x, 2), y=round(p.y, 2))
+                    if hasattr(p, "x")
+                    else Vec2M(x=round(float(p[0]), 2), y=round(float(p[1]), 2))
+                    for p in pre_poly
+                ]
+            else:
+                detail = details_by_id.get(summary.factory_id)
+                if detail is not None and getattr(detail, "machines", None):
+                    mxs = [m.pos_m.x for m in detail.machines]
+                    mys = [-m.pos_m.y for m in detail.machines]
+                    pad = 12.0
+                    min_x, max_x = min(mxs) - pad, max(mxs) + pad
+                    min_y, max_y = min(mys) - pad, max(mys) + pad
+                else:
+                    pad = 25.0
+                    min_x, max_x = cx - pad, cx + pad
+                    min_y, max_y = cy - pad, cy + pad
+                poly = [
+                    Vec2M(x=round(min_x, 2), y=round(min_y, 2)),
+                    Vec2M(x=round(max_x, 2), y=round(min_y, 2)),
+                    Vec2M(x=round(max_x, 2), y=round(max_y, 2)),
+                    Vec2M(x=round(min_x, 2), y=round(max_y, 2)),
+                ]
+            map_factories.append(
+                MapFactoryFootprint(
+                    factory_id=summary.factory_id,
+                    name=summary.name,
+                    centroid_m=centroid,
+                    polygon_m=poly,
+                    machine_count=summary.machine_count,
+                    active_machines=summary.active_machines,
+                    avg_efficiency=summary.avg_efficiency,
+                    health_status=summary.health_status,
+                    inferred_flags=summary.inferred_flags,
+                    is_legacy=summary.is_legacy,
+                    power_mw=summary.power_mw,
+                    primary_outputs=summary.outputs[:3],
+                    alert_count=summary.alert_count,
+                )
+            )
+
+    # 4. Power circuit centroids
+    power_res = rt.get_power()
+    map_circuits: list[MapPowerCircuitSummary] = []
+    for c in power_res.response.circuits:
+        cx, cy = power_res.circuit_centroids.get(c.circuit_id, (0.0, 0.0))
+        map_circuits.append(
+            MapPowerCircuitSummary(
+                circuit_id=c.circuit_id,
+                centroid_m=_track_pt(cx, -cy),
+                capacity_mw=c.capacity_mw,
+                consumption_mw=c.consumption_mw,
+                deficit_inferred=c.deficit_inferred,
+            )
+        )
+
+    # 5. Resource nodes
+    res_audit = rt.get_resources()
+    map_nodes = [
+        MapResourceNode(
+            actor_id=n.actor_id,
+            node_kind=n.node_kind,
+            pos_m=_track_pt(n.pos_m.x, -n.pos_m.y),
+            resource_class=n.resource_class,
+            resource_name=n.resource_name,
+            purity=n.purity,
+            is_tapped=n.is_tapped,
+            miner_class=n.miner_class,
+            extraction_rate_per_min=n.current_rate_per_min,
+        )
+        for n in res_audit.nodes
+    ]
+
+    bounds = (
+        Bounds2D(
+            min_x=round(min(xs), 2),
+            min_y=round(min(ys), 2),
+            max_x=round(max(xs), 2),
+            max_y=round(max(ys), 2),
+        )
+        if xs and ys
+        else Bounds2D(min_x=-3250.0, min_y=-3750.0, max_x=4250.0, max_y=3750.0)
+    )
+
+    return WorldMapResponse(
+        snapshot_id=rt.active_snapshot_id or 0,
+        save_hash=rt.active_save_hash,
+        save_timestamp=world.header.save_timestamp_iso,
+        bounds_m=bounds,
+        terrain_calibration=cal,
+        rail_tracks=map_tracks,
+        rail_signals=map_signals,
+        stations=map_stations,
+        trains=map_trains,
+        factories=map_factories,
+        power_circuits=map_circuits,
+        resource_nodes=map_nodes,
+    )
+
+
+def _build_app_settings() -> AppSettings:
+    rt = get_runtime()
+    poll = int(rt.db.get_setting("poll_interval_sec") or rt.settings.poll_interval_sec)
+    belt_cut = float(rt.db.get_setting("belt_cut_threshold_m") or 120.0)
+    hide_leg = rt.db.get_setting("hide_legacy_default")
+    hide_legacy_default = True if hide_leg is None else bool(hide_leg)
+    srv_url = rt.db.get_setting("server_api_url") or rt.settings.server_api_url
+    srv_fp = (
+        (rt.server_api.pinned_fingerprint if rt.server_api else None)
+        or rt.db.get_setting("server_tls_fingerprint")
+        or rt.settings.server_tls_fingerprint
+    )
+    return AppSettings(
+        save_dir=str(rt.settings.save_dir) if rt.settings.save_dir else "",
+        poll_interval_sec=poll,
+        belt_cut_threshold_m=belt_cut,
+        hide_legacy_default=hide_legacy_default,
+        server_api_url=str(srv_url) if srv_url else None,
+        server_tls_fingerprint=str(srv_fp) if srv_fp else None,
+        server_api_token_configured=rt.settings.resolve_server_api_token() is not None,
+        terrain_calibration=rt.get_terrain_calibration(),
+        docs_override_active=rt.catalog.override_active,
+        resource_lookup_count=len(rt.resource_node_lookup),
+        plan_loaded=rt.plan is not None,
+        plan_name=rt.plan.plan_name if rt.plan else None,
+    )
 
 
 @router.get("/settings", response_model=AppSettings)
-async def get_settings() -> AppSettings:
-    return AppSettings.model_validate(load_mock_bundle("world")["settings"])
+async def get_settings_endpoint() -> AppSettings:
+    return _build_app_settings()
 
 
-@router.put("/settings", response_model=AppSettings)
-async def update_settings(body: AppSettingsUpdate) -> AppSettings:
-    current = AppSettings.model_validate(load_mock_bundle("world")["settings"])
-    updated = current.model_copy(update=body.model_dump(exclude_none=True))
-    return updated
+@router.put(
+    "/settings",
+    response_model=AppSettings,
+    dependencies=[Depends(require_api_key)],
+)
+async def update_settings_endpoint(body: AppSettingsUpdate) -> AppSettings:
+    rt = get_runtime()
+    if body.poll_interval_sec is not None:
+        rt.db.set_setting("poll_interval_sec", body.poll_interval_sec)
+        if rt.watcher is not None:
+            rt.watcher.poll_interval_sec = float(body.poll_interval_sec)
+    if body.belt_cut_threshold_m is not None:
+        rt.db.set_setting("belt_cut_threshold_m", body.belt_cut_threshold_m)
+        rt.invalidate_analysis_cache()
+    if body.hide_legacy_default is not None:
+        rt.db.set_setting("hide_legacy_default", body.hide_legacy_default)
+    if body.server_api_url is not None:
+        rt.db.set_setting("server_api_url", body.server_api_url)
+        rt._rebuild_server_api()
+    if body.server_tls_fingerprint is not None:
+        rt.db.set_setting("server_tls_fingerprint", body.server_tls_fingerprint)
+        rt._rebuild_server_api()
+    if body.terrain_calibration is not None:
+        rt.set_terrain_calibration(body.terrain_calibration)
+    return _build_app_settings()
 
 
-@router.post("/settings/docs-json", response_model=CatalogUploadResponse)
+@router.post(
+    "/settings/docs-json",
+    response_model=CatalogUploadResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def upload_docs_json(file: UploadFile = File(...)) -> CatalogUploadResponse:
-    _ = file
+    rt = get_runtime()
+    raw = await file.read()
+    try:
+        updated = rt.catalog.reload_from_docs_bytes(
+            raw, custom_docs_path=rt.settings.custom_docs_path
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid Docs JSON upload: {exc}",
+        ) from exc
+    rt.catalog = updated
+    set_catalog(updated)
+    rt.invalidate_analysis_cache()
     return CatalogUploadResponse(
-        items_count=195,
-        recipes_count=872,
-        buildings_count=77,
-        saved_to="data/custom_docs.json",
+        items_count=len(updated.items),
+        recipes_count=len(updated.recipes),
+        buildings_count=len(updated.buildings),
+        saved_to=str(rt.settings.custom_docs_path),
     )
 
 
-@router.post("/settings/terrain-map", response_model=TerrainMapUploadResponse)
+@router.post(
+    "/settings/terrain-map",
+    response_model=TerrainMapUploadResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def upload_terrain_map(file: UploadFile = File(...)) -> TerrainMapUploadResponse:
-    _ = file
-    cal = TerrainCalibration(enabled=True, image_url="/api/settings/terrain-map/image")
+    rt = get_runtime()
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty terrain map image upload.")
+    rt.terrain_image_path.parent.mkdir(parents=True, exist_ok=True)
+    rt.terrain_image_path.write_bytes(raw)
+    current = rt.get_terrain_calibration()
+    cal = current.model_copy(
+        update={"enabled": True, "image_url": "/api/settings/terrain-map/image"}
+    )
+    rt.set_terrain_calibration(cal)
     return TerrainMapUploadResponse(image_url=cal.image_url or "", calibration=cal)
 
 
-@router.post("/settings/resource-lookup", response_model=ResourceLookupUploadResponse)
-async def upload_resource_lookup(file: UploadFile = File(...)) -> ResourceLookupUploadResponse:
-    _ = file
-    return ResourceLookupUploadResponse(entries_loaded=459)
+@router.get("/settings/terrain-map/image")
+async def get_terrain_map_image() -> FileResponse:
+    rt = get_runtime()
+    if not rt.terrain_image_path.is_file():
+        raise HTTPException(status_code=404, detail="No terrain map image uploaded.")
+    return FileResponse(str(rt.terrain_image_path))
 
 
-@router.post("/settings/plan-file", response_model=PlanUploadResponse)
-async def upload_plan_file(file: UploadFile = File(...)) -> PlanUploadResponse:
-    _ = file
-    return PlanUploadResponse(
-        plan_name="Phase 4 Modular Microfactories",
-        phase=4,
-        factories_count=1,
-        train_routes_count=1,
-        stations_count=1,
+@router.post(
+    "/settings/resource-lookup",
+    response_model=ResourceLookupUploadResponse,
+    dependencies=[Depends(require_api_key)],
+)
+async def upload_resource_lookup(
+    file: UploadFile = File(...),
+) -> ResourceLookupUploadResponse:
+    rt = get_runtime()
+    raw = await file.read()
+    try:
+        parsed = json.loads(raw.decode("utf-8-sig"))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid resource lookup JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=400, detail="Resource lookup must be a JSON object.")
+
+    rt.custom_resource_lookup_path.parent.mkdir(parents=True, exist_ok=True)
+    rt.custom_resource_lookup_path.write_text(
+        json.dumps(parsed, indent=2), encoding="utf-8"
     )
+    rt.resource_node_lookup = load_resource_node_lookup(
+        default_path=DEFAULT_RESOURCE_LOOKUP_PATH,
+        custom_path=rt.custom_resource_lookup_path,
+    )
+    rt.invalidate_analysis_cache()
+    entries = parsed.get("nodes", parsed)
+    return ResourceLookupUploadResponse(
+        entries_loaded=len(entries) if isinstance(entries, dict) else 0
+    )
+
+
+@router.post(
+    "/settings/plan-file",
+    response_model=PlanUploadResponse,
+    dependencies=[Depends(require_api_key)],
+)
+async def upload_plan_file(file: UploadFile = File(...)) -> PlanUploadResponse:
+    rt = get_runtime()
+    raw = await file.read()
+    try:
+        resolved = load_plan_bytes(raw, catalog=rt.catalog)
+    except PlanValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    rt.custom_plan_path.parent.mkdir(parents=True, exist_ok=True)
+    rt.custom_plan_path.write_bytes(raw)
+    rt.plan = resolved
+    rt.invalidate_analysis_cache()
+    return PlanUploadResponse(
+        plan_name=resolved.plan_name,
+        phase=resolved.phase,
+        factories_count=len(resolved.factories),
+        train_routes_count=len(resolved.train_routes),
+        stations_count=len(resolved.stations),
+        warnings=list(resolved.warnings),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Dedicated Server HTTPS API Routes (never auto-mutates, local-client gate)
+# ---------------------------------------------------------------------------
 
 
 @router.get("/server/state", response_model=ServerStateResponse)
 async def get_server_state() -> ServerStateResponse:
-    return ServerStateResponse.model_validate(load_mock_bundle("world")["server_state"])
+    rt = get_runtime()
+    if rt.server_api is None:
+        return ServerStateResponse(configured=False, reachable=False)
+
+    try:
+        raw_state = await rt.server_api.query_server_state()
+        game_state = raw_state.get("serverGameState", raw_state)
+        sessions_raw = await rt.server_api.enumerate_sessions()
+        sessions: list[ServerSessionInfo] = []
+        for sess in sessions_raw:
+            sname = str(sess.get("sessionName") or sess.get("session_name") or "")
+            for hdr in sess.get("saveHeaders") or sess.get("save_headers") or []:
+                sessions.append(
+                    ServerSessionInfo(
+                        session_name=sname,
+                        save_name=str(hdr.get("saveName") or hdr.get("save_name") or ""),
+                        save_date_time=hdr.get("saveDateTime") or hdr.get("save_date_time"),
+                        is_edited_save=bool(
+                            hdr.get("isEditedSave") or hdr.get("is_edited_save") or False
+                        ),
+                        play_duration_sec=int(
+                            hdr.get("playDurationSeconds")
+                            or hdr.get("play_duration_seconds")
+                            or 0
+                        ),
+                    )
+                )
+
+        return ServerStateResponse(
+            configured=True,
+            reachable=True,
+            server_name=game_state.get("serverName") or game_state.get("activeSessionName"),
+            active_session_name=game_state.get("activeSessionName"),
+            num_connected_players=int(game_state.get("numConnectedPlayers", 0)),
+            player_limit=int(game_state.get("playerLimit", 0)),
+            average_tick_rate=game_state.get("averageTickRate"),
+            is_game_running=bool(game_state.get("isGameRunning", False)),
+            is_game_paused=bool(game_state.get("isGamePaused", False)),
+            tls_fingerprint_pinned=rt.server_api.pinned_fingerprint is not None,
+            sessions=sessions,
+        )
+    except Exception as exc:
+        return ServerStateResponse(
+            configured=True,
+            reachable=False,
+            tls_fingerprint_pinned=rt.server_api.pinned_fingerprint is not None,
+            error=rt.settings.redact_text(str(exc)),
+        )
 
 
-@router.post("/server/save", response_model=ServerSaveResponse)
+@router.post(
+    "/server/save",
+    response_model=ServerSaveResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def trigger_server_save(body: ServerSaveRequest) -> ServerSaveResponse:
-    return ServerSaveResponse(
-        status="error",
-        save_name=body.save_name,
-        message="Dedicated Server API is not configured in mock mode.",
-    )
+    rt = get_runtime()
+    if not body.confirm_server_write:
+        raise HTTPException(
+            status_code=400,
+            detail="confirm_server_write must be true to trigger a Dedicated Server save.",
+        )
+    if rt.server_api is None:
+        return ServerSaveResponse(
+            status="error",
+            save_name=body.save_name,
+            message="Dedicated Server API is not configured.",
+        )
+    try:
+        await rt.server_api.save_game(body.save_name)
+        return ServerSaveResponse(
+            status="saved",
+            save_name=body.save_name,
+            message=f"Server saved game as {body.save_name!r}.",
+        )
+    except Exception as exc:
+        return ServerSaveResponse(
+            status="error",
+            save_name=body.save_name,
+            message=rt.settings.redact_text(str(exc)),
+        )
 
 
-@router.post("/server/upload", response_model=ServerUploadResponse)
+@router.post(
+    "/server/upload",
+    response_model=ServerUploadResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def upload_save_to_server(body: ServerUploadRequest) -> ServerUploadResponse:
+    """Upload a verified, locally tested export to the Dedicated Server with LoadSaveGame=false."""
+    rt = get_runtime()
+
+    # Gate 1: Explicit request confirmation
     if not body.confirm_local_client_tested:
         return ServerUploadResponse(
             status="blocked",
             message="Export must be verified offline in the local game client before upload.",
         )
+    if not body.confirm_server_write:
+        return ServerUploadResponse(
+            status="blocked",
+            message="confirm_server_write must be true before uploading to the Dedicated Server.",
+        )
+
+    # Gate 2: Audit DB record must exist, be verified, and be marked local_client_tested=True
+    export_rec = rt.db.get_export(body.export_id)
+    if export_rec is None:
+        raise HTTPException(status_code=404, detail=f"Export {body.export_id} not found.")
+    if not export_rec["verified"]:
+        return ServerUploadResponse(
+            status="blocked",
+            message="Export did not pass round-trip verification and cannot be uploaded.",
+        )
+    if not export_rec["local_client_tested"]:
+        return ServerUploadResponse(
+            status="blocked",
+            message=(
+                "Export has not been marked local_client_tested in the audit log. "
+                "Load the exported .sav offline in your local game client first, "
+                "then mark it tested."
+            ),
+        )
+
+    if rt.server_api is None:
+        return ServerUploadResponse(
+            status="blocked",
+            message="Dedicated Server API is not configured.",
+        )
+
+    out_path = Path(export_rec["output_path"])
+    if not out_path.is_file():
+        return ServerUploadResponse(
+            status="error",
+            message=f"Exported save file not found at {out_path}.",
+        )
+
+    save_bytes = out_path.read_bytes()
+
+    # Gate 3: EnumerateSessions collision check + hardcoded LoadSaveGame=False
+    try:
+        await rt.server_api.upload_save_game(
+            body.target_save_name,
+            save_bytes,
+            check_collision=True,
+        )
+    except SaveNameCollisionError as exc:
+        return ServerUploadResponse(
+            status="blocked",
+            collision_checked=True,
+            message=str(exc),
+        )
+    except DedicatedServerAPIError as exc:
+        return ServerUploadResponse(
+            status="error",
+            collision_checked=True,
+            message=rt.settings.redact_text(str(exc)),
+        )
+    except Exception as exc:
+        return ServerUploadResponse(
+            status="error",
+            collision_checked=True,
+            message=rt.settings.redact_text(str(exc)),
+        )
+
+    rt.db.mark_export_uploaded(body.export_id, body.target_save_name)
     return ServerUploadResponse(
-        status="blocked",
-        message="Dedicated Server API is not configured in mock mode.",
+        status="uploaded",
+        uploaded_as=body.target_save_name,
+        load_save_game=False,
+        collision_checked=True,
+        message=(
+            f"Uploaded {body.target_save_name!r} with LoadSaveGame=false. "
+            "Load it manually from the Server Manager when ready."
+        ),
     )

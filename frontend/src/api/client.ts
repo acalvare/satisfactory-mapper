@@ -1,0 +1,489 @@
+import { useEffect, useRef, useState } from 'react';
+import type { components } from '../types/api';
+
+// Re-export commonly used OpenAPI schema types for all frontend views
+export type Schemas = components['schemas'];
+export type HealthResponse = Schemas['HealthResponse'];
+export type SnapshotSummary = Schemas['SnapshotSummary'];
+export type SnapshotListResponse = Schemas['SnapshotListResponse'];
+export type RescanResponse = Schemas['RescanResponse'];
+export type WorldMapResponse = Schemas['WorldMapResponse'];
+export type MapRailTrack = Schemas['MapRailTrack'];
+export type MapRailSignal = Schemas['MapRailSignal'];
+export type MapTrainStation = Schemas['MapTrainStation'];
+export type MapActiveTrain = Schemas['MapActiveTrain'];
+export type MapFactoryFootprint = Schemas['MapFactoryFootprint'];
+export type MapPowerCircuitSummary = Schemas['MapPowerCircuitSummary'];
+export type MapResourceNode = Schemas['MapResourceNode'];
+export type TerrainCalibration = Schemas['TerrainCalibration'];
+export type AppSettings = Schemas['AppSettings'];
+export type AppSettingsUpdate = Schemas['AppSettingsUpdate'];
+export type ServerStateResponse = Schemas['ServerStateResponse'];
+export type ServerSaveRequest = Schemas['ServerSaveRequest'];
+export type ServerSaveResponse = Schemas['ServerSaveResponse'];
+export type ServerUploadRequest = Schemas['ServerUploadRequest'];
+export type ServerUploadResponse = Schemas['ServerUploadResponse'];
+export type FactorySummary = Schemas['FactorySummary'];
+export type FactoryListResponse = Schemas['FactoryListResponse'];
+export type FactoryDetail = Schemas['FactoryDetail'];
+export type FactoryOverrideRequest = Schemas['FactoryOverrideRequest'];
+export type FactoryOverrideResponse = Schemas['FactoryOverrideResponse'];
+export type FactoryLayout3D = Schemas['FactoryLayout3D'];
+export type FactoryFlow2D = Schemas['FactoryFlow2D'];
+export type MachineDetail = Schemas['MachineDetail'];
+export type ItemRate = Schemas['ItemRate'];
+export type TrainSummary = Schemas['TrainSummary'];
+export type TrainListResponse = Schemas['TrainListResponse'];
+export type TrainDetail = Schemas['TrainDetail'];
+export type StationDetail = Schemas['StationDetail'];
+export type StationListResponse = Schemas['StationListResponse'];
+export type OptimizeLoopRequest = Schemas['OptimizeLoopRequest'];
+export type OptimizeLoopResponse = Schemas['OptimizeLoopResponse'];
+export type PatchPreviewRequest = Schemas['PatchPreviewRequest'];
+export type PatchPreviewResponse = Schemas['PatchPreviewResponse'];
+export type PatchExportRequest = Schemas['PatchExportRequest'];
+export type PatchExportResponse = Schemas['PatchExportResponse'];
+export type ExportAuditListResponse = Schemas['ExportAuditListResponse'];
+export type ExportAuditRecord = Schemas['ExportAuditRecord'];
+export type MarkTestedRequest = Schemas['MarkTestedRequest'];
+export type BalanceSheetResponse = Schemas['BalanceSheetResponse'];
+export type ItemBalanceRow = Schemas['ItemBalanceRow'];
+export type ItemLocationsResponse = Schemas['ItemLocationsResponse'];
+export type PowerGridResponse = Schemas['PowerGridResponse'];
+export type RailDiagnosticsResponse = Schemas['RailDiagnosticsResponse'];
+export type MacroGraphResponse = Schemas['MacroGraphResponse'];
+export type HistoryTrendsResponse = Schemas['HistoryTrendsResponse'];
+export type HistoryDiffResponse = Schemas['HistoryDiffResponse'];
+export type ResourcesAuditResponse = Schemas['ResourcesAuditResponse'];
+export type AlertItem = Schemas['AlertItem'];
+export type AlertListResponse = Schemas['AlertListResponse'];
+export type AlertMuteRequest = Schemas['AlertMuteRequest'];
+export type AlertMuteResponse = Schemas['AlertMuteResponse'];
+export type PlanCompareResponse = Schemas['PlanCompareResponse'];
+export type EventPayload = Schemas['EventPayload'];
+export type CatalogUploadResponse = Schemas['CatalogUploadResponse'];
+export type TerrainMapUploadResponse = Schemas['TerrainMapUploadResponse'];
+export type ResourceLookupUploadResponse = Schemas['ResourceLookupUploadResponse'];
+export type PlanUploadResponse = Schemas['PlanUploadResponse'];
+export type Vec2M = Schemas['Vec2M'];
+export type Vec3M = Schemas['Vec3M'];
+
+const API_KEY_STORAGE_KEY = 'satisfactory_mapper_api_key';
+
+export function getStoredApiKey(): string {
+  try {
+    return window.localStorage.getItem(API_KEY_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setStoredApiKey(key: string): void {
+  try {
+    const trimmed = key.trim();
+    if (trimmed.length === 0) {
+      window.localStorage.removeItem(API_KEY_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(API_KEY_STORAGE_KEY, trimmed);
+    }
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export class ApiError extends Error {
+  status: number;
+  detail: string;
+  body: unknown;
+
+  constructor(status: number, detail: string, body?: unknown) {
+    super(detail || `Request failed with status ${status}`);
+    this.name = 'ApiError';
+    this.status = status;
+    this.detail = detail;
+    this.body = body;
+  }
+}
+
+function buildQuery(params?: Record<string, string | number | boolean | undefined | null>): string {
+  if (!params) return '';
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null) {
+      search.set(key, String(value));
+    }
+  }
+  const qs = search.toString();
+  return qs ? `?${qs}` : '';
+}
+
+interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  body?: unknown;
+  formData?: FormData;
+  signal?: AbortSignal;
+}
+
+async function requestJson<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  const { method = 'GET', body, formData, signal } = opts;
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+
+  const apiKey = getStoredApiKey();
+  if (apiKey) {
+    headers['X-API-Key'] = apiKey;
+  }
+
+  let fetchBody: BodyInit | undefined;
+  if (formData) {
+    fetchBody = formData;
+  } else if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    fetchBody = JSON.stringify(body);
+  }
+
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: fetchBody,
+    signal,
+  });
+
+  const text = await res.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    if (parsed && typeof parsed === 'object' && 'detail' in parsed) {
+      const rawDetail = (parsed as { detail: unknown }).detail;
+      if (typeof rawDetail === 'string') {
+        detail = rawDetail;
+      } else if (Array.isArray(rawDetail)) {
+        detail = rawDetail
+          .map((item) => {
+            if (item && typeof item === 'object' && 'msg' in item) {
+              return String((item as { msg: unknown }).msg);
+            }
+            return JSON.stringify(item);
+          })
+          .join('; ');
+      }
+    } else if (typeof parsed === 'string' && parsed.trim().length > 0) {
+      detail = parsed.trim();
+    }
+    throw new ApiError(res.status, detail, parsed);
+  }
+
+  return parsed as T;
+}
+
+function makeFileFormData(file: File): FormData {
+  const fd = new FormData();
+  fd.append('file', file);
+  return fd;
+}
+
+export const api = {
+  // World, Health, Snapshots & Settings
+  getHealth: (signal?: AbortSignal) =>
+    requestJson<HealthResponse>('/api/health', { signal }),
+
+  listSnapshots: (signal?: AbortSignal) =>
+    requestJson<SnapshotListResponse>('/api/snapshots', { signal }),
+
+  rescanSnapshots: (signal?: AbortSignal) =>
+    requestJson<RescanResponse>('/api/snapshots/rescan', { method: 'POST', signal }),
+
+  getWorldMap: (params?: { hide_legacy?: boolean }, signal?: AbortSignal) =>
+    requestJson<WorldMapResponse>(`/api/world/map${buildQuery(params)}`, { signal }),
+
+  getSettings: (signal?: AbortSignal) =>
+    requestJson<AppSettings>('/api/settings', { signal }),
+
+  updateSettings: (body: AppSettingsUpdate, signal?: AbortSignal) =>
+    requestJson<AppSettings>('/api/settings', { method: 'PUT', body, signal }),
+
+  uploadDocsJson: (file: File, signal?: AbortSignal) =>
+    requestJson<CatalogUploadResponse>('/api/settings/docs-json', {
+      method: 'POST',
+      formData: makeFileFormData(file),
+      signal,
+    }),
+
+  uploadTerrainMap: (file: File, signal?: AbortSignal) =>
+    requestJson<TerrainMapUploadResponse>('/api/settings/terrain-map', {
+      method: 'POST',
+      formData: makeFileFormData(file),
+      signal,
+    }),
+
+  uploadResourceLookup: (file: File, signal?: AbortSignal) =>
+    requestJson<ResourceLookupUploadResponse>('/api/settings/resource-lookup', {
+      method: 'POST',
+      formData: makeFileFormData(file),
+      signal,
+    }),
+
+  uploadPlanFile: (file: File, signal?: AbortSignal) =>
+    requestJson<PlanUploadResponse>('/api/settings/plan-file', {
+      method: 'POST',
+      formData: makeFileFormData(file),
+      signal,
+    }),
+
+  getServerState: (signal?: AbortSignal) =>
+    requestJson<ServerStateResponse>('/api/server/state', { signal }),
+
+  triggerServerSave: (body: ServerSaveRequest, signal?: AbortSignal) =>
+    requestJson<ServerSaveResponse>('/api/server/save', { method: 'POST', body, signal }),
+
+  uploadSaveToServer: (body: ServerUploadRequest, signal?: AbortSignal) =>
+    requestJson<ServerUploadResponse>('/api/server/upload', { method: 'POST', body, signal }),
+
+  // Factories & 3D
+  listFactories: (params?: { hide_legacy?: boolean }, signal?: AbortSignal) =>
+    requestJson<FactoryListResponse>(`/api/factories${buildQuery(params)}`, { signal }),
+
+  getFactoryDetail: (factoryId: string, signal?: AbortSignal) =>
+    requestJson<FactoryDetail>(`/api/factories/${encodeURIComponent(factoryId)}`, { signal }),
+
+  patchFactoryOverride: (
+    factoryId: string,
+    body: FactoryOverrideRequest,
+    signal?: AbortSignal,
+  ) =>
+    requestJson<FactoryOverrideResponse>(
+      `/api/factories/${encodeURIComponent(factoryId)}/override`,
+      { method: 'PATCH', body, signal },
+    ),
+
+  getFactoryLayout3D: (factoryId: string, signal?: AbortSignal) =>
+    requestJson<FactoryLayout3D>(
+      `/api/factories/${encodeURIComponent(factoryId)}/layout3d`,
+      { signal },
+    ),
+
+  getFactoryFlow2D: (factoryId: string, signal?: AbortSignal) =>
+    requestJson<FactoryFlow2D>(
+      `/api/factories/${encodeURIComponent(factoryId)}/flow2d`,
+      { signal },
+    ),
+
+  // Trains, Stations & Surgical Patcher
+  listTrains: (signal?: AbortSignal) =>
+    requestJson<TrainListResponse>('/api/trains', { signal }),
+
+  getTrainDetail: (trainId: string, signal?: AbortSignal) =>
+    requestJson<TrainDetail>(`/api/trains/${encodeURIComponent(trainId)}`, { signal }),
+
+  listStations: (signal?: AbortSignal) =>
+    requestJson<StationListResponse>('/api/stations', { signal }),
+
+  optimizeTrainLoop: (
+    trainId: string,
+    body: OptimizeLoopRequest,
+    signal?: AbortSignal,
+  ) =>
+    requestJson<OptimizeLoopResponse>(
+      `/api/trains/${encodeURIComponent(trainId)}/optimize-loop`,
+      { method: 'POST', body, signal },
+    ),
+
+  previewPatch: (body: PatchPreviewRequest, signal?: AbortSignal) =>
+    requestJson<PatchPreviewResponse>('/api/patch/preview', { method: 'POST', body, signal }),
+
+  exportPatch: (body: PatchExportRequest, signal?: AbortSignal) =>
+    requestJson<PatchExportResponse>('/api/patch/export', { method: 'POST', body, signal }),
+
+  listPatchExports: (signal?: AbortSignal) =>
+    requestJson<ExportAuditListResponse>('/api/patch/exports', { signal }),
+
+  markExportTested: (exportId: number, body: MarkTestedRequest, signal?: AbortSignal) =>
+    requestJson<ExportAuditRecord>(
+      `/api/patch/exports/${encodeURIComponent(String(exportId))}/mark-tested`,
+      { method: 'POST', body, signal },
+    ),
+
+  // Observability Suite
+  getBalanceSheet: (params?: { hide_legacy?: boolean }, signal?: AbortSignal) =>
+    requestJson<BalanceSheetResponse>(`/api/balance${buildQuery(params)}`, { signal }),
+
+  getItemLocations: (itemClass: string, signal?: AbortSignal) =>
+    requestJson<ItemLocationsResponse>(
+      `/api/balance/${encodeURIComponent(itemClass)}/locations`,
+      { signal },
+    ),
+
+  getPowerGrid: (signal?: AbortSignal) =>
+    requestJson<PowerGridResponse>('/api/power', { signal }),
+
+  getRailDiagnostics: (signal?: AbortSignal) =>
+    requestJson<RailDiagnosticsResponse>('/api/rails/diagnostics', { signal }),
+
+  getMacroGraph: (params?: { hide_legacy?: boolean }, signal?: AbortSignal) =>
+    requestJson<MacroGraphResponse>(`/api/macro-graph${buildQuery(params)}`, { signal }),
+
+  getHistoryTrends: (signal?: AbortSignal) =>
+    requestJson<HistoryTrendsResponse>('/api/history/trends', { signal }),
+
+  getHistoryDiff: (params?: { from_id?: number; to_id?: number }, signal?: AbortSignal) =>
+    requestJson<HistoryDiffResponse>(`/api/history/diff${buildQuery(params)}`, { signal }),
+
+  getResourcesAudit: (signal?: AbortSignal) =>
+    requestJson<ResourcesAuditResponse>('/api/resources', { signal }),
+
+  getAlerts: (
+    params?: { hide_legacy?: boolean; include_muted?: boolean },
+    signal?: AbortSignal,
+  ) => requestJson<AlertListResponse>(`/api/alerts${buildQuery(params)}`, { signal }),
+
+  muteAlert: (fingerprint: string, body: AlertMuteRequest, signal?: AbortSignal) =>
+    requestJson<AlertMuteResponse>(
+      `/api/alerts/${encodeURIComponent(fingerprint)}/mute`,
+      { method: 'POST', body, signal },
+    ),
+
+  getPlanCompare: (signal?: AbortSignal) =>
+    requestJson<PlanCompareResponse>('/api/plan/compare', { signal }),
+};
+
+export type SseConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
+
+export interface UseEventStreamOptions {
+  enabled?: boolean;
+  url?: string;
+  onEvent?: (event: EventPayload) => void;
+}
+
+export interface UseEventStreamResult {
+  status: SseConnectionStatus;
+  lastEvent: EventPayload | null;
+  lastEventAt: number | null;
+  reconnectAttempt: number;
+}
+
+const KNOWN_SSE_EVENT_NAMES: ReadonlyArray<EventPayload['event_type']> = [
+  'snapshot_ingested',
+  'alert_updated',
+  'export_verified',
+  'watcher_error',
+  'heartbeat',
+];
+
+export function useEventStream(options: UseEventStreamOptions = {}): UseEventStreamResult {
+  const { enabled = true, url = '/api/events', onEvent } = options;
+  const [status, setStatus] = useState<SseConnectionStatus>(
+    enabled ? 'connecting' : 'disconnected',
+  );
+  const [lastEvent, setLastEvent] = useState<EventPayload | null>(null);
+  const [lastEventAt, setLastEventAt] = useState<number | null>(null);
+  const [reconnectAttempt, setReconnectAttempt] = useState<number>(0);
+
+  const onEventRef = useRef(onEvent);
+  onEventRef.current = onEvent;
+
+  useEffect(() => {
+    if (!enabled) {
+      setStatus('disconnected');
+      return;
+    }
+
+    let disposed = false;
+    let source: EventSource | null = null;
+    let retryTimer: number | null = null;
+    let attempt = 0;
+
+    const handleFrame = (raw: string) => {
+      if (!raw) return;
+      try {
+        const payload = JSON.parse(raw) as EventPayload;
+        const now = Date.now();
+        setLastEvent(payload);
+        setLastEventAt(now);
+        onEventRef.current?.(payload);
+      } catch {
+        // Ignore malformed or keep-alive frames
+      }
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
+
+      try {
+        source = new EventSource(url);
+      } catch {
+        scheduleReconnect();
+        return;
+      }
+
+      source.onopen = () => {
+        if (disposed) return;
+        attempt = 0;
+        setReconnectAttempt(0);
+        setStatus('connected');
+      };
+
+      source.onmessage = (evt: MessageEvent<string>) => {
+        if (disposed) return;
+        handleFrame(evt.data);
+      };
+
+      for (const eventName of KNOWN_SSE_EVENT_NAMES) {
+        source.addEventListener(eventName, (evt) => {
+          if (disposed) return;
+          const messageEvent = evt as MessageEvent<string>;
+          handleFrame(messageEvent.data);
+        });
+      }
+
+      source.onerror = () => {
+        if (disposed) return;
+        if (source) {
+          source.close();
+          source = null;
+        }
+        scheduleReconnect();
+      };
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed) return;
+      attempt += 1;
+      setReconnectAttempt(attempt);
+      setStatus('reconnecting');
+      const delayMs = Math.min(1000 * Math.pow(2, Math.min(attempt - 1, 4)), 15000);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        connect();
+      }, delayMs);
+    };
+
+    connect();
+
+    return () => {
+      disposed = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+      }
+      if (source) {
+        source.close();
+      }
+    };
+  }, [enabled, url]);
+
+  return {
+    status,
+    lastEvent,
+    lastEventAt,
+    reconnectAttempt,
+  };
+}

@@ -1,0 +1,122 @@
+# Satisfactory Mapper
+
+Self-hosted save analyzer, spatial world map, 3D factory viewer, rail loop optimizer, and surgical `.sav` patcher for **Satisfactory 1.2.6 (Build 588266)**.
+
+## Features Overview
+
+- **Read-only `.sav` Parser & Watcher**: Parses UE5.3 / Satisfactory 1.2.6 saves (headers, compressed chunks, actors, properties, and components) from a read-only save directory, tracks snapshots in SQLite (`DATA_DIR/mapper.db`), and broadcasts live updates over Server-Sent Events (`/api/events`).
+- **Interactive 2D World Map**: Visualizes factories, rail tracks, block/path signals, stations, active trains, power circuits, resource nodes, and optional calibrated terrain map overlays, with a `hide_legacy` toggle.
+- **Factories & 3D Explorer**: Clusters buildings into factories, supports manual factory override annotations, renders an interactive Three.js 3D layout (`/api/factories/{id}/layout3d`), and provides a 2D item flow view (`/api/factories/{id}/flow2d`).
+- **Rail Graph & Train Optimizer**: Extracts the full rail network, analyzes trains and stations, diagnoses signal/track issues (`/api/rails/diagnostics`), and simulates loop throughput (`cyclic` and `car_simulated` modes via `/api/trains/{id}/optimize-loop`).
+- **Surgical `.sav` Patcher**: Previews and exports verified save modifications (`set_timetable`, `clone_timetable`, `flip_platform_mode`, `rename_train`, `rename_station`, `set_self_driving`) with strict safety guards and audit logging.
+- **Observability Suite**: Global item balance sheet and per-item locations, power grid telemetry per circuit, macro supply graph, snapshot history trends and diffs, world resource node utilization audit, and mutable operational alerts.
+- **Phase 4 Plan Comparison**: Validates external factory and rail plans against `schemas/factory-plan.v1.schema.json` and compares planned targets against live save telemetry (`/api/plan/compare`).
+
+## Native Linux Quickstart
+
+Prerequisites: Python 3.12+ and Node.js 20+.
+
+1. **Set up the backend virtual environment**:
+   ```bash
+   python3.12 -m venv backend/.venv
+   backend/.venv/bin/pip install -e "backend[dev]"
+   ```
+
+2. **Install frontend dependencies**:
+   ```bash
+   cd frontend && npm ci && cd ..
+   ```
+
+3. **Run the development stack** (FastAPI on `127.0.0.1:8000`, Vite on `127.0.0.1:5173`):
+   ```bash
+   # Optional: point SAVE_DIR at a local folder of .sav copies (never live server mounts)
+   export SAVE_DIR="$PWD/data/test-saves"
+   export DATA_DIR="$PWD/data"
+   ./scripts/dev.sh
+   ```
+   Open `http://127.0.0.1:5173` in your browser. When `BIND_HOST` is loopback (`127.0.0.1`, `localhost`, `::1`) and `MAPPER_API_KEY` is unset, local mutating requests do not require an API key.
+
+4. **Regenerate TypeScript API types & run checks**:
+   ```bash
+   ./scripts/gen_types.sh
+   cd frontend && npx tsc --noEmit && npm run build && cd ..
+   PYTHONPATH="$PWD/backend" backend/.venv/bin/python -m pytest -v backend/tests/
+   ```
+
+## Docker / Unraid Deployment
+
+The multi-stage [`Dockerfile`](Dockerfile) builds the React/Vite SPA and runs FastAPI under a non-root `mapper` (UID/GID 1000) user with a built-in `HEALTHCHECK` probing `/api/health`.
+
+### Recommended Volume Mounts
+
+Use [`docker-compose.yml`](docker-compose.yml) or map the same volumes in Unraid:
+
+- **`/saves:ro`** (`HOST_SAVE_DIR:/saves:ro`): Hard OS-level read-only mount pointing to your Dedicated Server save folder. The container can never overwrite live saves on disk.
+- **`/data:rw`** (`HOST_DATA_DIR:/data:rw`): Writable persistence directory for SQLite (`mapper.db`), parse caches, custom uploaded `Docs.json`/plans/terrain overlays, and verified `.sav` exports (`data/exports/`).
+
+### Authentication & Dedicated Server API Configuration
+
+| Environment Variable | Required | Description |
+| --- | --- | --- |
+| `SAVE_DIR` | Yes | Save directory inside container (`/saves`). |
+| `DATA_DIR` | Yes | Writable app data directory (`/data`). |
+| `BIND_HOST` / `BIND_PORT` | No | Defaults to `0.0.0.0` / `8000` in Docker (`127.0.0.1` in `dev.sh`). |
+| `POLL_INTERVAL_SEC` | No | Save directory polling interval in seconds (default `15`). |
+| `MAPPER_API_KEY` | **Yes on LAN / `0.0.0.0`** | Required for all mutating API endpoints whenever `BIND_HOST` is non-loopback or when set. Clients send `Authorization: Bearer <key>` or `X-API-Key: <key>`. |
+| `SERVER_API_URL` | Optional | Dedicated Server HTTPS endpoint (e.g., `https://192.168.1.50:7777`). Must use `https://`. |
+| `SERVER_API_TOKEN` | Optional | Vanilla Dedicated Server application token generated via `server.GenerateAPIToken` (never admin passwords). Redacted from logs and reprs. |
+| `SERVER_API_TOKEN_FILE` | Optional | Path to a mounted secret file containing the Dedicated Server application token (preferred over plaintext env vars when using Docker/Unraid secrets). |
+| `SERVER_TLS_FINGERPRINT` | Optional | Expected SHA-256 hex fingerprint of the Dedicated Server's self-signed TLS certificate. If omitted, the client performs Trust-On-First-Use (TOFU) SHA-256 pinning on first connection and rejects mismatches; global TLS verification bypass (`verify=False`) is never used. |
+| `SERVER_UDP_PORT` | No | UDP Lightweight Query port (default `7777`). |
+| `PLAN_PATH` | Optional | Path to a `factory-plan.v1.json` file loaded at startup. |
+
+Start with Docker Compose:
+
+```bash
+export HOST_SAVE_DIR=/path/to/server/saves
+export HOST_DATA_DIR=/path/to/mapper/data
+export MAPPER_API_KEY="replace-with-strong-random-key"
+docker compose up -d --build
+```
+
+## Surgical `.sav` Export Safety Workflow
+
+All save patching is strictly non-destructive and follows a multi-gate verification workflow:
+
+1. **Preview & Safety Guards (`POST /api/patch/preview`)**:
+   - Validates timetable stop limits (`MAX_STOPS = 100`), station references against `FGRailroadSubsystem`, and item filter descriptors.
+   - Blocks edits affecting currently docked trains (`mDockingLocomotive`) or docked platforms (`mHasDockedActor` / `mIsLoadUnloading`) unless explicitly overridden.
+   - Blocks `flip_platform_mode` on liquid freight platforms (`Build_TrainDockingStationLiquid_C`).
+   - Flags `snapshot_drifted` if a newer save snapshot was ingested after the preview's base snapshot.
+
+2. **Header Hash Policy (Option A: Unmodified `SaveDataHash` / `IsEditedSave` Notice)**:
+   - Patched exports update `SaveName` to the requested output name and intentionally leave the header `SaveDataHash` unmodified (Option A).
+   - Because the file contents differ from the original hash, Satisfactory may display an edited-save notice (`IsEditedSave`) in the load menu. This is expected and safe; the save loads normally in Satisfactory 1.2.6.
+
+3. **Zero-Edit & Round-Trip Verification (`POST /api/patch/export`)**:
+   - Every export creates a timestamped directory under `DATA_DIR/exports/` containing `original_backup.sav`, `patched_<timestamp>.sav`, and `diff_manifest.json`.
+   - Before an export is accepted, the patcher performs mandatory automated verification: independent `SaveWorld.from_file` re-parsing of the written `.sav`, SHA-256 verification that every untouched object payload is byte-identical to the source, and semantic assertions on every patched property. Zero-edit round-trip fidelity is also covered in the automated test suite (`backend/tests/test_patcher_roundtrip.py`).
+   - If any verification check fails, the candidate patched file is immediately deleted and the export is rejected.
+
+4. **Mandatory Offline Local Windows Client Load Gate**:
+   - Never upload a patched save directly to a live server without testing it locally first.
+   - Copy `patched_<timestamp>.sav` to your local Windows Satisfactory save directory, launch the local game client offline, load the save, and confirm trains, timetables, and stations behave as expected.
+   - Record the verification in the audit log via `POST /api/patch/exports/{export_id}/mark-tested` (`{"tested": true, "notes": "..."}`).
+
+5. **Safe Dedicated Server Upload (`LoadSaveGame=false`)**:
+   - `POST /api/server/upload` enforces three server-side gates:
+     1. Explicit request flags `confirm_local_client_tested=true` and `confirm_server_write=true`.
+     2. Audit database confirmation that the export passed round-trip verification (`verified=true`) and was marked `local_client_tested=true`.
+     3. Live `EnumerateSessions` collision check rejecting any target save name that already exists on the server.
+   - The multipart `UploadSaveGame` request **hardcodes `LoadSaveGame=false`**, so the Dedicated Server stores the new save file without restarting or switching the running session. Load the new save manually from the in-game Server Manager when ready.
+
+## Phase 4 Plan Integration
+
+Satisfactory Mapper validates structured factory and rail plans against [`schemas/factory-plan.v1.schema.json`](schemas/factory-plan.v1.schema.json) (JSON Schema Draft 2020-12):
+
+- **Top-level fields**: `schema_version` (`"1.0"`), `plan_name`, `factories` (required), plus optional `game_build` (default `588266`), `phase`, `tolerance_pct` (default `5.0`), `global_targets`, `stations`, `train_routes`, `generated_at`, and `notes`.
+- **Catalog Resolution**: Every item, recipe, and building field accepts either an official Satisfactory 1.2.6 `ClassName` (e.g., `Desc_IronPlate_C`) or an exact display name (e.g., `Iron Plate`), resolved strictly through the embedded 1.2.6 catalog (`catalog_1_2.json`). Ambiguous or unknown names fail validation loudly.
+- **Filter Specs**: Train route stop filters support `[]` (none / `FGNoneDescriptor`), `"*"` (all items), or an explicit list of item names/ClassNames.
+- **Loading & Comparing**:
+  - Mount a plan file and set `PLAN_PATH=/data/my-plan.json`, or upload one at runtime via `POST /api/plan/upload`.
+  - Query `GET /api/plan/compare` (or view the Plan Comparison panel in the UI) to compare actual factory production rates, global item net balances, stations, and train routes against the plan within `tolerance_pct`.

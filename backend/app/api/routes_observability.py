@@ -1,21 +1,21 @@
-"""Observability suite routes: balance, power, rails, macro-graph, history, resources, alerts, plan.
-
-Wave 0 stub returning realistic mock fixtures; replaced by analysis-observability in Wave 2.
-"""
+"""Observability suite routes: balance, power, rails, macro-graph, history, resources, alerts, plan."""
 
 from __future__ import annotations
 
-import json
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
-from app.api._mock_loader import load_mock_bundle
+from app.analysis.balance import get_item_locations as resolve_item_locations
+from app.analysis.diff import compute_history_diff, get_history_trends
+from app.infra.auth import require_api_key
+from app.runtime import get_runtime
 from app.schemas import (
     AlertListResponse,
     AlertMuteRequest,
     AlertMuteResponse,
     BalanceSheetResponse,
+    EventPayload,
     HistoryDiffResponse,
     HistoryTrendsResponse,
     ItemLocationsResponse,
@@ -24,6 +24,7 @@ from app.schemas import (
     PowerGridResponse,
     RailDiagnosticsResponse,
     ResourcesAuditResponse,
+    SnapshotSummary,
 )
 
 router = APIRouter(prefix="/api", tags=["observability"])
@@ -31,60 +32,99 @@ router = APIRouter(prefix="/api", tags=["observability"])
 
 @router.get("/balance", response_model=BalanceSheetResponse)
 async def get_balance_sheet(hide_legacy: bool = Query(default=True)) -> BalanceSheetResponse:
-    data = json.loads(json.dumps(load_mock_bundle("observability")["balance"]))
-    data["hide_legacy"] = hide_legacy
-    return BalanceSheetResponse.model_validate(data)
+    rt = get_runtime()
+    return rt.get_balance(hide_legacy=hide_legacy).response
 
 
 @router.get("/balance/{item_class}/locations", response_model=ItemLocationsResponse)
-async def get_item_locations(item_class: str) -> ItemLocationsResponse:
-    data = json.loads(json.dumps(load_mock_bundle("observability")["item_locations"]))
-    data["item_class"] = item_class
-    return ItemLocationsResponse.model_validate(data)
+async def get_item_locations(
+    item_class: str, hide_legacy: bool = Query(default=False)
+) -> ItemLocationsResponse:
+    rt = get_runtime()
+    bal = rt.get_balance(hide_legacy=hide_legacy)
+    return resolve_item_locations(
+        bal,
+        item_class,
+        rt.catalog,
+        snapshot_id=rt.active_snapshot_id or 0,
+    )
 
 
 @router.get("/power", response_model=PowerGridResponse)
 async def get_power_grid() -> PowerGridResponse:
-    return PowerGridResponse.model_validate(load_mock_bundle("observability")["power"])
+    rt = get_runtime()
+    return rt.get_power().response
 
 
 @router.get("/rails/diagnostics", response_model=RailDiagnosticsResponse)
 async def get_rail_diagnostics() -> RailDiagnosticsResponse:
-    return RailDiagnosticsResponse.model_validate(
-        load_mock_bundle("observability")["rails_diagnostics"]
-    )
+    rt = get_runtime()
+    return rt.get_rail_diagnostics()
 
 
 @router.get("/macro-graph", response_model=MacroGraphResponse)
 async def get_macro_graph(hide_legacy: bool = Query(default=True)) -> MacroGraphResponse:
-    data = json.loads(json.dumps(load_mock_bundle("observability")["macro_graph"]))
-    data["hide_legacy"] = hide_legacy
-    if hide_legacy:
-        data["nodes"] = [n for n in data["nodes"] if not n.get("is_legacy")]
-    return MacroGraphResponse.model_validate(data)
+    rt = get_runtime()
+    return rt.get_macro_graph(hide_legacy=hide_legacy)
 
 
 @router.get("/history/trends", response_model=HistoryTrendsResponse)
-async def get_history_trends() -> HistoryTrendsResponse:
-    return HistoryTrendsResponse.model_validate(
-        load_mock_bundle("observability")["history_trends"]
-    )
+async def get_history_trends_endpoint(
+    limit: int = Query(default=100, ge=1, le=500),
+) -> HistoryTrendsResponse:
+    rt = get_runtime()
+    return get_history_trends(rt.db, limit=limit)
 
 
 @router.get("/history/diff", response_model=HistoryDiffResponse)
-async def get_history_diff(
-    from_id: int = Query(default=1),
-    to_id: int = Query(default=2),
+async def get_history_diff_endpoint(
+    from_id: int = Query(...),
+    to_id: int = Query(...),
 ) -> HistoryDiffResponse:
-    data = json.loads(json.dumps(load_mock_bundle("observability")["history_diff"]))
-    data["from_snapshot"]["id"] = from_id
-    data["to_snapshot"]["id"] = to_id
-    return HistoryDiffResponse.model_validate(data)
+    rt = get_runtime()
+    snapshots = rt.db.list_snapshots(limit=1)
+    if not snapshots:
+        now = datetime.now(timezone.utc).isoformat()
+        empty_from = SnapshotSummary(
+            id=from_id,
+            filename="",
+            save_hash="",
+            save_timestamp=now,
+            ingested_at=now,
+            build_version=0,
+            play_duration_sec=0,
+        )
+        empty_to = SnapshotSummary(
+            id=to_id,
+            filename="",
+            save_hash="",
+            save_timestamp=now,
+            ingested_at=now,
+            build_version=0,
+            play_duration_sec=0,
+        )
+        return HistoryDiffResponse(
+            from_snapshot=empty_from,
+            to_snapshot=empty_to,
+            power_capacity_delta_mw=0.0,
+            power_consumption_delta_mw=0.0,
+        )
+    try:
+        return compute_history_diff(
+            rt.db,
+            rt.catalog,
+            from_id,
+            to_id,
+            active_snapshot_id=rt.active_snapshot_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/resources", response_model=ResourcesAuditResponse)
 async def get_resources_audit() -> ResourcesAuditResponse:
-    return ResourcesAuditResponse.model_validate(load_mock_bundle("observability")["resources"])
+    rt = get_runtime()
+    return rt.get_resources()
 
 
 @router.get("/alerts", response_model=AlertListResponse)
@@ -92,25 +132,39 @@ async def get_alerts(
     hide_legacy: bool = Query(default=True),
     include_muted: bool = Query(default=False),
 ) -> AlertListResponse:
-    data = json.loads(json.dumps(load_mock_bundle("observability")["alerts"]))
-    data["hide_legacy"] = hide_legacy
-    data["include_muted"] = include_muted
-    alerts = data["alerts"]
-    if hide_legacy:
-        alerts = [a for a in alerts if not a.get("is_legacy")]
-    if not include_muted:
-        alerts = [a for a in alerts if not a.get("muted")]
-    data["alerts"] = alerts
-    return AlertListResponse.model_validate(data)
+    rt = get_runtime()
+    return rt.get_alerts(hide_legacy=hide_legacy, include_muted=include_muted)
 
 
-@router.post("/alerts/{fingerprint}/mute", response_model=AlertMuteResponse)
+@router.post(
+    "/alerts/{fingerprint}/mute",
+    response_model=AlertMuteResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def mute_alert(fingerprint: str, body: AlertMuteRequest) -> AlertMuteResponse:
-    muted_until = None
+    rt = get_runtime()
+    muted_until: str | None = None
     if body.muted and body.duration_hours is not None:
         muted_until = (
             datetime.now(timezone.utc) + timedelta(hours=body.duration_hours)
         ).isoformat()
+    rt.db.set_alert_mute(
+        fingerprint,
+        muted=body.muted,
+        reason=body.reason,
+        muted_until=muted_until,
+    )
+    rt._alerts_cache.clear()
+    await rt.broadcast_event(
+        EventPayload(
+            event_type="alert_updated",
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            snapshot_id=rt.active_snapshot_id,
+            save_hash=rt.active_save_hash or None,
+            message=f"Alert {fingerprint} {'muted' if body.muted else 'unmuted'}",
+            data={"fingerprint": fingerprint, "muted": body.muted},
+        )
+    )
     return AlertMuteResponse(
         fingerprint=fingerprint,
         muted=body.muted,
@@ -121,4 +175,5 @@ async def mute_alert(fingerprint: str, body: AlertMuteRequest) -> AlertMuteRespo
 
 @router.get("/plan/compare", response_model=PlanCompareResponse)
 async def get_plan_compare() -> PlanCompareResponse:
-    return PlanCompareResponse.model_validate(load_mock_bundle("observability")["plan_compare"])
+    rt = get_runtime()
+    return rt.get_plan_compare()
