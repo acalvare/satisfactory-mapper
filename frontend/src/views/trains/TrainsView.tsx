@@ -74,6 +74,7 @@ function hasDiagCode(train: TrainSummary, code: TrainDiagnostic['code']): boolea
 export function TrainsView() {
   const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
   const dataVersion = useAppStore((s) => s.dataVersion);
+  const planOnly = useAppStore((s) => s.planOnly);
   const showRawStationNames = useAppStore((s) => s.showRawStationNames);
   const selectedTrainId = useAppStore((s) => s.selectedTrainId);
   const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
@@ -133,7 +134,7 @@ export function TrainsView() {
       setListError(null);
       try {
         const [trainsRes, stationsRes, balanceRes, factoriesRes, alertsRes] = await Promise.all([
-          api.listTrains(signal),
+          api.listTrains({ plan_only: planOnly }, signal),
           api.listStations(signal).catch(() => null),
           api.getBalanceSheet({ hide_legacy: false }, signal).catch(() => null),
           api.listFactories({ hide_legacy: false }, signal).catch(() => null),
@@ -187,8 +188,10 @@ export function TrainsView() {
           ),
         );
 
-        // Ensure a train is selected
-        if (list.length > 0 && (!selectedTrainId || !list.some((t) => t.train_id === selectedTrainId))) {
+        // Ensure a train is selected when trains exist, or clear selection when empty
+        if (list.length === 0) {
+          if (selectedTrainId) setSelectedTrainId(null);
+        } else if (!selectedTrainId || !list.some((t) => t.train_id === selectedTrainId)) {
           setSelectedTrainId(list[0].train_id);
         }
       } catch (err: unknown) {
@@ -198,14 +201,14 @@ export function TrainsView() {
         if (!signal?.aborted) setListLoading(false);
       }
     },
-    [selectedTrainId, setSelectedTrainId],
+    [planOnly, selectedTrainId, setSelectedTrainId],
   );
 
   useEffect(() => {
     const ctrl = new AbortController();
     loadOverview(ctrl.signal);
     return () => ctrl.abort();
-  }, [dataVersion]);
+  }, [dataVersion, planOnly]);
 
   // Fetch detailed train telemetry whenever selection or dataVersion changes
   useEffect(() => {
@@ -546,6 +549,11 @@ export function TrainsView() {
               <h2 className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-100">
                 Fleet ({filteredTrains.length}/{trains.length})
               </h2>
+              {planOnly && (
+                <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-cyan-200">
+                  Plan Only
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-1.5">
               <button

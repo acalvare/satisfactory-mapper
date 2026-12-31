@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.analysis.diff import _dict_to_snapshot_summary
+from app.analysis.factories import compute_plan_scope
 from app.analysis.resources import (
     DEFAULT_RESOURCE_LOOKUP_PATH,
     load_resource_node_lookup,
@@ -189,7 +190,10 @@ async def rescan_snapshots() -> RescanResponse:
 
 
 @router.get("/world/map", response_model=WorldMapResponse)
-async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResponse:
+async def get_world_map(
+    hide_legacy: bool = Query(default=True),
+    plan_only: bool = Query(default=False),
+) -> WorldMapResponse:
     rt = get_runtime()
     cal = rt.get_terrain_calibration()
     if rt.world is None:
@@ -201,6 +205,8 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                 if rt.active_snapshot_meta
                 else ""
             ),
+            plan_only=plan_only,
+            in_plan_factory_count=0,
             bounds_m=Bounds2D(min_x=-3250.0, min_y=-3750.0, max_x=4250.0, max_y=3750.0),
             terrain_calibration=cal,
         )
@@ -375,9 +381,20 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                 )
             )
 
-    # 3. Factory footprints
+    # 3. Factory footprints + plan scope
     map_factories: list[MapFactoryFootprint] = []
     factories_res = rt.get_factories(hide_legacy=hide_legacy)
+    all_factories_res = rt.get_factories(hide_legacy=False) if hide_legacy else factories_res
+    power_res = rt.get_power()
+    plan_compare = rt.get_plan_compare() if rt.plan is not None else None
+    plan_scope = compute_plan_scope(
+        all_factories_res,
+        trains_result=trains_res,
+        power_result=power_res,
+        plan_compare=plan_compare,
+    )
+    in_plan_factory_count = len(plan_scope.factory_ids)
+
     if factories_res is not None:
         details_by_id = {
             f.factory_id: f for f in (getattr(factories_res, "factories", []) or [])
@@ -385,6 +402,9 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
         polygons_by_id = getattr(factories_res, "factory_polygons_m", {}) or {}
         for summary in getattr(factories_res, "summaries", []) or []:
             if hide_legacy and summary.is_legacy:
+                continue
+            is_in_plan = summary.factory_id in plan_scope.factory_ids
+            if plan_only and not is_in_plan:
                 continue
             cx = summary.centroid_m.x
             cy = summary.centroid_m.y
@@ -428,6 +448,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                     health_status=summary.health_status,
                     inferred_flags=summary.inferred_flags,
                     is_legacy=summary.is_legacy,
+                    in_plan=is_in_plan,
                     power_mw=summary.power_mw,
                     primary_outputs=summary.outputs[:3],
                     alert_count=summary.alert_count,
@@ -436,10 +457,20 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                 )
             )
 
+    if plan_only:
+        map_stations = [
+            st
+            for st in map_stations
+            if st.station_id in plan_scope.station_keys
+            or (st.parent_factory_id is not None and st.parent_factory_id in plan_scope.factory_ids)
+        ]
+        map_trains = [tr for tr in map_trains if tr.train_id in plan_scope.train_ids]
+
     # 4. Power circuit centroids
-    power_res = rt.get_power()
     map_circuits: list[MapPowerCircuitSummary] = []
     for c in power_res.response.circuits:
+        if plan_only and c.circuit_id not in plan_scope.circuit_ids:
+            continue
         cx, cy = power_res.circuit_centroids.get(c.circuit_id, (0.0, 0.0))
         map_circuits.append(
             MapPowerCircuitSummary(
@@ -483,6 +514,8 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
         snapshot_id=rt.active_snapshot_id or 0,
         save_hash=rt.active_save_hash,
         save_timestamp=world.header.save_timestamp_iso,
+        plan_only=plan_only,
+        in_plan_factory_count=in_plan_factory_count,
         bounds_m=bounds,
         terrain_calibration=cal,
         rail_tracks=map_tracks,

@@ -19,6 +19,7 @@ import re
 from collections import Counter
 from typing import Any
 
+from app.analysis.factories import PlanScope, compute_plan_scope
 from app.infra.db import Database
 from app.schemas import (
     AlertItem,
@@ -1404,6 +1405,8 @@ def analyze_alerts(
     save_hash: str = "",
     hide_legacy: bool = True,
     include_muted: bool = False,
+    plan_only: bool = False,
+    plan_scope: PlanScope | None = None,
     power_result: Any | None = None,
     factories_result: Any | None = None,
     trains_result: Any | None = None,
@@ -1423,6 +1426,65 @@ def analyze_alerts(
     raw_alerts.extend(_build_train_alerts(trains_result))
     raw_alerts.extend(_build_rail_alerts(rail_diagnostics))
 
+    # Map rail alert fingerprints back to any originating station_id for plan_only filtering
+    rail_station_by_fp: dict[str, str] = {}
+    if plan_only and rail_diagnostics is not None:
+        for issue in getattr(rail_diagnostics, "issues", []) or []:
+            st_id = getattr(issue, "station_id", None)
+            if st_id:
+                entity_id = issue.actor_id or issue.station_id or issue.train_id or issue.title
+                fp = make_alert_fingerprint("rail", issue.code, str(entity_id))
+                rail_station_by_fp[fp] = str(st_id)
+
+    scope: PlanScope | None = None
+    if plan_only:
+        scope = plan_scope or compute_plan_scope(
+            factories_result,
+            trains_result=trains_result,
+            power_result=power_result,
+        )
+
+    def _alert_in_plan_scope(alert: AlertItem) -> bool:
+        assert scope is not None
+        if not scope.factory_ids:
+            return False
+        if alert.category == "factory":
+            fid = alert.related_factory_id or alert.entity_id
+            return bool(fid and fid in scope.factory_ids)
+        if alert.category == "train":
+            tid = alert.related_train_id or alert.entity_id
+            return bool(tid and tid in scope.train_ids)
+        if alert.category == "power":
+            cid = alert.related_circuit_id
+            if (
+                cid is None
+                and alert.entity_type == "power_circuit"
+                and alert.entity_id
+                and alert.entity_id.isdigit()
+            ):
+                cid = int(alert.entity_id)
+            if cid is not None:
+                return cid in scope.circuit_ids
+            if alert.entity_type == "generator" and alert.entity_id:
+                return alert.entity_id in scope.actor_ids
+            return False
+        if alert.category == "rail":
+            if alert.related_train_id and alert.related_train_id in scope.train_ids:
+                return True
+            if alert.entity_id and alert.entity_id in scope.station_keys:
+                return True
+            st_id = rail_station_by_fp.get(alert.fingerprint)
+            if st_id and st_id in scope.station_keys:
+                return True
+            return False
+        if alert.related_factory_id and alert.related_factory_id in scope.factory_ids:
+            return True
+        if alert.related_train_id and alert.related_train_id in scope.train_ids:
+            return True
+        if alert.related_circuit_id is not None and alert.related_circuit_id in scope.circuit_ids:
+            return True
+        return False
+
     # Deduplicate by fingerprint (preserving first occurrence)
     deduped: dict[str, AlertItem] = {}
     for item in raw_alerts:
@@ -1434,6 +1496,8 @@ def analyze_alerts(
     filtered: list[AlertItem] = []
     for alert in deduped.values():
         if hide_legacy and alert.is_legacy:
+            continue
+        if plan_only and not _alert_in_plan_scope(alert):
             continue
         mute_row = active_mutes.get(alert.fingerprint)
         if mute_row is not None:
@@ -1467,6 +1531,7 @@ def analyze_alerts(
         save_hash=save_hash,
         hide_legacy=hide_legacy,
         include_muted=include_muted,
+        plan_only=plan_only,
         critical_count=critical_count,
         warning_count=warning_count,
         info_count=info_count,

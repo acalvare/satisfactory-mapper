@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Zero-dependency JSON-RPC 2.0 Stdio MCP Server for Satisfactory Mapper.
 
-Strictly read-only and preview-only: never exports, uploads, or loads saves.
+Read-only/preview-only for `.sav` files and the Dedicated Server (never exports,
+uploads, or loads saves). The 4 metadata/plan annotation tools modify ONLY
+Satisfactory Mapper's own SQLite metadata and local factory-plan.v1.json file.
 Uses only Python 3 standard library modules so any system python3 can run it.
 
 Environment variables:
@@ -17,6 +19,8 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from pathlib import Path
 from typing import Any, TextIO
 
 
@@ -130,6 +134,67 @@ class MapperHttpClient:
                 f"Invalid JSON returned from Satisfactory Mapper ({method} {path}): {exc}"
             ) from exc
 
+    def request_multipart(
+        self,
+        method: str,
+        path: str,
+        *,
+        field_name: str,
+        filename: str,
+        content: bytes,
+        content_type: str = "application/json",
+    ) -> Any:
+        url = self._build_url(path)
+        boundary = f"----SatisfactoryMapperBoundary{uuid.uuid4().hex}"
+        safe_filename = filename.replace('"', "")
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_filename}"\r\n'
+            f"Content-Type: {content_type}\r\n\r\n"
+        ).encode("utf-8") + content + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+        }
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                text = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                body_text = exc.read().decode("utf-8", errors="replace").strip()
+                if body_text:
+                    try:
+                        parsed = json.loads(body_text)
+                        detail = str(parsed.get("detail") or body_text)
+                    except json.JSONDecodeError:
+                        detail = body_text
+            except Exception:
+                detail = str(exc.reason)
+            raise MapperAPIError(
+                f"Satisfactory Mapper returned HTTP {exc.code} for {method} {path}: {detail}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise MapperAPIError(
+                f"Satisfactory Mapper is unreachable at {self.base_url}: {exc.reason}"
+            ) from exc
+        except TimeoutError as exc:
+            raise MapperAPIError(
+                f"Timed out connecting to Satisfactory Mapper at {self.base_url}"
+            ) from exc
+
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise MapperAPIError(
+                f"Invalid JSON returned from Satisfactory Mapper ({method} {path}): {exc}"
+            ) from exc
+
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -157,6 +222,11 @@ TOOLS: list[dict[str, Any]] = [
                     "default": False,
                     "description": "Include muted alerts.",
                 },
+                "plan_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Scope triage exclusively to in-plan factories, their stations/trains, and serving power circuits.",
+                },
             },
             "additionalProperties": False,
         },
@@ -174,6 +244,11 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": True,
                     "description": "Hide legacy factories.",
+                },
+                "plan_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return only factories marked in_plan (non-legacy and linked or plan-matched).",
                 },
                 "health_filter": {
                     "type": "string",
@@ -218,6 +293,11 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "default": False,
                     "description": "If true, return only trains with diagnostics or derailment/stall flags.",
+                },
+                "plan_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return only trains visiting at least one station attached to an in-plan factory.",
                 },
             },
             "additionalProperties": False,
@@ -289,6 +369,11 @@ TOOLS: list[dict[str, Any]] = [
                     "default": True,
                     "description": "Hide legacy factories from balance calculations.",
                 },
+                "plan_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Scope item balance exclusively to in-plan factories.",
+                },
             },
             "additionalProperties": False,
         },
@@ -346,14 +431,134 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "set_factory_override",
+        "description": (
+            "Update Mapper SQLite metadata for a single factory (custom name, legacy flag, "
+            "linked_plan_id, clear_linked_plan, notes). Modifies ONLY Satisfactory Mapper's "
+            "local SQLite metadata; never touches .sav files or the game server."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "factory_id_or_query": {
+                    "type": "string",
+                    "description": "Exact factory_id or case-insensitive name substring.",
+                },
+                "custom_name": {
+                    "type": "string",
+                    "description": "Optional custom display name for the factory.",
+                },
+                "is_legacy": {
+                    "type": "boolean",
+                    "description": "Optional legacy flag (true marks factory as legacy and excludes it from in_plan).",
+                },
+                "linked_plan_id": {
+                    "type": "string",
+                    "description": "Optional plan_id from factory-plan.v1.json to link this factory to.",
+                },
+                "clear_linked_plan": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, explicitly clears linked_plan_id back to null.",
+                },
+                "notes": {
+                    "type": "string",
+                    "description": "Optional operator notes stored in Mapper SQLite.",
+                },
+            },
+            "required": ["factory_id_or_query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bulk_set_factory_overrides",
+        "description": (
+            "Batch-update Mapper SQLite metadata overrides across multiple factories in one call. "
+            "Returns {updated: [...], errors: [...]}. Modifies ONLY Satisfactory Mapper's local "
+            "SQLite metadata; never touches .sav files or the game server."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "overrides": {
+                    "type": "array",
+                    "minItems": 1,
+                    "description": "List of factory override entries to apply.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "factory_id_or_query": {"type": "string"},
+                            "custom_name": {"type": "string"},
+                            "is_legacy": {"type": "boolean"},
+                            "linked_plan_id": {"type": "string"},
+                            "clear_linked_plan": {"type": "boolean", "default": False},
+                            "notes": {"type": "string"},
+                        },
+                        "required": ["factory_id_or_query"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "required": ["overrides"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "set_station_override",
+        "description": (
+            "Attach a train station to a specific factory or detach it (omit/null factory_id_or_query) "
+            "in Mapper SQLite metadata. Modifies ONLY Satisfactory Mapper's local SQLite metadata; "
+            "never touches .sav files or the game server."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "station_id_or_query": {
+                    "type": "string",
+                    "description": "Exact station_id or case-insensitive station name substring.",
+                },
+                "factory_id_or_query": {
+                    "type": ["string", "null"],
+                    "description": "Target factory ID or name substring, or null/omitted to detach.",
+                },
+                "notes": {
+                    "type": "string",
+                    "description": "Optional operator notes stored in Mapper SQLite.",
+                },
+            },
+            "required": ["station_id_or_query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "upload_plan",
+        "description": (
+            "Validate and upload a factory-plan.v1.json file (from plan_json_path or inline plan_json) "
+            "to Satisfactory Mapper's local plan store (POST /api/settings/plan-file). Never touches "
+            ".sav files or the game server."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "plan_json_path": {
+                    "type": "string",
+                    "description": "Local filesystem path to a factory-plan.v1.json file.",
+                },
+                "plan_json": {
+                    "type": ["object", "string"],
+                    "description": "Inline factory-plan.v1.json object or JSON string.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
 
 
-def _resolve_factory_id(client: MapperHttpClient, query: str) -> str:
-    payload = client.request_json("GET", "/api/factories", params={"hide_legacy": False})
-    factories = payload.get("factories", []) if isinstance(payload, dict) else []
+def _resolve_factory_id_from_list(factories: list[dict[str, Any]], query: str) -> str:
     needle = query.strip().lower()
     if not needle:
         raise MapperAPIError("factory_id_or_query must not be empty.")
@@ -377,6 +582,102 @@ def _resolve_factory_id(client: MapperHttpClient, query: str) -> str:
     raise MapperAPIError(
         f"Multiple factories matched '{query}' ({len(matches)} matches): {options}."
     )
+
+
+def _resolve_factory_id(client: MapperHttpClient, query: str) -> str:
+    payload = client.request_json("GET", "/api/factories", params={"hide_legacy": False})
+    factories = payload.get("factories", []) if isinstance(payload, dict) else []
+    return _resolve_factory_id_from_list(factories, query)
+
+
+def _resolve_station_id(client: MapperHttpClient, query: str) -> str:
+    payload = client.request_json("GET", "/api/stations")
+    stations = payload.get("stations", []) if isinstance(payload, dict) else []
+    needle = query.strip().lower()
+    if not needle:
+        raise MapperAPIError("station_id_or_query must not be empty.")
+
+    for st in stations:
+        sid = str(st.get("station_id", ""))
+        actor_id = str(st.get("actor_id", ""))
+        ident = str(st.get("identifier_path", ""))
+        name = str(st.get("name", ""))
+        raw_name = str(st.get("raw_name") or "")
+        if needle in (sid.lower(), actor_id.lower(), ident.lower(), name.lower(), raw_name.lower()) and sid:
+            return sid
+
+    matches = [
+        st for st in stations
+        if needle
+        in f"{st.get('station_id', '')} {st.get('name', '')} {st.get('raw_name') or ''} {st.get('concise_label') or ''}".lower()
+    ]
+    if len(matches) == 1:
+        return str(matches[0]["station_id"])
+    if not matches:
+        raise MapperAPIError(f"No station matched '{query}'.")
+    options = ", ".join(f"{m.get('station_id')} ({m.get('name')})" for m in matches[:10])
+    raise MapperAPIError(
+        f"Multiple stations matched '{query}' ({len(matches)} matches): {options}."
+    )
+
+
+def _build_factory_override_body(arguments: dict[str, Any]) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if arguments.get("custom_name") is not None:
+        body["custom_name"] = str(arguments["custom_name"])
+    if arguments.get("is_legacy") is not None:
+        body["is_legacy"] = bool(arguments["is_legacy"])
+    clear_linked = bool(arguments.get("clear_linked_plan", False))
+    if clear_linked:
+        body["clear_linked_plan"] = True
+    elif arguments.get("linked_plan_id") is not None:
+        body["linked_plan_id"] = str(arguments["linked_plan_id"])
+    if arguments.get("notes") is not None:
+        body["notes"] = str(arguments["notes"])
+    return body
+
+
+def _load_plan_bytes_for_upload(arguments: dict[str, Any]) -> tuple[bytes, str]:
+    plan_path = arguments.get("plan_json_path")
+    plan_inline = arguments.get("plan_json")
+    if plan_path is None and plan_inline is None:
+        raise MapperAPIError("Either plan_json_path or plan_json must be provided.")
+
+    filename = "factory-plan.v1.json"
+    if plan_path is not None:
+        path = Path(str(plan_path))
+        if not path.is_file():
+            raise MapperAPIError(f"Plan file not found: {plan_path}")
+        filename = path.name or filename
+        raw_text = path.read_text(encoding="utf-8")
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise MapperAPIError(f"Invalid JSON in {plan_path}: {exc}") from exc
+        raw_bytes = raw_text.encode("utf-8")
+    else:
+        if isinstance(plan_inline, str):
+            try:
+                parsed = json.loads(plan_inline)
+            except json.JSONDecodeError as exc:
+                raise MapperAPIError(f"Invalid JSON string in plan_json: {exc}") from exc
+            raw_bytes = plan_inline.encode("utf-8")
+        elif isinstance(plan_inline, dict):
+            parsed = plan_inline
+            raw_bytes = json.dumps(plan_inline, indent=2).encode("utf-8")
+        else:
+            raise MapperAPIError("plan_json must be a JSON object or JSON string.")
+
+    if not isinstance(parsed, dict):
+        raise MapperAPIError("Plan JSON root must be an object.")
+    missing = [k for k in ("schema_version", "plan_name", "factories") if k not in parsed]
+    if missing:
+        raise MapperAPIError(
+            f"Plan JSON is missing required field(s): {', '.join(missing)}."
+        )
+    if not isinstance(parsed.get("factories"), list):
+        raise MapperAPIError("Plan JSON 'factories' field must be an array.")
+    return raw_bytes, filename
 
 
 def _resolve_train_id(client: MapperHttpClient, query: str) -> str:
@@ -412,13 +713,22 @@ def execute_tool(
     arguments: dict[str, Any],
     client: MapperHttpClient,
 ) -> tuple[str, bool]:
-    """Execute one of the 10 read-only/preview tools. Returns (text, is_error)."""
+    """Execute one of the 14 Mapper telemetry, preview, or metadata-annotation tools.
+
+    Returns (text, is_error).
+    """
     try:
         if name == "get_triage_summary":
             fmt = str(arguments.get("format", "markdown")).lower()
             hide_legacy = bool(arguments.get("hide_legacy", True))
             include_muted = bool(arguments.get("include_muted", False))
-            params = {"hide_legacy": hide_legacy, "include_muted": include_muted}
+            plan_only = bool(arguments.get("plan_only", False))
+            params: dict[str, Any] = {
+                "hide_legacy": hide_legacy,
+                "include_muted": include_muted,
+            }
+            if plan_only:
+                params["plan_only"] = True
             if fmt == "json":
                 data = client.request_json("GET", "/api/triage", params=params)
                 return json.dumps(data, indent=2), False
@@ -434,11 +744,15 @@ def execute_tool(
 
         if name == "list_factories":
             hide_legacy = bool(arguments.get("hide_legacy", True))
+            plan_only = bool(arguments.get("plan_only", False))
             health_filter = arguments.get("health_filter")
+            params = {"hide_legacy": hide_legacy}
+            if plan_only:
+                params["plan_only"] = True
             data = client.request_json(
                 "GET",
                 "/api/factories",
-                params={"hide_legacy": hide_legacy},
+                params=params,
             )
             if health_filter:
                 wanted = str(health_filter).strip().lower()
@@ -459,7 +773,9 @@ def execute_tool(
 
         if name == "list_trains":
             only_issues = bool(arguments.get("only_issues", False))
-            data = client.request_json("GET", "/api/trains")
+            plan_only = bool(arguments.get("plan_only", False))
+            params = {"plan_only": True} if plan_only else None
+            data = client.request_json("GET", "/api/trains", params=params)
             if only_issues:
                 filtered = [
                     t for t in (data.get("trains") or [])
@@ -498,10 +814,14 @@ def execute_tool(
             deficits_only = bool(arguments.get("deficits_only", False))
             item_query = arguments.get("item_query")
             hide_legacy = bool(arguments.get("hide_legacy", True))
+            plan_only = bool(arguments.get("plan_only", False))
+            params = {"hide_legacy": hide_legacy}
+            if plan_only:
+                params["plan_only"] = True
             data = client.request_json(
                 "GET",
                 "/api/balance",
-                params={"hide_legacy": hide_legacy},
+                params=params,
             )
             items = list(data.get("items") or [])
             if deficits_only:
@@ -526,7 +846,7 @@ def execute_tool(
                     out["locations"] = client.request_json(
                         "GET",
                         f"/api/balance/{quoted}/locations",
-                        params={"hide_legacy": hide_legacy},
+                        params=params,
                     )
             return json.dumps(out, indent=2), False
 
@@ -554,6 +874,75 @@ def execute_tool(
                 "allow_docked_override": bool(arguments.get("allow_docked_override", False)),
             }
             data = client.request_json("POST", "/api/patch/preview", json_body=payload)
+            return json.dumps(data, indent=2), False
+
+        if name == "set_factory_override":
+            query = str(arguments.get("factory_id_or_query", ""))
+            fid = _resolve_factory_id(client, query)
+            body = _build_factory_override_body(arguments)
+            quoted = urllib.parse.quote(fid, safe="")
+            data = client.request_json(
+                "PATCH", f"/api/factories/{quoted}/override", json_body=body
+            )
+            return json.dumps(data, indent=2), False
+
+        if name == "bulk_set_factory_overrides":
+            overrides = arguments.get("overrides")
+            if not isinstance(overrides, list) or not overrides:
+                return "overrides must be a non-empty array.", True
+            fac_payload = client.request_json(
+                "GET", "/api/factories", params={"hide_legacy": False}
+            )
+            factories = fac_payload.get("factories", []) if isinstance(fac_payload, dict) else []
+            updated: list[Any] = []
+            errors: list[dict[str, Any]] = []
+            for idx, item in enumerate(overrides):
+                if not isinstance(item, dict):
+                    errors.append(
+                        {"index": idx, "factory_id_or_query": "", "error": "Override entry must be an object."}
+                    )
+                    continue
+                query = str(item.get("factory_id_or_query", ""))
+                try:
+                    fid = _resolve_factory_id_from_list(factories, query)
+                    body = _build_factory_override_body(item)
+                    quoted = urllib.parse.quote(fid, safe="")
+                    res = client.request_json(
+                        "PATCH", f"/api/factories/{quoted}/override", json_body=body
+                    )
+                    updated.append(res)
+                except MapperAPIError as exc:
+                    errors.append(
+                        {"index": idx, "factory_id_or_query": query, "error": str(exc)}
+                    )
+            return json.dumps({"updated": updated, "errors": errors}, indent=2), False
+
+        if name == "set_station_override":
+            st_query = str(arguments.get("station_id_or_query", ""))
+            sid = _resolve_station_id(client, st_query)
+            raw_fac = arguments.get("factory_id_or_query")
+            target_fid: str | None = None
+            if raw_fac is not None and str(raw_fac).strip():
+                target_fid = _resolve_factory_id(client, str(raw_fac))
+            body: dict[str, Any] = {"factory_id": target_fid}
+            if arguments.get("notes") is not None:
+                body["notes"] = str(arguments["notes"])
+            quoted = urllib.parse.quote(sid, safe="")
+            data = client.request_json(
+                "PATCH", f"/api/stations/{quoted}/override", json_body=body
+            )
+            return json.dumps(data, indent=2), False
+
+        if name == "upload_plan":
+            raw_bytes, filename = _load_plan_bytes_for_upload(arguments)
+            data = client.request_multipart(
+                "POST",
+                "/api/settings/plan-file",
+                field_name="file",
+                filename=filename,
+                content=raw_bytes,
+                content_type="application/json",
+            )
             return json.dumps(data, indent=2), False
 
         return f"Unknown tool: {name}", True

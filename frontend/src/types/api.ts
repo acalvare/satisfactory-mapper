@@ -785,6 +785,11 @@ export interface components {
             hide_legacy: boolean;
             /** Include Muted */
             include_muted: boolean;
+            /**
+             * Plan Only
+             * @default false
+             */
+            plan_only: boolean;
             /** Critical Count */
             critical_count: number;
             /** Warning Count */
@@ -889,6 +894,11 @@ export interface components {
             save_hash: string;
             /** Hide Legacy */
             hide_legacy: boolean;
+            /**
+             * Plan Only
+             * @default false
+             */
+            plan_only: boolean;
             /** Items */
             items?: components["schemas"]["ItemBalanceRow"][];
         };
@@ -1279,6 +1289,11 @@ export interface components {
             is_legacy: boolean;
             /** Linked Plan Id */
             linked_plan_id?: string | null;
+            /**
+             * In Plan
+             * @default false
+             */
+            in_plan: boolean;
             centroid_m: components["schemas"]["Vec3M"];
             /** Machine Count */
             machine_count: number;
@@ -1441,6 +1456,16 @@ export interface components {
             save_hash: string;
             /** Hide Legacy */
             hide_legacy: boolean;
+            /**
+             * Plan Only
+             * @default false
+             */
+            plan_only: boolean;
+            /**
+             * In Plan Factory Count
+             * @default 0
+             */
+            in_plan_factory_count: number;
             /** Factories */
             factories?: components["schemas"]["FactorySummary"][];
         };
@@ -1454,6 +1479,11 @@ export interface components {
             merged_into_key?: string | null;
             /** Linked Plan Id */
             linked_plan_id?: string | null;
+            /**
+             * Clear Linked Plan
+             * @default false
+             */
+            clear_linked_plan: boolean;
             /** Notes */
             notes?: string | null;
             /** Manual Actor Ids */
@@ -1494,6 +1524,11 @@ export interface components {
             is_legacy: boolean;
             /** Linked Plan Id */
             linked_plan_id?: string | null;
+            /**
+             * In Plan
+             * @default false
+             */
+            in_plan: boolean;
             centroid_m: components["schemas"]["Vec3M"];
             /** Machine Count */
             machine_count: number;
@@ -2241,6 +2276,11 @@ export interface components {
             save_hash: string;
             /** Hide Legacy */
             hide_legacy: boolean;
+            /**
+             * Plan Only
+             * @default false
+             */
+            plan_only: boolean;
             /** Nodes */
             nodes?: components["schemas"]["MacroGraphNode"][];
             /** Edges */
@@ -2312,6 +2352,11 @@ export interface components {
              * @default false
              */
             is_legacy: boolean;
+            /**
+             * In Plan
+             * @default false
+             */
+            in_plan: boolean;
             /**
              * Power Mw
              * @default 0
@@ -4139,6 +4184,11 @@ export interface components {
             snapshot_id: number;
             /** Save Hash */
             save_hash: string;
+            /**
+             * Plan Only
+             * @default false
+             */
+            plan_only: boolean;
             /** Trains */
             trains?: components["schemas"]["TrainSummary"][];
         };
@@ -4331,6 +4381,11 @@ export interface components {
             hide_legacy: boolean;
             /** Include Muted */
             include_muted: boolean;
+            /**
+             * Plan Only
+             * @default false
+             */
+            plan_only: boolean;
             summary: components["schemas"]["TriageSummary"];
             /** Top Fixes */
             top_fixes?: components["schemas"]["TriageIncident"][];
@@ -4389,6 +4444,16 @@ export interface components {
             save_hash: string;
             /** Save Timestamp */
             save_timestamp: string;
+            /**
+             * Plan Only
+             * @default false
+             */
+            plan_only: boolean;
+            /**
+             * In Plan Factory Count
+             * @default 0
+             */
+            in_plan_factory_count: number;
             bounds_m: components["schemas"]["Bounds2D"];
             terrain_calibration: components["schemas"]["TerrainCalibration"];
             /** Rail Tracks */
@@ -4419,6 +4484,7 @@ export interface operations {
         parameters: {
             query?: {
                 hide_legacy?: boolean;
+                plan_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -4581,6 +4647,7 @@ export interface operations {
         parameters: {
             query?: {
                 hide_legacy?: boolean;
+                plan_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -4612,6 +4679,7 @@ export interface operations {
         parameters: {
             query?: {
                 hide_legacy?: boolean;
+                plan_only?: boolean;
             };
             header?: never;
             path: {
@@ -4685,6 +4753,7 @@ export interface operations {
         parameters: {
             query?: {
                 hide_legacy?: boolean;
+                plan_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -4800,6 +4869,7 @@ export interface operations {
             query?: {
                 hide_legacy?: boolean;
                 include_muted?: boolean;
+                plan_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -4890,6 +4960,7 @@ export interface operations {
             query?: {
                 hide_legacy?: boolean;
                 include_muted?: boolean;
+                plan_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -4922,6 +4993,7 @@ export interface operations {
             query?: {
                 hide_legacy?: boolean;
                 include_muted?: boolean;
+                plan_only?: boolean;
             };
             header?: never;
             path?: never;
@@ -4951,7 +5023,9 @@ export interface operations {
     };
     list_trains_api_trains_get: {
         parameters: {
-            query?: never;
+            query?: {
+                plan_only?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -4965,6 +5039,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TrainListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -5333,6 +5416,7 @@ export interface operations {
         parameters: {
             query?: {
                 hide_legacy?: boolean;
+                plan_only?: boolean;
             };
             header?: never;
             path?: never;

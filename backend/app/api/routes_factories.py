@@ -13,7 +13,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from app.analysis.factories import FactoryAnalysisResult, analyze_factories
+from app.analysis.factories import FactoryAnalysisResult, analyze_factories, compute_plan_scope
 from app.analysis.layout3d import (
     build_factory_flow2d,
     build_factory_layout3d,
@@ -93,6 +93,7 @@ def _get_factory_analysis(rt: Any, *, hide_legacy: bool) -> FactoryAnalysisResul
             station_terminals=cached.station_terminals,
             platform_traced_items=cached.platform_traced_items,
             factory_extractors=cached.factory_extractors,
+            in_plan_factory_ids=cached.in_plan_factory_ids,
         )
 
     db = getattr(rt, "db", None)
@@ -150,6 +151,7 @@ def _get_factory_analysis(rt: Any, *, hide_legacy: bool) -> FactoryAnalysisResul
         station_terminals=analysis.station_terminals,
         platform_traced_items=analysis.platform_traced_items,
         factory_extractors=analysis.factory_extractors,
+        in_plan_factory_ids=analysis.in_plan_factory_ids,
     )
 
 
@@ -161,22 +163,49 @@ def _snapshot_meta(rt: Any) -> tuple[int, str]:
 
 
 @router.get("", response_model=FactoryListResponse)
-async def list_factories(hide_legacy: bool = Query(default=True)) -> FactoryListResponse:
+async def list_factories(
+    hide_legacy: bool = Query(default=True),
+    plan_only: bool = Query(default=False),
+) -> FactoryListResponse:
     rt = _get_live_runtime()
     if rt is None:
         data = json.loads(json.dumps(load_mock_bundle("factories")["factories_list"]))
         data["hide_legacy"] = hide_legacy
-        if hide_legacy:
-            data["factories"] = [f for f in data["factories"] if not f.get("is_legacy")]
+        data["plan_only"] = plan_only
+        raw_factories = data.get("factories", [])
+        in_plan_count = sum(1 for f in raw_factories if f.get("in_plan") and not f.get("is_legacy"))
+        data["in_plan_factory_count"] = in_plan_count
+        if plan_only:
+            data["factories"] = [
+                f for f in raw_factories if f.get("in_plan") and not f.get("is_legacy")
+            ]
+        elif hide_legacy:
+            data["factories"] = [f for f in raw_factories if not f.get("is_legacy")]
         return FactoryListResponse.model_validate(data)
 
     analysis = _get_factory_analysis(rt, hide_legacy=hide_legacy)
+    plan_compare = (
+        rt.get_plan_compare()
+        if getattr(rt, "plan", None) is not None and callable(getattr(rt, "get_plan_compare", None))
+        else None
+    )
+    scope = compute_plan_scope(analysis, plan_compare=plan_compare)
+    summaries = [
+        s.model_copy(update={"in_plan": s.factory_id in scope.factory_ids})
+        if s.in_plan != (s.factory_id in scope.factory_ids)
+        else s
+        for s in analysis.summaries
+    ]
+    if plan_only:
+        summaries = [s for s in summaries if s.in_plan]
     snap_id, save_hash = _snapshot_meta(rt)
     return FactoryListResponse(
         snapshot_id=snap_id,
         save_hash=save_hash,
         hide_legacy=hide_legacy,
-        factories=analysis.summaries,
+        plan_only=plan_only,
+        in_plan_factory_count=len(scope.factory_ids),
+        factories=summaries,
     )
 
 
@@ -195,6 +224,15 @@ async def get_factory_detail(factory_id: str) -> FactoryDetail:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Factory {factory_id!r} not found in active snapshot.",
         )
+    plan_compare = (
+        rt.get_plan_compare()
+        if getattr(rt, "plan", None) is not None and callable(getattr(rt, "get_plan_compare", None))
+        else None
+    )
+    scope = compute_plan_scope(analysis, plan_compare=plan_compare)
+    is_in_plan = detail.factory_id in scope.factory_ids
+    if detail.in_plan != is_in_plan:
+        detail = detail.model_copy(update={"in_plan": is_in_plan})
     return detail
 
 
@@ -214,9 +252,23 @@ async def patch_factory_override(
             is_legacy=body.is_legacy,
             merged_into_key=body.merged_into_key,
             manual_actor_ids=body.manual_actor_ids,
-            linked_plan_id=body.linked_plan_id,
+            linked_plan_id=None if body.clear_linked_plan else body.linked_plan_id,
             notes=body.notes,
         )
+        if body.clear_linked_plan and hasattr(db, "connect"):
+            now_iso = datetime.now(timezone.utc).isoformat()
+            with db.connect() as conn:
+                conn.execute(
+                    "UPDATE factory_overrides SET linked_plan_id = NULL, updated_at = ? WHERE factory_key = ?",
+                    (now_iso, factory_id),
+                )
+            refreshed = db.get_factory_override(factory_id)
+            if refreshed is not None:
+                record = refreshed
+            else:
+                record = dict(record)
+                record["linked_plan_id"] = None
+                record["updated_at"] = now_iso
         rt = _get_live_runtime()
         if rt is not None:
             invalidate = getattr(rt, "invalidate_analysis_cache", None)
@@ -242,7 +294,7 @@ async def patch_factory_override(
         custom_name=body.custom_name,
         is_legacy=bool(body.is_legacy) if body.is_legacy is not None else False,
         merged_into_key=body.merged_into_key,
-        linked_plan_id=body.linked_plan_id,
+        linked_plan_id=None if body.clear_linked_plan else body.linked_plan_id,
         notes=body.notes,
         updated_at=datetime.now(timezone.utc).isoformat(),
     )

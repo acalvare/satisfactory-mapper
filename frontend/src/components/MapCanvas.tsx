@@ -169,8 +169,11 @@ const LAYER_ITEMS: Array<{ key: keyof MapLayerVisibility; label: string; accent:
 ];
 
 export function MapCanvas() {
+  const viewScope = useAppStore((s) => s.viewScope);
+  const setViewScope = useAppStore((s) => s.setViewScope);
   const hideLegacy = useAppStore((s) => s.hideLegacy);
-  const setHideLegacy = useAppStore((s) => s.setHideLegacy);
+  const planOnly = useAppStore((s) => s.planOnly);
+  const setInPlanFactoryCount = useAppStore((s) => s.setInPlanFactoryCount);
   const showRawStationNames = useAppStore((s) => s.showRawStationNames);
   const layers = useAppStore((s) => s.layers);
   const toggleLayer = useAppStore((s) => s.toggleLayer);
@@ -237,9 +240,10 @@ export function MapCanvas() {
       setLoading(true);
       setError(null);
       api
-        .getWorldMap({ hide_legacy: hideLegacy }, signal)
+        .getWorldMap({ hide_legacy: hideLegacy, plan_only: planOnly }, signal)
         .then((res) => {
           setWorldMap(res);
+          setInPlanFactoryCount(res.in_plan_factory_count ?? 0);
           if (
             !syncedTerrainDefaultRef.current &&
             res.terrain_calibration?.enabled &&
@@ -258,7 +262,7 @@ export function MapCanvas() {
           if (!signal?.aborted) setLoading(false);
         });
     },
-    [hideLegacy, setLayerVisibility, setTerrainOpacity],
+    [hideLegacy, planOnly, setInPlanFactoryCount, setLayerVisibility, setTerrainOpacity],
   );
 
   useEffect(() => {
@@ -380,11 +384,15 @@ export function MapCanvas() {
     };
   }, [mapFocusTarget, animateCameraTo]);
 
-  // Filtered arrays respecting hideLegacy
+  // Filtered arrays respecting hideLegacy and planOnly
   const visibleFactories = useMemo(() => {
     const all = worldMap?.factories ?? [];
-    return hideLegacy ? all.filter((f) => !f.is_legacy) : all;
-  }, [worldMap?.factories, hideLegacy]);
+    return all.filter((f) => {
+      if (hideLegacy && f.is_legacy) return false;
+      if (planOnly && !f.in_plan) return false;
+      return true;
+    });
+  }, [worldMap?.factories, hideLegacy, planOnly]);
 
   // Draw largest-area factories first so smaller microfactories render on top
   const renderOrderedFactories = useMemo(() => {
@@ -840,6 +848,15 @@ export function MapCanvas() {
             ctx.stroke();
           }
 
+          // Subtle cyan halo ring for factories in the active plan
+          if (fac.in_plan) {
+            ctx.beginPath();
+            ctx.arc(cx, cy, isSelected ? 11 : 9.5, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+          }
+
           ctx.beginPath();
           ctx.arc(cx, cy, isSelected ? 7.5 : 6, 0, Math.PI * 2);
           ctx.fillStyle = '#0b111b';
@@ -871,11 +888,20 @@ export function MapCanvas() {
             const title = fac.name;
             const stnCount = stationCountByFactoryId.get(fac.factory_id) ?? 0;
             const stnText = stnCount > 0 ? `${stnCount} stn` : '';
+            const isInPlan = Boolean(fac.in_plan);
+            const showPlanTag = isInPlan && (cam.zoom >= 0.22 || isSelected || isHovered);
 
             ctx.font = '600 10.5px Inter, system-ui, sans-serif';
             const clippedTitle =
               title.length > 24 && !isSelected && !isHovered ? `${title.slice(0, 22)}..` : title;
             const titleW = ctx.measureText(clippedTitle).width;
+
+            ctx.font = '700 8px JetBrains Mono, monospace';
+            const planTagW = showPlanTag
+              ? ctx.measureText('IN PLAN').width + 10
+              : isInPlan
+                ? 8
+                : 0;
 
             ctx.font = '600 9.5px JetBrains Mono, monospace';
             const stnW = stnText ? ctx.measureText(stnText).width + 10 : 0;
@@ -883,30 +909,46 @@ export function MapCanvas() {
             ctx.font = '600 10px JetBrains Mono, monospace';
             const effW = ctx.measureText(effText).width;
 
-            const gapCount = stnText ? 2 : 1;
-            const boxW = Math.min(titleW + stnW + effW + 14 + gapCount * 6, 280);
+            const gapCount = (stnText ? 2 : 1) + (isInPlan ? 1 : 0);
+            const boxW = Math.min(titleW + planTagW + stnW + effW + 14 + gapCount * 6, 310);
             const boxH = 20;
             const bx = cx - boxW / 2;
             const by = cy + 12;
 
             ctx.fillStyle = 'rgba(11, 17, 27, 0.9)';
-            ctx.strokeStyle = isSelected ? '#f59e0b' : 'rgba(51, 65, 85, 0.85)';
+            ctx.strokeStyle = isSelected
+              ? '#f59e0b'
+              : isInPlan
+                ? 'rgba(34, 211, 238, 0.5)'
+                : 'rgba(51, 65, 85, 0.85)';
             ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.roundRect(bx, by, boxW, boxH, 4);
             ctx.fill();
             ctx.stroke();
 
+            let textStartX = bx + 6;
+            if (isInPlan) {
+              // Subtle cyan accent dot on in-plan factory badges
+              ctx.beginPath();
+              ctx.arc(bx + 8.5, by + boxH / 2, 2.5, 0, Math.PI * 2);
+              ctx.fillStyle = '#22d3ee';
+              ctx.fill();
+              textStartX = bx + 15;
+            }
+
             ctx.fillStyle = '#e2e8f0';
             ctx.font = '600 10.5px Inter, system-ui, sans-serif';
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
-            ctx.fillText(clippedTitle, bx + 6, by + boxH / 2);
+            ctx.fillText(clippedTitle, textStartX, by + boxH / 2);
+
+            let rightCursor = bx + boxW - effW - 12;
 
             if (stnText) {
               const badgeW = stnW;
               const badgeH = 14;
-              const badgeX = bx + boxW - effW - badgeW - 12;
+              const badgeX = rightCursor - badgeW;
               const badgeY = by + (boxH - badgeH) / 2;
               ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
               ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
@@ -921,6 +963,29 @@ export function MapCanvas() {
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
               ctx.fillText(stnText, badgeX + badgeW / 2, by + boxH / 2);
+              rightCursor = badgeX - 5;
+            }
+
+            if (showPlanTag) {
+              const tagW = planTagW - 2;
+              const tagH = 13;
+              const tagX = rightCursor - tagW;
+              const tagY = by + (boxH - tagH) / 2;
+              if (tagX > textStartX + Math.min(titleW, 60) + 4) {
+                ctx.fillStyle = 'rgba(6, 182, 212, 0.18)';
+                ctx.strokeStyle = 'rgba(34, 211, 238, 0.5)';
+                ctx.lineWidth = 0.8;
+                ctx.beginPath();
+                ctx.roundRect(tagX, tagY, tagW, tagH, 3);
+                ctx.fill();
+                ctx.stroke();
+
+                ctx.fillStyle = '#67e8f9';
+                ctx.font = '700 8px JetBrains Mono, monospace';
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                ctx.fillText('IN PLAN', tagX + tagW / 2, by + boxH / 2);
+              }
             }
 
             ctx.fillStyle = style.hex;
@@ -1523,19 +1588,46 @@ export function MapCanvas() {
                 );
               })}
 
-              <div className="border-t border-[#1e2a3d] pt-2">
-                <label className="flex cursor-pointer items-center justify-between rounded px-1.5 py-1 text-xs hover:bg-slate-800/60">
-                  <span className="flex items-center gap-2 text-slate-200">
-                    <EyeOff className="h-3.5 w-3.5 text-slate-400" />
-                    <span>Hide Legacy</span>
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={hideLegacy}
-                    onChange={(e) => setHideLegacy(e.target.checked)}
-                    className="h-3.5 w-3.5 accent-amber-400"
-                  />
-                </label>
+              <div className="space-y-1.5 border-t border-[#1e2a3d] pt-2">
+                <div className="flex items-center gap-1.5 px-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  <EyeOff className="h-3 w-3 text-slate-400" />
+                  <span>Factory Scope</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1 rounded border border-[#243349] bg-[#0a1019] p-0.5 font-mono text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setViewScope('all')}
+                    className={`rounded py-1 transition ${
+                      viewScope === 'all'
+                        ? 'bg-slate-700/70 font-semibold text-slate-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewScope('active')}
+                    className={`rounded py-1 transition ${
+                      viewScope === 'active'
+                        ? 'bg-amber-500/20 font-semibold text-amber-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Active
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewScope('plan_only')}
+                    className={`rounded py-1 transition ${
+                      viewScope === 'plan_only'
+                        ? 'bg-cyan-500/20 font-semibold text-cyan-200'
+                        : 'text-slate-400 hover:text-cyan-200'
+                    }`}
+                  >
+                    Plan
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -1776,6 +1868,12 @@ export function MapCanvas() {
                 <HealthBadge status={hovered.entity.data.health_status} compact />
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                {hovered.entity.data.in_plan && (
+                  <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-cyan-200">
+                    <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
+                    IN PLAN
+                  </span>
+                )}
                 {hovered.entity.data.is_legacy && <LegacyBadge />}
                 {(hovered.entity.data.inferred_flags ?? []).map((flag) => (
                   <InferredBadge key={flag} label={flag} />
@@ -1947,6 +2045,44 @@ export function MapCanvas() {
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Non-intrusive empty-state banner when Plan Only has no matched factories */}
+      {!loading && !error && worldMap && planOnly && visibleFactories.length === 0 && (
+        <div className="absolute left-1/2 top-4 z-20 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2">
+          <div className="cad-panel rounded-lg border-cyan-500/40 bg-[#0b111c]/95 p-3.5 shadow-2xl backdrop-blur">
+            <div className="flex items-start justify-between gap-3">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 font-mono text-xs font-semibold uppercase tracking-wider text-cyan-200">
+                  <span className="h-2 w-2 rounded-full bg-cyan-400" />
+                  No Factories Linked to Active Plan
+                </div>
+                <p className="text-xs leading-relaxed text-slate-300">
+                  Link factories to your plan by setting a Linked Plan ID in the Factory Drawer,
+                  uploading <code className="font-mono text-cyan-200">factory-plan.v1.json</code>{' '}
+                  in Settings, or asking your Antigravity planner agent to assign them via MCP{' '}
+                  <code className="font-mono text-cyan-200">set_factory_override</code>.
+                </p>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setViewScope('active')}
+                    className="inline-flex items-center gap-1.5 rounded border border-amber-500/45 bg-amber-500/20 px-2.5 py-1 font-mono text-[11px] font-semibold text-amber-200 transition hover:bg-amber-500/30"
+                  >
+                    Switch Back to Active
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('settings')}
+                    className="inline-flex items-center gap-1.5 rounded border border-[#243349] bg-[#101826] px-2.5 py-1 font-mono text-[11px] text-slate-300 transition hover:border-cyan-500/45 hover:text-cyan-200"
+                  >
+                    Upload Plan in Settings
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from app.analysis.factories import compute_plan_scope
 from app.analysis.rail_graph import RailGraph, build_rail_graph
 from app.analysis.trains import (
     TrainAnalysisResult,
@@ -158,20 +159,42 @@ def _find_train(analysis: TrainAnalysisResult, train_id: str) -> TrainDetail | N
 
 
 @router.get("/trains", response_model=TrainListResponse)
-async def list_trains() -> TrainListResponse:
+async def list_trains(plan_only: bool = Query(default=False)) -> TrainListResponse:
     rt = _get_runtime()
     world = getattr(rt, "world", None)
     if world is None:
-        return TrainListResponse.model_validate(load_mock_bundle("trains")["trains_list"])
+        mock = copy.deepcopy(load_mock_bundle("trains")["trains_list"])
+        mock["plan_only"] = plan_only
+        return TrainListResponse.model_validate(mock)
     analysis = _get_or_build_trains_analysis(rt, world)
     snap_id, save_hash = _get_snapshot_id_and_hash(rt, world)
+    trains_list = list(analysis.trains)
+    if plan_only:
+        get_facs = getattr(rt, "get_factories", None)
+        factories_res = get_facs(hide_legacy=False) if callable(get_facs) else getattr(rt, "factories", None)
+        plan_compare = (
+            rt.get_plan_compare()
+            if getattr(rt, "plan", None) is not None and callable(getattr(rt, "get_plan_compare", None))
+            else None
+        )
+        scope = compute_plan_scope(
+            factories_res,
+            trains_result=analysis,
+            plan_compare=plan_compare,
+        )
+        trains_list = [
+            tr
+            for tr in trains_list
+            if tr.train_id in scope.train_ids or tr.actor_id in scope.train_ids
+        ]
     summaries = [
         TrainSummary.model_validate(tr.model_dump(include=set(TrainSummary.model_fields.keys())))
-        for tr in analysis.trains
+        for tr in trains_list
     ]
     return TrainListResponse(
         snapshot_id=snap_id,
         save_hash=save_hash,
+        plan_only=plan_only,
         trains=summaries,
     )
 

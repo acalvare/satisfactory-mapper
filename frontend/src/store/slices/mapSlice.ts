@@ -30,9 +30,14 @@ export interface MapAlertCounts {
   info: number;
 }
 
+export type ViewScope = 'all' | 'active' | 'plan_only';
+
 export interface MapSlice {
   activeView: ViewId;
+  viewScope: ViewScope;
   hideLegacy: boolean;
+  planOnly: boolean;
+  inPlanFactoryCount: number;
   showRawStationNames: boolean;
   selectedFactoryId: string | null;
   selectedTrainId: string | null;
@@ -48,7 +53,9 @@ export interface MapSlice {
   lastSseEventAt: number | null;
   alertCounts: MapAlertCounts;
   setActiveView: (view: ViewId) => void;
+  setViewScope: (scope: ViewScope) => void;
   setHideLegacy: (hide: boolean) => void;
+  setInPlanFactoryCount: (count: number) => void;
   setShowRawStationNames: (show: boolean) => void;
   toggleShowRawStationNames: () => void;
   setSelectedFactoryId: (id: string | null) => void;
@@ -72,6 +79,27 @@ export interface MapSlice {
 let focusNonceCounter = 0;
 
 const SHOW_RAW_STATION_NAMES_KEY = 'satisfactory_mapper_show_raw_station_names';
+const VIEW_SCOPE_KEY = 'satisfactory_mapper_view_scope';
+
+function loadViewScope(): ViewScope {
+  try {
+    const raw = window.localStorage.getItem(VIEW_SCOPE_KEY);
+    if (raw === 'all' || raw === 'active' || raw === 'plan_only') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors in private mode
+  }
+  return 'active';
+}
+
+function saveViewScope(scope: ViewScope): void {
+  try {
+    window.localStorage.setItem(VIEW_SCOPE_KEY, scope);
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
 
 function loadShowRawStationNames(): boolean {
   try {
@@ -89,9 +117,14 @@ function saveShowRawStationNames(value: boolean): void {
   }
 }
 
+const initialViewScope = loadViewScope();
+
 export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) => ({
   activeView: 'map',
-  hideLegacy: true,
+  viewScope: initialViewScope,
+  hideLegacy: initialViewScope !== 'all',
+  planOnly: initialViewScope === 'plan_only',
+  inPlanFactoryCount: 0,
   showRawStationNames: loadShowRawStationNames(),
   selectedFactoryId: null,
   selectedTrainId: null,
@@ -121,7 +154,24 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
     info: 0,
   },
   setActiveView: (activeView) => set({ activeView }),
-  setHideLegacy: (hideLegacy) => set({ hideLegacy }),
+  setViewScope: (viewScope) => {
+    saveViewScope(viewScope);
+    set({
+      viewScope,
+      hideLegacy: viewScope !== 'all',
+      planOnly: viewScope === 'plan_only',
+    });
+  },
+  setHideLegacy: (hideLegacy) => {
+    const viewScope: ViewScope = hideLegacy ? 'active' : 'all';
+    saveViewScope(viewScope);
+    set({
+      viewScope,
+      hideLegacy,
+      planOnly: false,
+    });
+  },
+  setInPlanFactoryCount: (inPlanFactoryCount) => set({ inPlanFactoryCount }),
   setShowRawStationNames: (showRawStationNames) => {
     saveShowRawStationNames(showRawStationNames);
     set({ showRawStationNames });

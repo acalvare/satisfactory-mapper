@@ -393,6 +393,7 @@ class MapFactoryFootprint(BaseModel):
     health_status: FactoryHealthStatus
     inferred_flags: list[str] = Field(default_factory=list)
     is_legacy: bool = False
+    in_plan: bool = False
     power_mw: float = 0.0
     primary_outputs: list[ItemRate] = Field(default_factory=list)
     alert_count: int = 0
@@ -424,6 +425,8 @@ class WorldMapResponse(BaseModel):
     snapshot_id: int
     save_hash: str
     save_timestamp: str
+    plan_only: bool = False
+    in_plan_factory_count: int = 0
     bounds_m: Bounds2D
     terrain_calibration: TerrainCalibration
     rail_tracks: list[MapRailTrack] = Field(default_factory=list)
@@ -446,6 +449,7 @@ class FactorySummary(BaseModel):
     custom_name: str | None = None
     is_legacy: bool = False
     linked_plan_id: str | None = None
+    in_plan: bool = False
     centroid_m: Vec3M
     machine_count: int
     active_machines: int
@@ -465,6 +469,8 @@ class FactoryListResponse(BaseModel):
     snapshot_id: int
     save_hash: str
     hide_legacy: bool
+    plan_only: bool = False
+    in_plan_factory_count: int = 0
     factories: list[FactorySummary] = Field(default_factory=list)
 
 
@@ -530,6 +536,7 @@ class FactoryOverrideRequest(BaseModel):
     is_legacy: bool | None = None
     merged_into_key: str | None = None
     linked_plan_id: str | None = None
+    clear_linked_plan: bool = False
     notes: str | None = None
     manual_actor_ids: list[str] | None = None
 
@@ -882,6 +889,7 @@ class TrainDetail(TrainSummary):
 class TrainListResponse(BaseModel):
     snapshot_id: int
     save_hash: str
+    plan_only: bool = False
     trains: list[TrainSummary] = Field(default_factory=list)
 
 
@@ -1132,6 +1140,7 @@ class BalanceSheetResponse(BaseModel):
     snapshot_id: int
     save_hash: str
     hide_legacy: bool
+    plan_only: bool = False
     items: list[ItemBalanceRow] = Field(default_factory=list)
 
 
@@ -1288,6 +1297,7 @@ class MacroGraphResponse(BaseModel):
     snapshot_id: int
     save_hash: str
     hide_legacy: bool
+    plan_only: bool = False
     nodes: list[MacroGraphNode] = Field(default_factory=list)
     edges: list[MacroGraphEdge] = Field(default_factory=list)
 
@@ -1420,6 +1430,7 @@ class AlertListResponse(BaseModel):
     save_hash: str
     hide_legacy: bool
     include_muted: bool
+    plan_only: bool = False
     critical_count: int
     warning_count: int
     info_count: int
@@ -1550,6 +1561,7 @@ class TriageResponse(BaseModel):
     save_hash: str
     hide_legacy: bool
     include_muted: bool
+    plan_only: bool = False
     summary: TriageSummary
     top_fixes: list[TriageIncident] = Field(default_factory=list)
     expected_backpressure: list[TriageIncident] = Field(default_factory=list)

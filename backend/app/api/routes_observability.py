@@ -7,8 +7,15 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 
-from app.analysis.balance import get_item_locations as resolve_item_locations
+from app.analysis.alerts import analyze_alerts
+from app.analysis.balance import (
+    BalanceAnalysisResult,
+    analyze_balance,
+    build_macro_graph,
+    get_item_locations as resolve_item_locations,
+)
 from app.analysis.diff import compute_history_diff, get_history_trends
+from app.analysis.factories import PlanScope, compute_plan_scope
 from app.analysis.triage import build_triage, render_triage_markdown
 from app.infra.auth import require_api_key
 from app.runtime import get_runtime
@@ -33,18 +40,125 @@ from app.schemas import (
 router = APIRouter(prefix="/api", tags=["observability"])
 
 
+def _resolve_plan_scope(rt) -> PlanScope:
+    factories_res = rt.get_factories(hide_legacy=False)
+    trains_res = rt.get_trains()
+    power_res = rt.get_power()
+    plan_compare = rt.get_plan_compare() if rt.plan is not None else None
+    return compute_plan_scope(
+        factories_res,
+        trains_result=trains_res,
+        power_result=power_res,
+        plan_compare=plan_compare,
+    )
+
+
+def _compute_balance(rt, *, hide_legacy: bool, plan_only: bool) -> BalanceAnalysisResult:
+    if not plan_only:
+        return rt.get_balance(hide_legacy=hide_legacy)
+    if rt.world is None:
+        return BalanceAnalysisResult(
+            response=BalanceSheetResponse(
+                snapshot_id=rt.active_snapshot_id or 0,
+                save_hash=rt.active_save_hash,
+                hide_legacy=hide_legacy,
+                plan_only=True,
+                items=[],
+            ),
+            locations_by_item={},
+        )
+    scope = _resolve_plan_scope(rt)
+    return analyze_balance(
+        rt.world,
+        rt.catalog,
+        snapshot_id=rt.active_snapshot_id or 0,
+        save_hash=rt.active_save_hash,
+        hide_legacy=hide_legacy,
+        plan_only=True,
+        plan_scope=scope,
+        factories_result=rt.get_factories(hide_legacy=False),
+        trains_result=rt.get_trains(),
+        resources_result=rt.get_resources(),
+        buildings=rt._get_buildings(),
+    )
+
+
+def _compute_macro_graph(rt, *, hide_legacy: bool, plan_only: bool) -> MacroGraphResponse:
+    if not plan_only:
+        return rt.get_macro_graph(hide_legacy=hide_legacy)
+    if rt.world is None:
+        return MacroGraphResponse(
+            snapshot_id=rt.active_snapshot_id or 0,
+            save_hash=rt.active_save_hash,
+            hide_legacy=hide_legacy,
+            plan_only=True,
+            nodes=[],
+            edges=[],
+        )
+    scope = _resolve_plan_scope(rt)
+    return build_macro_graph(
+        rt.world,
+        rt.catalog,
+        snapshot_id=rt.active_snapshot_id or 0,
+        save_hash=rt.active_save_hash,
+        hide_legacy=hide_legacy,
+        plan_only=True,
+        plan_scope=scope,
+        factories_result=rt.get_factories(hide_legacy=False),
+        trains_result=rt.get_trains(),
+    )
+
+
+def _compute_alerts(
+    rt, *, hide_legacy: bool, include_muted: bool, plan_only: bool
+) -> AlertListResponse:
+    if not plan_only:
+        return rt.get_alerts(hide_legacy=hide_legacy, include_muted=include_muted)
+    if rt.world is None:
+        return AlertListResponse(
+            snapshot_id=rt.active_snapshot_id or 0,
+            save_hash=rt.active_save_hash,
+            hide_legacy=hide_legacy,
+            include_muted=include_muted,
+            plan_only=True,
+            critical_count=0,
+            warning_count=0,
+            info_count=0,
+            alerts=[],
+        )
+    scope = _resolve_plan_scope(rt)
+    return analyze_alerts(
+        snapshot_id=rt.active_snapshot_id or 0,
+        save_hash=rt.active_save_hash,
+        hide_legacy=hide_legacy,
+        include_muted=include_muted,
+        plan_only=True,
+        plan_scope=scope,
+        power_result=rt.get_power(),
+        factories_result=rt.get_factories(hide_legacy=False),
+        trains_result=rt.get_trains(),
+        rail_diagnostics=rt.get_rail_diagnostics(),
+        db=rt.db,
+    )
+
+
 @router.get("/balance", response_model=BalanceSheetResponse)
-async def get_balance_sheet(hide_legacy: bool = Query(default=True)) -> BalanceSheetResponse:
+async def get_balance_sheet(
+    hide_legacy: bool = Query(default=True),
+    plan_only: bool = Query(default=False),
+) -> BalanceSheetResponse:
     rt = get_runtime()
-    return rt.get_balance(hide_legacy=hide_legacy).response
+    return _compute_balance(rt, hide_legacy=hide_legacy, plan_only=plan_only).response
 
 
 @router.get("/balance/{item_class}/locations", response_model=ItemLocationsResponse)
 async def get_item_locations(
-    item_class: str, hide_legacy: bool = Query(default=False)
+    item_class: str,
+    hide_legacy: bool = Query(default=False),
+    plan_only: bool = Query(default=False),
 ) -> ItemLocationsResponse:
     rt = get_runtime()
-    bal = rt.get_balance(hide_legacy=hide_legacy)
+    bal = _compute_balance(rt, hide_legacy=hide_legacy, plan_only=plan_only)
     return resolve_item_locations(
         bal,
         item_class,
@@ -66,9 +180,12 @@ async def get_rail_diagnostics() -> RailDiagnosticsResponse:
 
 
 @router.get("/macro-graph", response_model=MacroGraphResponse)
-async def get_macro_graph(hide_legacy: bool = Query(default=True)) -> MacroGraphResponse:
+async def get_macro_graph(
+    hide_legacy: bool = Query(default=True),
+    plan_only: bool = Query(default=False),
+) -> MacroGraphResponse:
     rt = get_runtime()
-    return rt.get_macro_graph(hide_legacy=hide_legacy)
+    return _compute_macro_graph(rt, hide_legacy=hide_legacy, plan_only=plan_only)
 
 
 @router.get("/history/trends", response_model=HistoryTrendsResponse)
@@ -134,9 +251,15 @@ async def get_resources_audit() -> ResourcesAuditResponse:
 async def get_alerts(
     hide_legacy: bool = Query(default=True),
     include_muted: bool = Query(default=False),
+    plan_only: bool = Query(default=False),
 ) -> AlertListResponse:
     rt = get_runtime()
-    return rt.get_alerts(hide_legacy=hide_legacy, include_muted=include_muted)
+    return _compute_alerts(
+        rt,
+        hide_legacy=hide_legacy,
+        include_muted=include_muted,
+        plan_only=plan_only,
+    )
 
 
 @router.post(
@@ -182,25 +305,34 @@ async def get_plan_compare() -> PlanCompareResponse:
     return rt.get_plan_compare()
 
 
-def _compute_triage(*, hide_legacy: bool, include_muted: bool) -> TriageResponse:
+def _compute_triage(
+    *, hide_legacy: bool, include_muted: bool, plan_only: bool = False
+) -> TriageResponse:
     rt = get_runtime()
-    alerts_res = rt.get_alerts(hide_legacy=hide_legacy, include_muted=include_muted)
+    alerts_res = _compute_alerts(
+        rt,
+        hide_legacy=hide_legacy,
+        include_muted=include_muted,
+        plan_only=plan_only,
+    )
     if rt.world is None:
         return build_triage(
             alerts_res,
             hide_legacy=hide_legacy,
             include_muted=include_muted,
+            plan_only=plan_only,
         )
     return build_triage(
         alerts_res,
         factories_res=rt.get_factories(hide_legacy=False),
         trains_res=rt.get_trains(),
-        balance_res=rt.get_balance(hide_legacy=hide_legacy),
-        macro_graph=rt.get_macro_graph(hide_legacy=hide_legacy),
+        balance_res=_compute_balance(rt, hide_legacy=hide_legacy, plan_only=plan_only),
+        macro_graph=_compute_macro_graph(rt, hide_legacy=hide_legacy, plan_only=plan_only),
         power_res=rt.get_power(),
         plan_compare=rt.get_plan_compare(),
         hide_legacy=hide_legacy,
         include_muted=include_muted,
+        plan_only=plan_only,
     )
 
 
@@ -208,15 +340,25 @@ def _compute_triage(*, hide_legacy: bool, include_muted: bool) -> TriageResponse
 async def get_triage(
     hide_legacy: bool = Query(default=True),
     include_muted: bool = Query(default=False),
+    plan_only: bool = Query(default=False),
 ) -> TriageResponse:
-    return _compute_triage(hide_legacy=hide_legacy, include_muted=include_muted)
+    return _compute_triage(
+        hide_legacy=hide_legacy,
+        include_muted=include_muted,
+        plan_only=plan_only,
+    )
 
 
 @router.get("/triage/markdown", response_class=PlainTextResponse)
 async def get_triage_markdown(
     hide_legacy: bool = Query(default=True),
     include_muted: bool = Query(default=False),
+    plan_only: bool = Query(default=False),
 ) -> PlainTextResponse:
-    triage = _compute_triage(hide_legacy=hide_legacy, include_muted=include_muted)
+    triage = _compute_triage(
+        hide_legacy=hide_legacy,
+        include_muted=include_muted,
+        plan_only=plan_only,
+    )
     md = render_triage_markdown(triage)
     return PlainTextResponse(content=md, media_type="text/markdown; charset=utf-8")

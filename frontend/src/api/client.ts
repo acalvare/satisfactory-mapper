@@ -35,6 +35,19 @@ export interface FactoryStationFields {
   attached_station_ids?: string[];
 }
 
+export interface PlanScopeFactoryFields {
+  in_plan?: boolean;
+}
+
+export interface PlanScopeResponseFields {
+  plan_only?: boolean;
+  in_plan_factory_count?: number;
+}
+
+export interface FactoryOverridePlanFields {
+  clear_linked_plan?: boolean;
+}
+
 export interface StationOverrideRequest {
   factory_id: string | null;
   notes?: string | null;
@@ -57,11 +70,14 @@ export type MapRailTrack = Schemas['MapRailTrack'];
 export type MapRailSignal = Schemas['MapRailSignal'];
 export type MapTrainStation = Schemas['MapTrainStation'] & StationSemanticFields;
 export type MapActiveTrain = Schemas['MapActiveTrain'];
-export type MapFactoryFootprint = Schemas['MapFactoryFootprint'] & FactoryStationFields;
-export type WorldMapResponse = Omit<Schemas['WorldMapResponse'], 'stations' | 'factories'> & {
-  stations?: MapTrainStation[];
-  factories?: MapFactoryFootprint[];
-};
+export type MapFactoryFootprint = Schemas['MapFactoryFootprint'] &
+  FactoryStationFields &
+  PlanScopeFactoryFields;
+export type WorldMapResponse = Omit<Schemas['WorldMapResponse'], 'stations' | 'factories'> &
+  PlanScopeResponseFields & {
+    stations?: MapTrainStation[];
+    factories?: MapFactoryFootprint[];
+  };
 export type MapPowerCircuitSummary = Schemas['MapPowerCircuitSummary'];
 export type MapResourceNode = Schemas['MapResourceNode'];
 export type TerrainCalibration = Schemas['TerrainCalibration'];
@@ -72,10 +88,13 @@ export type ServerSaveRequest = Schemas['ServerSaveRequest'];
 export type ServerSaveResponse = Schemas['ServerSaveResponse'];
 export type ServerUploadRequest = Schemas['ServerUploadRequest'];
 export type ServerUploadResponse = Schemas['ServerUploadResponse'];
-export type FactorySummary = Schemas['FactorySummary'] & FactoryStationFields;
-export type FactoryListResponse = Omit<Schemas['FactoryListResponse'], 'factories'> & {
-  factories?: FactorySummary[];
-};
+export type FactorySummary = Schemas['FactorySummary'] &
+  FactoryStationFields &
+  PlanScopeFactoryFields;
+export type FactoryListResponse = Omit<Schemas['FactoryListResponse'], 'factories'> &
+  PlanScopeResponseFields & {
+    factories?: FactorySummary[];
+  };
 export type StationDetail = Schemas['StationDetail'] & StationSemanticFields;
 export type StationListResponse = Omit<Schemas['StationListResponse'], 'stations'> & {
   stations?: StationDetail[];
@@ -89,17 +108,21 @@ export type AttachedStationItem = Partial<StationDetail> &
     pos_m?: { x: number; y: number; z?: number };
   };
 export type FactoryDetail = Schemas['FactoryDetail'] &
-  FactoryStationFields & {
+  FactoryStationFields &
+  PlanScopeFactoryFields & {
     attached_stations?: AttachedStationItem[];
   };
-export type FactoryOverrideRequest = Schemas['FactoryOverrideRequest'];
+export type FactoryOverrideRequest = Omit<Schemas['FactoryOverrideRequest'], 'clear_linked_plan'> &
+  FactoryOverridePlanFields;
 export type FactoryOverrideResponse = Schemas['FactoryOverrideResponse'];
 export type FactoryLayout3D = Schemas['FactoryLayout3D'];
 export type FactoryFlow2D = Schemas['FactoryFlow2D'];
 export type MachineDetail = Schemas['MachineDetail'];
 export type ItemRate = Schemas['ItemRate'];
 export type TrainSummary = Schemas['TrainSummary'];
-export type TrainListResponse = Schemas['TrainListResponse'];
+export type TrainListResponse = Schemas['TrainListResponse'] & {
+  plan_only?: boolean;
+};
 export type TimetableStopDetailWithStation = Schemas['TimetableStopDetail'] & StationSemanticFields;
 export type TrainDetail = Omit<Schemas['TrainDetail'], 'stops'> & {
   stops?: TimetableStopDetailWithStation[];
@@ -113,17 +136,23 @@ export type PatchExportResponse = Schemas['PatchExportResponse'];
 export type ExportAuditListResponse = Schemas['ExportAuditListResponse'];
 export type ExportAuditRecord = Schemas['ExportAuditRecord'];
 export type MarkTestedRequest = Schemas['MarkTestedRequest'];
-export type BalanceSheetResponse = Schemas['BalanceSheetResponse'];
+export type BalanceSheetResponse = Schemas['BalanceSheetResponse'] & {
+  plan_only?: boolean;
+};
 export type ItemBalanceRow = Schemas['ItemBalanceRow'];
 export type ItemLocationsResponse = Schemas['ItemLocationsResponse'];
 export type PowerGridResponse = Schemas['PowerGridResponse'];
 export type RailDiagnosticsResponse = Schemas['RailDiagnosticsResponse'];
-export type MacroGraphResponse = Schemas['MacroGraphResponse'];
+export type MacroGraphResponse = Schemas['MacroGraphResponse'] & {
+  plan_only?: boolean;
+};
 export type HistoryTrendsResponse = Schemas['HistoryTrendsResponse'];
 export type HistoryDiffResponse = Schemas['HistoryDiffResponse'];
 export type ResourcesAuditResponse = Schemas['ResourcesAuditResponse'];
 export type AlertItem = Schemas['AlertItem'];
-export type AlertListResponse = Schemas['AlertListResponse'];
+export type AlertListResponse = Schemas['AlertListResponse'] & {
+  plan_only?: boolean;
+};
 export type AlertMuteRequest = Schemas['AlertMuteRequest'];
 export type AlertMuteResponse = Schemas['AlertMuteResponse'];
 
@@ -131,7 +160,9 @@ export type TriageDownstreamImpact = Schemas['TriageDownstreamImpact'];
 export type TriageIncident = Schemas['TriageIncident'];
 export type TriageBucket = TriageIncident['bucket'];
 export type TriageSummary = Schemas['TriageSummary'];
-export type TriageResponse = Schemas['TriageResponse'];
+export type TriageResponse = Schemas['TriageResponse'] & {
+  plan_only?: boolean;
+};
 export type PlanCompareResponse = Schemas['PlanCompareResponse'];
 export type EventPayload = Schemas['EventPayload'];
 export type CatalogUploadResponse = Schemas['CatalogUploadResponse'];
@@ -318,7 +349,7 @@ export const api = {
   rescanSnapshots: (signal?: AbortSignal) =>
     requestJson<RescanResponse>('/api/snapshots/rescan', { method: 'POST', signal }),
 
-  getWorldMap: (params?: { hide_legacy?: boolean }, signal?: AbortSignal) =>
+  getWorldMap: (params?: { hide_legacy?: boolean; plan_only?: boolean }, signal?: AbortSignal) =>
     requestJson<WorldMapResponse>(`/api/world/map${buildQuery(params)}`, { signal }),
 
   getSettings: (signal?: AbortSignal) =>
@@ -371,8 +402,10 @@ export const api = {
     requestJson<ServerUploadResponse>('/api/server/upload', { method: 'POST', body, signal }),
 
   // Factories & 3D
-  listFactories: (params?: { hide_legacy?: boolean }, signal?: AbortSignal) =>
-    requestJson<FactoryListResponse>(`/api/factories${buildQuery(params)}`, { signal }),
+  listFactories: (
+    params?: { hide_legacy?: boolean; plan_only?: boolean },
+    signal?: AbortSignal,
+  ) => requestJson<FactoryListResponse>(`/api/factories${buildQuery(params)}`, { signal }),
 
   getFactoryDetail: (factoryId: string, signal?: AbortSignal) =>
     requestJson<FactoryDetail>(`/api/factories/${encodeURIComponent(factoryId)}`, { signal }),
@@ -400,8 +433,20 @@ export const api = {
     ),
 
   // Trains, Stations & Surgical Patcher
-  listTrains: (signal?: AbortSignal) =>
-    requestJson<TrainListResponse>('/api/trains', { signal }),
+  listTrains: (
+    paramsOrSignal?: { plan_only?: boolean } | AbortSignal,
+    signal?: AbortSignal,
+  ) => {
+    const isSignal =
+      typeof AbortSignal !== 'undefined' && paramsOrSignal instanceof AbortSignal;
+    const params = isSignal
+      ? undefined
+      : (paramsOrSignal as { plan_only?: boolean } | undefined);
+    const effectiveSignal = isSignal ? paramsOrSignal : signal;
+    return requestJson<TrainListResponse>(`/api/trains${buildQuery(params)}`, {
+      signal: effectiveSignal,
+    });
+  },
 
   getTrainDetail: (trainId: string, signal?: AbortSignal) =>
     requestJson<TrainDetail>(`/api/trains/${encodeURIComponent(trainId)}`, { signal }),
@@ -445,8 +490,10 @@ export const api = {
     ),
 
   // Observability Suite
-  getBalanceSheet: (params?: { hide_legacy?: boolean }, signal?: AbortSignal) =>
-    requestJson<BalanceSheetResponse>(`/api/balance${buildQuery(params)}`, { signal }),
+  getBalanceSheet: (
+    params?: { hide_legacy?: boolean; plan_only?: boolean },
+    signal?: AbortSignal,
+  ) => requestJson<BalanceSheetResponse>(`/api/balance${buildQuery(params)}`, { signal }),
 
   getItemLocations: (itemClass: string, signal?: AbortSignal) =>
     requestJson<ItemLocationsResponse>(
@@ -460,8 +507,10 @@ export const api = {
   getRailDiagnostics: (signal?: AbortSignal) =>
     requestJson<RailDiagnosticsResponse>('/api/rails/diagnostics', { signal }),
 
-  getMacroGraph: (params?: { hide_legacy?: boolean }, signal?: AbortSignal) =>
-    requestJson<MacroGraphResponse>(`/api/macro-graph${buildQuery(params)}`, { signal }),
+  getMacroGraph: (
+    params?: { hide_legacy?: boolean; plan_only?: boolean },
+    signal?: AbortSignal,
+  ) => requestJson<MacroGraphResponse>(`/api/macro-graph${buildQuery(params)}`, { signal }),
 
   getHistoryTrends: (signal?: AbortSignal) =>
     requestJson<HistoryTrendsResponse>('/api/history/trends', { signal }),
@@ -473,17 +522,17 @@ export const api = {
     requestJson<ResourcesAuditResponse>('/api/resources', { signal }),
 
   getAlerts: (
-    params?: { hide_legacy?: boolean; include_muted?: boolean },
+    params?: { hide_legacy?: boolean; include_muted?: boolean; plan_only?: boolean },
     signal?: AbortSignal,
   ) => requestJson<AlertListResponse>(`/api/alerts${buildQuery(params)}`, { signal }),
 
   getTriage: (
-    params?: { hide_legacy?: boolean; include_muted?: boolean },
+    params?: { hide_legacy?: boolean; include_muted?: boolean; plan_only?: boolean },
     signal?: AbortSignal,
   ) => requestJson<TriageResponse>(`/api/triage${buildQuery(params)}`, { signal }),
 
   getTriageMarkdown: (
-    params?: { hide_legacy?: boolean; include_muted?: boolean },
+    params?: { hide_legacy?: boolean; include_muted?: boolean; plan_only?: boolean },
     signal?: AbortSignal,
   ) => requestText(`/api/triage/markdown${buildQuery(params)}`, { signal }),
 

@@ -16,6 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
+from app.analysis.factories import PlanScope, compute_plan_scope
 from app.analysis.power import (
     GENERATOR_SUPPLEMENTAL_WATER_M3_MIN,
     _compute_generator_rated_mw,
@@ -107,6 +108,8 @@ def analyze_balance(
     snapshot_id: int = 0,
     save_hash: str = "",
     hide_legacy: bool = False,
+    plan_only: bool = False,
+    plan_scope: PlanScope | None = None,
     factories_result: Any | None = None,
     trains_result: Any | None = None,
     resources_result: Any | None = None,
@@ -122,16 +125,29 @@ def analyze_balance(
         else extract_factory_buildings(world, include_inventories=True)
     )
 
-    # Factory membership & legacy status
+    # Factory membership, legacy status, and optional plan scope
     machine_to_factory: dict[str, str] = {}
     factory_names: dict[str, str] = {}
     legacy_factory_ids: set[str] = set()
     if factories_result is not None:
         machine_to_factory = dict(getattr(factories_result, "machine_to_factory", {}) or {})
-        for f in getattr(factories_result, "summaries", []) or []:
+        fac_iter = (
+            getattr(factories_result, "all_factories", None)
+            or getattr(factories_result, "summaries", None)
+            or getattr(factories_result, "factories", None)
+            or []
+        )
+        for f in fac_iter:
             factory_names[f.factory_id] = f.name
             if getattr(f, "is_legacy", False):
                 legacy_factory_ids.add(f.factory_id)
+
+    scope: PlanScope | None = None
+    if plan_only:
+        scope = plan_scope or compute_plan_scope(
+            factories_result,
+            trains_result=trains_result,
+        )
 
     # Resource audit rates by miner actor_id
     resource_rate_by_miner: dict[str, tuple[str | None, float]] = {}
@@ -163,15 +179,18 @@ def analyze_balance(
             return catalog.get_inventory_unit(item_cls)
         return "items"
 
-    def _is_hidden_legacy(actor_id: str) -> bool:
-        if not hide_legacy:
-            return False
+    def _is_excluded_building(actor_id: str) -> bool:
         fid = machine_to_factory.get(actor_id)
-        return fid is not None and fid in legacy_factory_ids
+        if plan_only:
+            assert scope is not None
+            return fid is None or fid not in scope.factory_ids
+        if hide_legacy:
+            return fid is not None and fid in legacy_factory_ids
+        return False
 
     # 1. Production buildings, extractors, generators, storage, fluid buffers, sinks
     for b in all_buildings:
-        if _is_hidden_legacy(b.actor_id):
+        if _is_excluded_building(b.actor_id):
             continue
 
         fid = machine_to_factory.get(b.actor_id)
@@ -334,6 +353,14 @@ def analyze_balance(
     if trains_result is not None and getattr(trains_result, "stations", None):
         station_by_id_schema = {s.station_id: s for s in trains_result.stations}
         for st in trains_result.stations:
+            if plan_only:
+                assert scope is not None
+                if (
+                    st.station_id not in scope.station_keys
+                    and st.actor_id not in scope.station_keys
+                    and st.parent_factory_id not in scope.factory_ids
+                ):
+                    continue
             for plat in st.platforms:
                 for inv in plat.inventory:
                     ic = inv.item_class
@@ -343,8 +370,8 @@ def analyze_balance(
                             kind="platform",
                             entity_id=plat.actor_id,
                             label=f"{st.name} Bay {plat.bay_index}",
-                            factory_id=None,
-                            factory_name=None,
+                            factory_id=st.parent_factory_id,
+                            factory_name=st.parent_factory_name,
                             pos_m=st.pos_m,
                             rate_per_min=round(plat.delta_rate_per_min or 0.0, 2),
                             stored_units=round(inv.quantity, 2),
@@ -352,6 +379,10 @@ def analyze_balance(
                         )
                     )
         for tr in getattr(trains_result, "trains", []) or []:
+            if plan_only:
+                assert scope is not None
+                if tr.train_id not in scope.train_ids and tr.actor_id not in scope.train_ids:
+                    continue
             for car_cap in tr.car_capacities:
                 if car_cap.item_class and car_cap.max_throughput_per_min > 0.0:
                     stats[car_cap.item_class]["rail_capacity"] += car_cap.max_throughput_per_min
@@ -392,6 +423,17 @@ def analyze_balance(
 
         for plat in raw_platforms:
             st_info = station_for_plat.get(plat.actor_id)
+            if plan_only:
+                assert scope is not None
+                if st_info is None:
+                    continue
+                st_obj = st_info[0]
+                if (
+                    st_obj.actor_id not in scope.station_keys
+                    and short_class_name(st_obj.actor_id) not in scope.station_keys
+                    and (not st_obj.identifier_path or st_obj.identifier_path not in scope.station_keys)
+                ):
+                    continue
             label = f"{st_info[0].name} Bay {st_info[1]}" if st_info else short_class_name(plat.actor_id)
             px, py, pz = unreal_cm_to_m(plat.pos_cm)
             pos_vec = Vec3M(x=round(px, 2), y=round(py, 2), z=round(pz, 2))
@@ -414,6 +456,17 @@ def analyze_balance(
 
         # Estimate rail capacity per item carried on trains (fallback loop time 6.0 min)
         for tr in raw_trains:
+            if plan_only:
+                assert scope is not None
+                visits_plan = bool(
+                    tr.timetable
+                    and any(
+                        s.station_identifier_path in scope.station_keys
+                        for s in tr.timetable.stops
+                    )
+                )
+                if not visits_plan and tr.actor_id not in scope.train_ids:
+                    continue
             est_loop_min = max(2.0, 2.0 * max(1, len(tr.timetable.stops) if tr.timetable else 1))
             for slot_idx, veh in enumerate(tr.vehicles):
                 if veh.vehicle_kind != "freight_wagon":
@@ -502,6 +555,7 @@ def analyze_balance(
         snapshot_id=snapshot_id,
         save_hash=save_hash,
         hide_legacy=hide_legacy,
+        plan_only=plan_only,
         items=rows,
     )
     return BalanceAnalysisResult(response=response, locations_by_item=dict(locations))
@@ -550,6 +604,8 @@ def build_macro_graph(
     snapshot_id: int = 0,
     save_hash: str = "",
     hide_legacy: bool = False,
+    plan_only: bool = False,
+    plan_scope: PlanScope | None = None,
     factories_result: Any | None = None,
     trains_result: Any | None = None,
 ) -> MacroGraphResponse:
@@ -558,11 +614,29 @@ def build_macro_graph(
     station_to_node: dict[str, str] = {}
     hidden_factory_ids: set[str] = set()
 
+    scope: PlanScope | None = None
+    if plan_only:
+        scope = plan_scope or compute_plan_scope(
+            factories_result,
+            trains_result=trains_result,
+        )
+
     # 1. Add factory nodes when factories_result is available
     if factories_result is not None:
         raw_st_to_fac: dict[str, str] = dict(getattr(factories_result, "station_to_factory", {}) or {})
-        for f in getattr(factories_result, "summaries", []) or []:
-            if hide_legacy and f.is_legacy:
+        fac_iter = (
+            getattr(factories_result, "all_factories", None)
+            or getattr(factories_result, "summaries", None)
+            or getattr(factories_result, "factories", None)
+            or []
+        )
+        for f in fac_iter:
+            if plan_only:
+                assert scope is not None
+                if f.factory_id not in scope.factory_ids:
+                    hidden_factory_ids.add(f.factory_id)
+                    continue
+            elif hide_legacy and f.is_legacy:
                 hidden_factory_ids.add(f.factory_id)
                 continue
             nodes_by_id[f.factory_id] = MacroGraphNode(
@@ -576,7 +650,7 @@ def build_macro_graph(
                 machine_count=f.machine_count,
             )
         for st_id, fac_id in raw_st_to_fac.items():
-            if fac_id not in hidden_factory_ids:
+            if fac_id not in hidden_factory_ids and fac_id in nodes_by_id:
                 station_to_node[st_id] = fac_id
 
     # 2. Load stations and trains (prefer trains_result, else direct domain extraction)
@@ -614,6 +688,8 @@ def build_macro_graph(
     def _ensure_station_node(st_key: str) -> str | None:
         if st_key in station_to_node:
             return station_to_node[st_key]
+        if plan_only:
+            return None
         info = station_meta.get(st_key)
         if info is None:
             return None
@@ -791,6 +867,7 @@ def build_macro_graph(
         snapshot_id=snapshot_id,
         save_hash=save_hash,
         hide_legacy=hide_legacy,
+        plan_only=plan_only,
         nodes=list(nodes_by_id.values()),
         edges=edges,
     )

@@ -221,9 +221,13 @@ export function FactoryDrawer() {
   const [isLegacy, setIsLegacy] = useState(false);
   const [mergedIntoKey, setMergedIntoKey] = useState('');
   const [linkedPlanId, setLinkedPlanId] = useState('');
+  const [planFactoryOptions, setPlanFactoryOptions] = useState<
+    Array<{ plan_id: string; plan_name: string }>
+  >([]);
   const [notes, setNotes] = useState('');
   const [splitActorIdsText, setSplitActorIdsText] = useState('');
   const [saving, setSaving] = useState(false);
+  const [removingFromPlan, setRemovingFromPlan] = useState(false);
   const [saveMessage, setSaveMessage] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
@@ -244,11 +248,22 @@ export function FactoryDrawer() {
       api.getFactoryDetail(selectedFactoryId, ctrl.signal),
       api.listFactories({ hide_legacy: false }, ctrl.signal).catch(() => null),
       api.listStations(ctrl.signal).catch(() => null),
+      api.getPlanCompare(ctrl.signal).catch(() => null),
     ])
-      .then(([facDetail, facList, stList]) => {
+      .then(([facDetail, facList, stList, planCompare]) => {
         setDetail(facDetail);
         setAllFactories(facList?.factories ?? []);
         setAllStations(stList?.stations ?? []);
+        if (planCompare?.plan_loaded && Array.isArray(planCompare.factories)) {
+          setPlanFactoryOptions(
+            planCompare.factories.map((pf) => ({
+              plan_id: pf.plan_id,
+              plan_name: pf.plan_name,
+            })),
+          );
+        } else {
+          setPlanFactoryOptions([]);
+        }
         setCustomName(facDetail.custom_name ?? facDetail.name ?? '');
         setIsLegacy(facDetail.is_legacy);
         setMergedIntoKey(facDetail.merged_into_key ?? '');
@@ -431,11 +446,15 @@ export function FactoryDrawer() {
         .map((s) => s.trim())
         .filter(Boolean);
 
+      const trimmedLinkedPlanId = linkedPlanId.trim();
+      const shouldClearLinkedPlan = !trimmedLinkedPlanId && Boolean(detail.linked_plan_id);
+
       await api.patchFactoryOverride(detail.factory_id, {
         custom_name: customName.trim() || null,
         is_legacy: isLegacy,
         merged_into_key: mergedIntoKey.trim() || null,
-        linked_plan_id: linkedPlanId.trim() || null,
+        linked_plan_id: trimmedLinkedPlanId || null,
+        clear_linked_plan: shouldClearLinkedPlan || undefined,
         notes: notes.trim() || null,
         manual_actor_ids: manualActors.length > 0 ? manualActors : null,
       });
@@ -448,6 +467,27 @@ export function FactoryDrawer() {
       });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleRemoveFromPlan = async () => {
+    if (!detail) return;
+    setRemovingFromPlan(true);
+    setSaveMessage(null);
+    try {
+      await api.patchFactoryOverride(detail.factory_id, {
+        clear_linked_plan: true,
+      });
+      setLinkedPlanId('');
+      setSaveMessage({ kind: 'ok', text: 'Factory unlinked from active plan.' });
+      bumpDataVersion();
+    } catch (err: unknown) {
+      setSaveMessage({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Unable to remove factory from plan.',
+      });
+    } finally {
+      setRemovingFromPlan(false);
     }
   };
 
@@ -472,6 +512,12 @@ export function FactoryDrawer() {
               <h2 className="truncate text-sm font-semibold text-slate-100">
                 {detail?.name ?? selectedFactoryId}
               </h2>
+              {detail?.in_plan && (
+                <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-200">
+                  <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
+                  In Plan
+                </span>
+              )}
               {detail?.is_legacy && <LegacyBadge />}
             </div>
             <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-400">
@@ -1158,13 +1204,45 @@ export function FactoryDrawer() {
                       </label>
                       <input
                         type="text"
+                        list="factory-drawer-plan-id-options"
                         value={linkedPlanId}
                         onChange={(e) => setLinkedPlanId(e.target.value)}
                         placeholder="e.g. mf-hmf-main"
                         className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
                       />
+                      {planFactoryOptions.length > 0 && (
+                        <datalist id="factory-drawer-plan-id-options">
+                          {planFactoryOptions.map((opt) => (
+                            <option key={opt.plan_id} value={opt.plan_id}>
+                              {opt.plan_name}
+                            </option>
+                          ))}
+                        </datalist>
+                      )}
                     </div>
                   </div>
+
+                  {detail.linked_plan_id && (
+                    <div className="flex items-center justify-between gap-2 rounded border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2">
+                      <div className="min-w-0">
+                        <div className="font-mono text-[10px] uppercase text-cyan-200">
+                          Linked Plan Membership
+                        </div>
+                        <div className="truncate font-mono text-[11px] text-slate-200">
+                          {detail.linked_plan_id}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={removingFromPlan || saving}
+                        onClick={handleRemoveFromPlan}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 font-mono text-[10px] font-semibold text-rose-200 transition hover:bg-rose-500/25 disabled:opacity-50"
+                      >
+                        <Unlink className="h-3 w-3" />
+                        {removingFromPlan ? 'Removing...' : 'Remove from Plan'}
+                      </button>
+                    </div>
+                  )}
 
                   <div>
                     <label className="mb-1 block font-mono text-[10px] uppercase text-slate-400">

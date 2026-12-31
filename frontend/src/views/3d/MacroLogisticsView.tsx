@@ -461,6 +461,7 @@ function computeMacroPositions(
 
 export function MacroLogisticsView() {
   const hideLegacy = useAppStore((s) => s.hideLegacy);
+  const planOnly = useAppStore((s) => s.planOnly);
   const dataVersion = useAppStore((s) => s.dataVersion);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const focusMapOn = useAppStore((s) => s.focusMapOn);
@@ -510,9 +511,9 @@ export function MacroLogisticsView() {
     setError(null);
 
     Promise.all([
-      api.getMacroGraph({ hide_legacy: hideLegacy }, ctrl.signal),
-      api.listFactories({ hide_legacy: hideLegacy }, ctrl.signal).catch(() => null),
-      api.listTrains(ctrl.signal).catch(() => null),
+      api.getMacroGraph({ hide_legacy: hideLegacy, plan_only: planOnly }, ctrl.signal),
+      api.listFactories({ hide_legacy: hideLegacy, plan_only: planOnly }, ctrl.signal).catch(() => null),
+      api.listTrains({ plan_only: planOnly }, ctrl.signal).catch(() => null),
     ])
       .then(([macroRes, facRes, trainRes]) => {
         if (ctrl.signal.aborted) return;
@@ -541,7 +542,7 @@ export function MacroLogisticsView() {
       });
 
     return () => ctrl.abort();
-  }, [hideLegacy, dataVersion, reloadNonce]);
+  }, [hideLegacy, planOnly, dataVersion, reloadNonce]);
 
   const uniqueItems = useMemo(() => {
     const map = new Map<string, { itemClass: string; name: string; color: string; count: number }>();
@@ -740,7 +741,7 @@ export function MacroLogisticsView() {
     handleEdgeClick,
   ]);
 
-  const layoutKey = `${layoutMode}-${graph?.snapshot_id ?? 0}-${hideLegacy ? 'h' : 's'}`;
+  const layoutKey = `${layoutMode}-${graph?.snapshot_id ?? 0}-${hideLegacy ? 'h' : 's'}-${planOnly ? 'p' : 'a'}`;
 
   useEffect(() => {
     const layoutChanged = prevLayoutKeyRef.current !== layoutKey;
@@ -845,9 +846,17 @@ export function MacroLogisticsView() {
             <GitFork className="h-4 w-4" />
           </div>
           <div>
-            <h1 className="text-sm font-semibold text-slate-100">
-              Macro Factory Logistics Graph
-            </h1>
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-sm font-semibold text-slate-100">
+                Macro Factory Logistics Graph
+              </h1>
+              {planOnly && (
+                <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                  <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
+                  Scope: Plan Only
+                </span>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-x-3 font-mono text-[10px] text-slate-400">
               <span className="cad-num">{stats.nodes} nodes</span>
               <span className="cad-num">{stats.edges} routes ({stats.trainRoutes} rail)</span>
@@ -1070,7 +1079,9 @@ export function MacroLogisticsView() {
               No inter-factory logistics routes found
             </div>
             <p className="max-w-md font-mono text-xs text-slate-400">
-              Try disabling Hide Legacy in the top bar or rescanning the latest save snapshot.
+              {planOnly
+                ? 'No routes connect factories in the active plan. Switch the top-bar scope to Active or All, or link factories to your plan.'
+                : 'Try switching the top-bar scope to All or rescanning the latest save snapshot.'}
             </p>
           </div>
         ) : (

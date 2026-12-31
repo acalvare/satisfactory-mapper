@@ -129,6 +129,7 @@ async function copyTextToClipboard(text: string): Promise<void> {
 export function AlertCenter() {
   const hideLegacy = useAppStore((s) => s.hideLegacy);
   const setHideLegacy = useAppStore((s) => s.setHideLegacy);
+  const planOnly = useAppStore((s) => s.planOnly);
   const includeMutedAlerts = useAppStore((s) => s.includeMutedAlerts);
   const setIncludeMutedAlerts = useAppStore((s) => s.setIncludeMutedAlerts);
   const setAlertDrawerOpen = useAppStore((s) => s.setAlertDrawerOpen);
@@ -184,7 +185,7 @@ export function AlertCenter() {
 
       const alertsPromise = api
         .getAlerts(
-          { hide_legacy: hideLegacy, include_muted: includeMutedAlerts },
+          { hide_legacy: hideLegacy, include_muted: includeMutedAlerts, plan_only: planOnly },
           signal,
         )
         .then((res) => ({ ok: true as const, value: res }))
@@ -192,7 +193,7 @@ export function AlertCenter() {
 
       const triagePromise = api
         .getTriage(
-          { hide_legacy: hideLegacy, include_muted: includeMutedAlerts },
+          { hide_legacy: hideLegacy, include_muted: includeMutedAlerts, plan_only: planOnly },
           signal,
         )
         .then((res) => ({ ok: true as const, value: res }))
@@ -242,7 +243,7 @@ export function AlertCenter() {
           if (!signal?.aborted) setLoading(false);
         });
     },
-    [hideLegacy, includeMutedAlerts, setAlertCounts],
+    [hideLegacy, planOnly, includeMutedAlerts, setAlertCounts],
   );
 
   useEffect(() => {
@@ -348,6 +349,7 @@ export function AlertCenter() {
       const markdown = await api.getTriageMarkdown({
         hide_legacy: hideLegacy,
         include_muted: includeMutedAlerts,
+        plan_only: planOnly,
       });
       await copyTextToClipboard(markdown);
       setCopyStatus('copied');
@@ -1183,7 +1185,15 @@ export function AlertCenter() {
                 <BellRing className="h-4 w-4" />
               </div>
               <div>
-                <h2 className="text-sm font-semibold text-slate-100">Alert Center</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-slate-100">Alert Center</h2>
+                  {planOnly && (
+                    <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                      <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
+                      Scope: Plan Only
+                    </span>
+                  )}
+                </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px]">
                   <span className="cad-num text-rose-300">
                     {data?.critical_count ?? 0} critical

@@ -14,7 +14,6 @@ import {
   ChevronRight,
   ClipboardCheck,
   Database,
-  EyeOff,
   Factory,
   GitFork,
   History,
@@ -110,8 +109,12 @@ interface SearchHit {
 export function Layout({ children }: { children: ReactNode }) {
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
+  const viewScope = useAppStore((s) => s.viewScope);
+  const setViewScope = useAppStore((s) => s.setViewScope);
   const hideLegacy = useAppStore((s) => s.hideLegacy);
-  const setHideLegacy = useAppStore((s) => s.setHideLegacy);
+  const planOnly = useAppStore((s) => s.planOnly);
+  const inPlanFactoryCount = useAppStore((s) => s.inPlanFactoryCount);
+  const setInPlanFactoryCount = useAppStore((s) => s.setInPlanFactoryCount);
   const showRawStationNames = useAppStore((s) => s.showRawStationNames);
   const toggleShowRawStationNames = useAppStore((s) => s.toggleShowRawStationNames);
   const alertDrawerOpen = useAppStore((s) => s.alertDrawerOpen);
@@ -215,7 +218,10 @@ export function Layout({ children }: { children: ReactNode }) {
       });
 
     api
-      .getAlerts({ hide_legacy: hideLegacy, include_muted: false }, ctrl.signal)
+      .getAlerts(
+        { hide_legacy: hideLegacy, include_muted: false, plan_only: planOnly },
+        ctrl.signal,
+      )
       .then((res) => {
         setAlertCounts({
           critical: res.critical_count,
@@ -227,8 +233,27 @@ export function Layout({ children }: { children: ReactNode }) {
         // Ignore when backend offline
       });
 
+    api
+      .listFactories({ hide_legacy: false }, ctrl.signal)
+      .then((res) => {
+        if (typeof res.in_plan_factory_count === 'number') {
+          setInPlanFactoryCount(res.in_plan_factory_count);
+        }
+      })
+      .catch(() => {
+        // Ignore when backend offline
+      });
+
     return () => ctrl.abort();
-  }, [dataVersion, hideLegacy, activeSnapshotId, setActiveSnapshot, setAlertCounts]);
+  }, [
+    dataVersion,
+    hideLegacy,
+    planOnly,
+    activeSnapshotId,
+    setActiveSnapshot,
+    setAlertCounts,
+    setInPlanFactoryCount,
+  ]);
 
   // Cmd+K / Ctrl+K shortcut for Global Quick-Search
   useEffect(() => {
@@ -277,6 +302,7 @@ export function Layout({ children }: { children: ReactNode }) {
 
     for (const f of searchIndex.factories) {
       if (hideLegacy && f.is_legacy) continue;
+      if (planOnly && !(f.in_plan ?? Boolean(f.linked_plan_id))) continue;
       if (
         !q ||
         f.name.toLowerCase().includes(q) ||
@@ -346,7 +372,7 @@ export function Layout({ children }: { children: ReactNode }) {
     }
 
     return hits.slice(0, 24);
-  }, [searchIndex, searchQuery, hideLegacy, showRawStationNames]);
+  }, [searchIndex, searchQuery, hideLegacy, planOnly, showRawStationNames]);
 
   useEffect(() => {
     setActiveSearchIdx(0);
@@ -572,7 +598,7 @@ export function Layout({ children }: { children: ReactNode }) {
           </div>
         </div>
 
-        {/* Right: Mobile Alerts, Quick Search, Hide Legacy, Staged Patches Pill, API Key */}
+        {/* Right: Mobile Alerts, Quick Search, 3-Way Scope Pill, Raw Names, Staged Patches, API Key */}
         <div className="flex max-w-full items-center gap-1.5 overflow-x-auto pb-0.5 sm:gap-2 md:overflow-visible md:pb-0">
           <button
             type="button"
@@ -610,20 +636,54 @@ export function Layout({ children }: { children: ReactNode }) {
             </kbd>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setHideLegacy(!hideLegacy)}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition sm:px-2.5 ${
-              hideLegacy
-                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
-                : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
-            }`}
-            title="Toggle global Hide Legacy filter across Map, Alerts, Balance, and Macro views"
+          <div
+            role="group"
+            aria-label="Global factory scope filter"
+            className="inline-flex shrink-0 items-center rounded border border-[#243349] bg-[#0e141f] p-0.5 font-mono text-[11px]"
           >
-            <EyeOff className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Hide Legacy</span>
-            <span className="text-[10px] font-semibold">{hideLegacy ? 'ON' : 'OFF'}</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setViewScope('all')}
+              aria-pressed={viewScope === 'all'}
+              title="Show all factories including legacy clusters"
+              className={`rounded px-2 py-0.5 transition ${
+                viewScope === 'all'
+                  ? 'border border-slate-500/50 bg-slate-700/70 font-semibold text-slate-100'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              All
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewScope('active')}
+              aria-pressed={viewScope === 'active'}
+              title="Active scope: hide legacy factories across Map, Alerts, Balance, and Macro views"
+              className={`rounded px-2 py-0.5 transition ${
+                viewScope === 'active'
+                  ? 'border border-amber-500/45 bg-amber-500/20 font-semibold text-amber-200'
+                  : 'border border-transparent text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Active
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewScope('plan_only')}
+              aria-pressed={viewScope === 'plan_only'}
+              title="Plan Only scope: filter Map, Trains, Alerts, Balance, and Macro views to factories in the active plan"
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition ${
+                viewScope === 'plan_only'
+                  ? 'border border-cyan-500/50 bg-cyan-500/20 font-semibold text-cyan-200 shadow-[0_0_8px_rgba(6,182,212,0.18)]'
+                  : 'border border-transparent text-slate-400 hover:text-cyan-200'
+              }`}
+            >
+              <span>Plan Only</span>
+              {inPlanFactoryCount > 0 && (
+                <span className="cad-num text-[10px] opacity-90">({inPlanFactoryCount})</span>
+              )}
+            </button>
+          </div>
 
           <button
             type="button"

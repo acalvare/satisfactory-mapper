@@ -208,12 +208,174 @@ class FactoryAnalysisResult:
     station_terminals: dict[str, FactoryTerminalStation] = field(default_factory=dict)
     platform_traced_items: dict[str, tuple[str, str]] = field(default_factory=dict)
     factory_extractors: dict[str, list[FactoryExtractorDetail]] = field(default_factory=dict)
+    in_plan_factory_ids: set[str] = field(default_factory=set)
 
     def get_factory(self, factory_id: str) -> FactoryDetail | None:
         for fac in self.all_factories or self.factories:
             if fac.factory_id == factory_id:
                 return fac
         return None
+
+
+@dataclass
+class PlanScope:
+    """Resolved set of in-plan factories and their attached stations, trains, and power circuits."""
+
+    factory_ids: set[str] = field(default_factory=set)
+    station_keys: set[str] = field(default_factory=set)
+    train_ids: set[str] = field(default_factory=set)
+    circuit_ids: set[int] = field(default_factory=set)
+    actor_ids: set[str] = field(default_factory=set)
+
+
+def compute_plan_scope(
+    factories_result: Any | None,
+    *,
+    trains_result: Any | None = None,
+    power_result: Any | None = None,
+    plan_compare: Any | None = None,
+) -> PlanScope:
+    """Resolve in-plan factories, attached stations, visiting trains, and serving power circuits.
+
+    A factory is in-plan iff `not factory.is_legacy` AND (`factory.in_plan` OR
+    `bool(factory.linked_plan_id)` OR `plan_compare` matched it to a planned factory).
+    """
+    scope = PlanScope()
+    if factories_result is None:
+        return scope
+
+    plan_matched_ids: set[str] = set()
+    if plan_compare is not None and bool(getattr(plan_compare, "plan_loaded", False)):
+        for pf in getattr(plan_compare, "factories", None) or []:
+            mfid = getattr(pf, "matched_factory_id", None)
+            if mfid:
+                plan_matched_ids.add(str(mfid))
+
+    all_facs: list[Any] = []
+    if isinstance(factories_result, (list, tuple)):
+        all_facs = list(factories_result)
+    elif isinstance(factories_result, dict):
+        all_facs = list(factories_result.values())
+    else:
+        for attr in ("all_factories", "factories", "summaries"):
+            val = getattr(factories_result, attr, None)
+            if val:
+                all_facs = list(val)
+                break
+
+    for fac in all_facs:
+        fid = str(getattr(fac, "factory_id", "") or "")
+        if not fid:
+            continue
+        is_legacy = bool(getattr(fac, "is_legacy", False))
+        is_in_plan = (not is_legacy) and (
+            bool(getattr(fac, "in_plan", False))
+            or bool(getattr(fac, "linked_plan_id", None))
+            or (fid in plan_matched_ids)
+        )
+        if is_in_plan:
+            scope.factory_ids.add(fid)
+
+    if not scope.factory_ids:
+        return scope
+
+    # Collect actors (machines, factory members, linked extractors)
+    machine_to_factory = getattr(factories_result, "machine_to_factory", None) or {}
+    for aid, fid in machine_to_factory.items():
+        if fid in scope.factory_ids:
+            scope.actor_ids.add(str(aid))
+
+    factory_members = getattr(factories_result, "factory_members", None) or {}
+    for fid in scope.factory_ids:
+        for aid in factory_members.get(fid, ()) or ():
+            scope.actor_ids.add(str(aid))
+
+    for fac in all_facs:
+        fid = str(getattr(fac, "factory_id", "") or "")
+        if fid not in scope.factory_ids:
+            continue
+        for m in getattr(fac, "machines", None) or []:
+            maid = getattr(m, "actor_id", None)
+            if maid:
+                scope.actor_ids.add(str(maid))
+        for ext in getattr(fac, "extractors", None) or []:
+            eaid = getattr(ext, "actor_id", None)
+            if eaid:
+                scope.actor_ids.add(str(eaid))
+        for sid in getattr(fac, "attached_station_ids", None) or []:
+            if sid:
+                scope.station_keys.add(str(sid))
+                scope.station_keys.add(short_class_name(str(sid)))
+        for sid in getattr(fac, "serving_stations", None) or []:
+            if sid:
+                scope.station_keys.add(str(sid))
+                scope.station_keys.add(short_class_name(str(sid)))
+
+    # Collect attached station keys from station_to_factory and trains_result.stations
+    station_to_factory = getattr(factories_result, "station_to_factory", None) or {}
+    for st_key, fid in station_to_factory.items():
+        if fid in scope.factory_ids:
+            scope.station_keys.add(str(st_key))
+            scope.station_keys.add(short_class_name(str(st_key)))
+
+    if trains_result is not None:
+        for st in getattr(trains_result, "stations", None) or []:
+            sid = str(getattr(st, "station_id", "") or "")
+            aid = str(getattr(st, "actor_id", "") or "")
+            ipath = str(getattr(st, "identifier_path", "") or "")
+            pfid = getattr(st, "parent_factory_id", None)
+            if (
+                (pfid and str(pfid) in scope.factory_ids)
+                or (sid and sid in scope.station_keys)
+                or (aid and aid in scope.station_keys)
+                or (ipath and ipath in scope.station_keys)
+            ):
+                if sid:
+                    scope.station_keys.add(sid)
+                if aid:
+                    scope.station_keys.add(aid)
+                    scope.station_keys.add(short_class_name(aid))
+                if ipath:
+                    scope.station_keys.add(ipath)
+                for tid in getattr(st, "serving_train_ids", None) or []:
+                    if tid:
+                        scope.train_ids.add(str(tid))
+
+        # Collect trains visiting at least one station attached to an in-plan factory
+        for tr in getattr(trains_result, "trains", None) or []:
+            visits_plan_station = False
+            for stop in getattr(tr, "stops", None) or []:
+                stop_sid = str(getattr(stop, "station_id", "") or "")
+                stop_ipath = str(getattr(stop, "station_identifier_path", "") or "")
+                if (
+                    (stop_sid and stop_sid in scope.station_keys)
+                    or (stop_ipath and stop_ipath in scope.station_keys)
+                ):
+                    visits_plan_station = True
+                    break
+            if visits_plan_station:
+                tid = str(getattr(tr, "train_id", "") or "")
+                taid = str(getattr(tr, "actor_id", "") or "")
+                if tid:
+                    scope.train_ids.add(tid)
+                if taid:
+                    scope.train_ids.add(taid)
+
+    # Collect power circuits serving in-plan factories
+    if power_result is not None:
+        actor_to_circuit = getattr(power_result, "actor_to_circuit", None) or {}
+        for aid in scope.actor_ids:
+            cid = actor_to_circuit.get(aid)
+            if cid is not None:
+                scope.circuit_ids.add(int(cid))
+        power_resp = getattr(power_result, "response", None)
+        for circuit in getattr(power_resp, "circuits", None) or []:
+            for tc in getattr(circuit, "top_consumers", None) or []:
+                if getattr(tc, "factory_id", None) in scope.factory_ids:
+                    scope.circuit_ids.add(int(circuit.circuit_id))
+                    break
+
+    return scope
 
 
 # ---------------------------------------------------------------------------
@@ -496,6 +658,21 @@ def _resolve_station_overrides(
     except Exception:
         pass
     return {}
+
+
+def _resolve_active_plan(plan: Any | None) -> Any | None:
+    """Use explicit plan or read from active AppRuntime singleton if already initialized."""
+    if plan is not None:
+        return plan
+    try:
+        import app.runtime as _rt_mod
+
+        rt = getattr(_rt_mod, "_RUNTIME_SINGLETON", None)
+        if rt is not None:
+            return getattr(rt, "plan", None)
+    except Exception:
+        pass
+    return None
 
 
 def _spline_length_m(points: list[SplinePointData]) -> float:
@@ -1876,9 +2053,11 @@ def analyze_factories(
     overrides: dict[str, dict[str, Any]] | None = None,
     *,
     hide_legacy: bool = False,
+    plan_only: bool = False,
     power_circuits: dict[str, Any] | None = None,
     belt_cut_threshold_m: float = 120.0,
     station_overrides: dict[str, dict[str, Any]] | None = None,
+    plan: Any | None = None,
 ) -> FactoryAnalysisResult:
     """Cluster microfactories, trace belt/pipe items, and compute net flows & health."""
     overrides_map = overrides or {}
@@ -2802,6 +2981,7 @@ def analyze_factories(
             custom_name=custom_name,
             is_legacy=is_legacy,
             linked_plan_id=linked_plan_id,
+            in_plan=(not is_legacy) and bool(linked_plan_id),
             centroid_m=Vec3M(x=cx, y=cy, z=cz),
             machine_count=len(machines),
             active_machines=active_machines,
@@ -2827,11 +3007,44 @@ def analyze_factories(
 
     all_factory_details.sort(key=lambda f: (-f.machine_count, f.name.lower(), f.factory_id))
 
-    visible_details = (
-        [f for f in all_factory_details if not f.is_legacy]
-        if hide_legacy
-        else list(all_factory_details)
-    )
+    # Populate `in_plan`: not legacy AND (manual linked_plan_id OR plan_compare auto-match)
+    active_plan = _resolve_active_plan(plan)
+    plan_matched_ids: set[str] = set()
+    if active_plan is not None:
+        try:
+            from app.analysis.plan_compare import _compare_factories
+
+            class _FacStub:
+                def __init__(self, items: list[FactoryDetail]) -> None:
+                    self.summaries = items
+                    self.factories = items
+
+            comparisons, _stats = _compare_factories(
+                active_plan, _FacStub(all_factory_details), overrides_map
+            )
+            for pf in comparisons:
+                if pf.matched_factory_id:
+                    plan_matched_ids.add(pf.matched_factory_id)
+        except Exception:
+            plan_matched_ids = set()
+
+    in_plan_factory_ids: set[str] = set()
+    for idx, fac in enumerate(all_factory_details):
+        is_in_plan = (not fac.is_legacy) and (
+            bool(fac.linked_plan_id) or (fac.factory_id in plan_matched_ids)
+        )
+        if is_in_plan:
+            in_plan_factory_ids.add(fac.factory_id)
+        if fac.in_plan != is_in_plan:
+            all_factory_details[idx] = fac.model_copy(update={"in_plan": is_in_plan})
+
+    if plan_only:
+        visible_details = [f for f in all_factory_details if f.in_plan]
+    elif hide_legacy:
+        visible_details = [f for f in all_factory_details if not f.is_legacy]
+    else:
+        visible_details = list(all_factory_details)
+
     summaries = [
         FactorySummary(
             factory_id=f.factory_id,
@@ -2839,6 +3052,7 @@ def analyze_factories(
             custom_name=f.custom_name,
             is_legacy=f.is_legacy,
             linked_plan_id=f.linked_plan_id,
+            in_plan=f.in_plan,
             centroid_m=f.centroid_m,
             machine_count=f.machine_count,
             active_machines=f.active_machines,
@@ -2873,16 +3087,19 @@ def analyze_factories(
         station_terminals=station_terminals,
         platform_traced_items=platform_traced_items,
         factory_extractors=factory_extractors,
+        in_plan_factory_ids=in_plan_factory_ids,
     )
 
 
 __all__ = [
     "ExtractedWorldCache",
     "FactoryAnalysisResult",
+    "PlanScope",
     "analyze_factories",
     "build_concise_station_label",
     "compute_direction_mismatch",
     "compute_physical_direction",
+    "compute_plan_scope",
     "compute_platform_fill_pct",
     "normalize_station_base_name",
 ]

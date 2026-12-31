@@ -64,14 +64,27 @@ class _MockRouter:
     def __call__(self, req: Any, timeout: float = 30.0) -> _FakeHTTPResponse:
         method = req.get_method()
         full_url = req.full_url
-        body_raw = req.data.decode("utf-8") if req.data else None
+        body_bytes = req.data if req.data else None
         headers = {k.lower(): v for k, v in req.header_items()}
+        content_type = headers.get("content-type", "")
+        parsed_body: Any = None
+        raw_text: str | None = None
+        if body_bytes is not None:
+            raw_text = body_bytes.decode("utf-8", errors="replace")
+            if "application/json" in content_type or not content_type.startswith("multipart/"):
+                try:
+                    parsed_body = json.loads(raw_text)
+                except json.JSONDecodeError:
+                    parsed_body = raw_text
+            else:
+                parsed_body = raw_text
         self.calls.append(
             {
                 "method": method,
                 "url": full_url,
                 "headers": headers,
-                "body": json.loads(body_raw) if body_raw else None,
+                "body": parsed_body,
+                "raw_body": raw_text,
             }
         )
         # Match full URL suffix after host (path + query) first, then path only
@@ -102,6 +115,10 @@ EXPECTED_TOOL_NAMES = {
     "get_power_grid",
     "get_plan_comparison",
     "preview_patch",
+    "set_factory_override",
+    "bulk_set_factory_overrides",
+    "set_station_override",
+    "upload_plan",
 }
 
 
@@ -141,7 +158,7 @@ def test_mcp_initialize_ping_and_notification() -> None:
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
 
-def test_mcp_tools_list_exposes_exact_10_read_only_tools() -> None:
+def test_mcp_tools_list_exposes_exact_14_safe_tools() -> None:
     client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
     resp = mcp_server.handle_jsonrpc_message(
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
@@ -149,14 +166,24 @@ def test_mcp_tools_list_exposes_exact_10_read_only_tools() -> None:
     )
     assert resp is not None
     tools = resp["result"]["tools"]
-    assert len(tools) == 10
+    assert len(tools) == 14
     names = {t["name"] for t in tools}
     assert names == EXPECTED_TOOL_NAMES
+    tools_by_name = {t["name"]: t for t in tools}
     for tool in tools:
         assert tool["inputSchema"]["type"] == "object"
-        # Guardrail: no export/upload/load mutation tools exposed
+        # Guardrail: no .sav export or Dedicated Server save-write tools exposed
         assert "export" not in tool["name"]
-        assert "upload" not in tool["name"]
+        assert "server" not in tool["name"]
+        assert "save" not in tool["name"]
+        if "upload" in tool["name"]:
+            assert tool["name"] == "upload_plan"
+
+    # Confirm plan_only parameter exists on the 4 scoped query tools
+    for scoped_tool in ("get_triage_summary", "list_factories", "list_trains", "get_item_balance"):
+        props = tools_by_name[scoped_tool]["inputSchema"]["properties"]
+        assert "plan_only" in props
+        assert props["plan_only"]["type"] == "boolean"
 
 
 def test_mcp_call_get_triage_summary_markdown_and_json() -> None:
@@ -398,7 +425,285 @@ def test_mcp_stdio_roundtrip_stream() -> None:
     assert first["id"] == 1
     assert first["result"]["serverInfo"]["name"] == "satisfactory-mapper"
     assert second["id"] == 2
-    assert len(second["result"]["tools"]) == 10
+    assert len(second["result"]["tools"]) == 14
+
+
+def test_mcp_plan_only_query_params_passed() -> None:
+    router = _MockRouter(
+        {
+            ("GET", "/api/triage/markdown?hide_legacy=true&include_muted=false&plan_only=true"): (
+                "# Plan Triage\nplan_only=True"
+            ),
+            ("GET", "/api/factories?hide_legacy=true&plan_only=true"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "hide_legacy": True,
+                "plan_only": True,
+                "in_plan_factory_count": 1,
+                "factories": [{"factory_id": "fac-1", "name": "HMF", "in_plan": True}],
+            },
+            ("GET", "/api/trains?plan_only=true"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "plan_only": True,
+                "trains": [{"train_id": "tr-1", "name": "HMF Express", "issue_count": 0}],
+            },
+            ("GET", "/api/balance?hide_legacy=true&plan_only=true"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "hide_legacy": True,
+                "plan_only": True,
+                "items": [
+                    {
+                        "item_class": "Desc_ModularFrameHeavy_C",
+                        "display_name": "Heavy Modular Frame",
+                        "net_live": 10.0,
+                        "status": "surplus",
+                    }
+                ],
+            },
+            ("GET", "/api/balance/Desc_ModularFrameHeavy_C/locations?hide_legacy=true&plan_only=true"): {
+                "snapshot_id": 1,
+                "item_class": "Desc_ModularFrameHeavy_C",
+                "display_name": "Heavy Modular Frame",
+                "locations": [],
+            },
+        }
+    )
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
+
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=router):
+        r1 = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {"name": "get_triage_summary", "arguments": {"plan_only": True}},
+            },
+            client,
+        )
+        assert r1 is not None and r1["result"]["isError"] is False
+        assert "plan_only=True" in r1["result"]["content"][0]["text"]
+
+        r2 = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {"name": "list_factories", "arguments": {"plan_only": True}},
+            },
+            client,
+        )
+        assert r2 is not None and r2["result"]["isError"] is False
+        assert json.loads(r2["result"]["content"][0]["text"])["plan_only"] is True
+
+        r3 = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {"name": "list_trains", "arguments": {"plan_only": True}},
+            },
+            client,
+        )
+        assert r3 is not None and r3["result"]["isError"] is False
+        assert json.loads(r3["result"]["content"][0]["text"])["plan_only"] is True
+
+        r4 = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_item_balance",
+                    "arguments": {"plan_only": True, "item_query": "heavy modular"},
+                },
+            },
+            client,
+        )
+        assert r4 is not None and r4["result"]["isError"] is False
+        bal_parsed = json.loads(r4["result"]["content"][0]["text"])
+        assert bal_parsed["plan_only"] is True
+        assert "locations" in bal_parsed
+
+
+def test_mcp_metadata_annotation_and_upload_plan_tools(tmp_path: Path) -> None:
+    plan_file = tmp_path / "factory-plan.v1.json"
+    plan_doc = {
+        "schema_version": "1.0",
+        "plan_name": "Phase 4 Test Plan",
+        "phase": 4,
+        "factories": [],
+    }
+    plan_file.write_text(json.dumps(plan_doc), encoding="utf-8")
+
+    router = _MockRouter(
+        {
+            ("GET", "/api/factories?hide_legacy=false"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "hide_legacy": False,
+                "factories": [
+                    {"factory_id": "fac-rubber", "name": "Rubber & Plastic"},
+                    {"factory_id": "fac-hmf", "name": "Heavy Modular Frame"},
+                ],
+            },
+            ("GET", "/api/stations"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "stations": [
+                    {"station_id": "st-rubber-out", "name": "OUT: Rubber", "raw_name": "Rubber Out"},
+                ],
+            },
+            ("PATCH", "/api/factories/fac-rubber/override"): {
+                "factory_id": "fac-rubber",
+                "custom_name": "Oil Hub",
+                "is_legacy": False,
+                "linked_plan_id": "plan-oil",
+                "notes": "Main petrochemical site",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            ("PATCH", "/api/factories/fac-hmf/override"): {
+                "factory_id": "fac-hmf",
+                "custom_name": None,
+                "is_legacy": True,
+                "linked_plan_id": None,
+                "notes": None,
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            ("PATCH", "/api/stations/st-rubber-out/override"): {
+                "station_id": "st-rubber-out",
+                "factory_id": "fac-rubber",
+                "notes": "Pinned via MCP",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            ("POST", "/api/settings/plan-file"): {
+                "status": "ok",
+                "plan_name": "Phase 4 Test Plan",
+                "phase": 4,
+                "factories_count": 0,
+                "train_routes_count": 0,
+                "stations_count": 0,
+                "warnings": [],
+            },
+        }
+    )
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000", api_key="k1")
+
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=router):
+        # 1. set_factory_override
+        r_set = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 40,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_factory_override",
+                    "arguments": {
+                        "factory_id_or_query": "rubber",
+                        "custom_name": "Oil Hub",
+                        "linked_plan_id": "plan-oil",
+                        "notes": "Main petrochemical site",
+                    },
+                },
+            },
+            client,
+        )
+        assert r_set is not None and r_set["result"]["isError"] is False
+        assert json.loads(r_set["result"]["content"][0]["text"])["linked_plan_id"] == "plan-oil"
+        patch_call = [c for c in router.calls if c["method"] == "PATCH"][-1]
+        assert patch_call["body"] == {
+            "custom_name": "Oil Hub",
+            "linked_plan_id": "plan-oil",
+            "notes": "Main petrochemical site",
+        }
+
+        # 2. bulk_set_factory_overrides (2 valid + 1 unmatched -> partial errors reported cleanly)
+        r_bulk = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {
+                    "name": "bulk_set_factory_overrides",
+                    "arguments": {
+                        "overrides": [
+                            {"factory_id_or_query": "rubber", "linked_plan_id": "plan-oil"},
+                            {"factory_id_or_query": "hmf", "is_legacy": True, "clear_linked_plan": True},
+                            {"factory_id_or_query": "nonexistent-site", "is_legacy": True},
+                        ]
+                    },
+                },
+            },
+            client,
+        )
+        assert r_bulk is not None and r_bulk["result"]["isError"] is False
+        bulk_out = json.loads(r_bulk["result"]["content"][0]["text"])
+        assert len(bulk_out["updated"]) == 2
+        assert len(bulk_out["errors"]) == 1
+        assert bulk_out["errors"][0]["factory_id_or_query"] == "nonexistent-site"
+
+        # 3. set_station_override (attach) and (detach)
+        r_st_attach = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_station_override",
+                    "arguments": {
+                        "station_id_or_query": "Rubber Out",
+                        "factory_id_or_query": "rubber",
+                        "notes": "Pinned via MCP",
+                    },
+                },
+            },
+            client,
+        )
+        assert r_st_attach is not None and r_st_attach["result"]["isError"] is False
+        assert router.calls[-1]["body"] == {"factory_id": "fac-rubber", "notes": "Pinned via MCP"}
+
+        r_st_detach = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 43,
+                "method": "tools/call",
+                "params": {
+                    "name": "set_station_override",
+                    "arguments": {"station_id_or_query": "st-rubber-out"},
+                },
+            },
+            client,
+        )
+        assert r_st_detach is not None and r_st_detach["result"]["isError"] is False
+        assert router.calls[-1]["body"] == {"factory_id": None}
+
+        # 4. upload_plan (from path AND inline object)
+        r_up_path = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 44,
+                "method": "tools/call",
+                "params": {"name": "upload_plan", "arguments": {"plan_json_path": str(plan_file)}},
+            },
+            client,
+        )
+        assert r_up_path is not None and r_up_path["result"]["isError"] is False
+        assert json.loads(r_up_path["result"]["content"][0]["text"])["plan_name"] == "Phase 4 Test Plan"
+        assert "multipart/form-data" in router.calls[-1]["headers"]["content-type"]
+        assert "Phase 4 Test Plan" in (router.calls[-1]["raw_body"] or "")
+
+        r_up_inline = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 45,
+                "method": "tools/call",
+                "params": {"name": "upload_plan", "arguments": {"plan_json": plan_doc}},
+            },
+            client,
+        )
+        assert r_up_inline is not None and r_up_inline["result"]["isError"] is False
+        assert json.loads(r_up_inline["result"]["content"][0]["text"])["status"] == "ok"
 
 
 # ---------------------------------------------------------------------------
@@ -729,6 +1034,146 @@ def test_cli_power_plan_compare_and_optimize_train(
         opt_out = capsys.readouterr().out
         assert "saved 700 m" in opt_out
         assert "saved 1.10 min" in opt_out
+
+
+def test_cli_plan_only_and_metadata_subcommands(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    plan_file = tmp_path / "my-plan.json"
+    plan_file.write_text(
+        json.dumps({"schema_version": "1.0", "plan_name": "CLI Plan", "phase": 4, "factories": []}),
+        encoding="utf-8",
+    )
+
+    router = _MockRouter(
+        {
+            ("GET", "/api/triage/markdown?hide_legacy=true&include_muted=false&plan_only=true"): (
+                "# Triage Plan Only"
+            ),
+            ("GET", "/api/balance?hide_legacy=true&plan_only=true"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "hide_legacy": True,
+                "plan_only": True,
+                "items": [],
+            },
+            ("GET", "/api/factories?hide_legacy=true&plan_only=true"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "hide_legacy": True,
+                "plan_only": True,
+                "in_plan_factory_count": 1,
+                "factories": [
+                    {
+                        "factory_id": "fac-steel",
+                        "name": "Steel Works",
+                        "in_plan": True,
+                        "is_legacy": False,
+                        "health_status": "healthy",
+                        "active_machines": 10,
+                        "machine_count": 10,
+                        "power_mw": 200.0,
+                    }
+                ],
+            },
+            ("GET", "/api/trains?plan_only=true"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "plan_only": True,
+                "trains": [
+                    {
+                        "train_id": "tr-steel",
+                        "name": "Steel Hauler",
+                        "consist": "L-W-W",
+                        "stop_count": 2,
+                        "issue_count": 0,
+                    }
+                ],
+            },
+            ("GET", "/api/factories?hide_legacy=false"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "hide_legacy": False,
+                "factories": [{"factory_id": "fac-steel", "name": "Steel Works"}],
+            },
+            ("GET", "/api/stations"): {
+                "snapshot_id": 1,
+                "save_hash": "h1",
+                "stations": [{"station_id": "st-steel", "name": "Steel Out"}],
+            },
+            ("PATCH", "/api/factories/fac-steel/override"): {
+                "factory_id": "fac-steel",
+                "custom_name": "North Steel",
+                "is_legacy": False,
+                "linked_plan_id": None,
+                "notes": "Updated via CLI",
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            ("PATCH", "/api/stations/st-steel/override"): {
+                "station_id": "st-steel",
+                "factory_id": None,
+                "notes": None,
+                "updated_at": "2026-01-01T00:00:00Z",
+            },
+            ("POST", "/api/settings/plan-file"): {
+                "status": "ok",
+                "plan_name": "CLI Plan",
+                "phase": 4,
+                "factories_count": 0,
+                "train_routes_count": 0,
+                "stations_count": 0,
+                "warnings": [],
+            },
+        }
+    )
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        assert mapper_cli.run_cli(["triage", "--plan-only"], client=client) == 0
+        assert "Triage Plan Only" in capsys.readouterr().out
+
+        assert mapper_cli.run_cli(["balance", "--plan-only"], client=client) == 0
+        assert "0 item(s)" in capsys.readouterr().out
+
+        assert mapper_cli.run_cli(["factory", "--plan-only"], client=client) == 0
+        assert "Steel Works" in capsys.readouterr().out
+
+        assert mapper_cli.run_cli(["train", "--plan-only"], client=client) == 0
+        assert "Steel Hauler" in capsys.readouterr().out
+
+        assert (
+            mapper_cli.run_cli(
+                [
+                    "set-factory",
+                    "steel",
+                    "--name",
+                    "North Steel",
+                    "--legacy",
+                    "false",
+                    "--clear-plan",
+                    "--notes",
+                    "Updated via CLI",
+                ],
+                client=client,
+            )
+            == 0
+        )
+        assert "Updated factory override: fac-steel" in capsys.readouterr().out
+        assert router.calls[-1]["body"] == {
+            "custom_name": "North Steel",
+            "is_legacy": False,
+            "clear_linked_plan": True,
+            "notes": "Updated via CLI",
+        }
+
+        assert mapper_cli.run_cli(["set-station", "Steel Out", "--detach"], client=client) == 0
+        assert "(detached)" in capsys.readouterr().out
+        assert router.calls[-1]["body"] == {"factory_id": None}
+
+        assert mapper_cli.run_cli(["upload-plan", str(plan_file)], client=client) == 0
+        assert "Uploaded plan: CLI Plan" in capsys.readouterr().out
+        assert "multipart/form-data" in router.calls[-1]["headers"]["content-type"]
 
 
 def test_skill_frontmatter_and_zero_em_dashes() -> None:

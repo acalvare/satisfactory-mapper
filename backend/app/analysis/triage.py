@@ -1058,11 +1058,29 @@ def build_triage(
     plan_compare: Any | None = None,
     hide_legacy: bool = True,
     include_muted: bool = False,
+    plan_only: bool = False,
 ) -> TriageResponse:
     """Classify, causally collapse, and score alerts into an actionable TriageResponse."""
     _ = power_res  # Reserved for future circuit-level enrichment; alerts already carry circuit IDs
     raw_alerts = list(alerts_res.alerts)
     fac_by_id = _extract_factories(factories_res)
+    if plan_only:
+        plan_matched_ids: set[str] = set()
+        if plan_compare is not None and bool(getattr(plan_compare, "plan_loaded", False)):
+            for pf in getattr(plan_compare, "factories", None) or []:
+                mfid = getattr(pf, "matched_factory_id", None)
+                if mfid:
+                    plan_matched_ids.add(str(mfid))
+        fac_by_id = {
+            fid: fac
+            for fid, fac in fac_by_id.items()
+            if (not bool(getattr(fac, "is_legacy", False)))
+            and (
+                bool(getattr(fac, "in_plan", False))
+                or bool(getattr(fac, "linked_plan_id", None))
+                or (fid in plan_matched_ids)
+            )
+        }
     train_by_id, train_by_name, station_by_key, trains_by_station = _extract_trains_and_stations(
         trains_res
     )
@@ -1233,6 +1251,7 @@ def build_triage(
         save_hash=alerts_res.save_hash,
         hide_legacy=hide_legacy,
         include_muted=include_muted,
+        plan_only=plan_only,
         summary=summary,
         top_fixes=top_fixes,
         expected_backpressure=expected_bp_incidents,
@@ -1250,7 +1269,10 @@ def render_triage_markdown(triage: TriageResponse) -> str:
         "# Satisfactory Factory Triage Brief",
         "",
         f"- **Snapshot:** #{triage.snapshot_id} (`{short_hash}`)",
-        f"- **Filters:** `hide_legacy={triage.hide_legacy}`, `include_muted={triage.include_muted}`",
+        (
+            f"- **Filters:** `hide_legacy={triage.hide_legacy}`, "
+            f"`include_muted={triage.include_muted}`, `plan_only={triage.plan_only}`"
+        ),
         (
             f"- **Alert Reduction:** {s.raw_alert_count} raw -> "
             f"**{s.action_required_count} action_required** "

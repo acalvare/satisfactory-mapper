@@ -110,6 +110,7 @@ function locationKindMeta(kind: ItemLocationEntry['kind']) {
 
 export function BalanceSheetView() {
   const hideLegacy = useAppStore((s) => s.hideLegacy);
+  const planOnly = useAppStore((s) => s.planOnly);
   const dataVersion = useAppStore((s) => s.dataVersion);
   const searchQuery = useAppStore((s) => s.balanceSearchQuery);
   const setSearchQuery = useAppStore((s) => s.setBalanceSearchQuery);
@@ -137,7 +138,10 @@ export function BalanceSheetView() {
       setLoading(true);
       setError(null);
       try {
-        const res = await api.getBalanceSheet({ hide_legacy: hideLegacy }, signal);
+        const res = await api.getBalanceSheet(
+          { hide_legacy: hideLegacy, plan_only: planOnly },
+          signal,
+        );
         setData(res);
       } catch (err) {
         if ((err as Error).name !== 'AbortError') {
@@ -147,7 +151,7 @@ export function BalanceSheetView() {
         if (!signal?.aborted) setLoading(false);
       }
     },
-    [hideLegacy],
+    [hideLegacy, planOnly],
   );
 
   useEffect(() => {
@@ -295,12 +299,24 @@ export function BalanceSheetView() {
               <Scale className="h-4 w-4" />
             </div>
             <div>
-              <h1 className="text-sm font-semibold tracking-wide text-slate-100">
-                Global Item Balance Sheet
-              </h1>
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-sm font-semibold tracking-wide text-slate-100">
+                  Global Item Balance Sheet
+                </h1>
+                {planOnly && (
+                  <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                    <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
+                    Scope: Plan Only
+                  </span>
+                )}
+              </div>
               <p className="font-mono text-[11px] text-slate-400">
                 World production, consumption, rail capacity, sink rate, and stored totals
-                {hideLegacy ? ' (legacy factories excluded)' : ' (including legacy factories)'}
+                {planOnly
+                  ? ' (scoped to active plan factories only)'
+                  : hideLegacy
+                    ? ' (legacy factories excluded)'
+                    : ' (including legacy factories)'}
               </p>
             </div>
           </div>
