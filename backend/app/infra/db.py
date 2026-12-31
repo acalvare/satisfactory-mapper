@@ -154,6 +154,17 @@ MIGRATIONS: list[tuple[int, str]] = [
         );
         """,
     ),
+    (
+        2,
+        """
+        CREATE TABLE IF NOT EXISTS station_overrides (
+            station_id TEXT PRIMARY KEY,
+            factory_id TEXT,
+            notes TEXT,
+            updated_at TEXT NOT NULL
+        );
+        """,
+    ),
 ]
 
 
@@ -627,6 +638,58 @@ class Database:
         with self.connect() as conn:
             cur = conn.execute(
                 "DELETE FROM factory_overrides WHERE factory_key = ?", (factory_key,)
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------------
+    # Station Overrides
+    # ------------------------------------------------------------------
+
+    def upsert_station_override(
+        self,
+        station_id: str,
+        factory_id: str | None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert or update a station-to-factory override.
+
+        Storing factory_id=None explicitly detaches the station from auto-assignment.
+        """
+        now = _utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO station_overrides (station_id, factory_id, notes, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(station_id) DO UPDATE SET
+                    factory_id = excluded.factory_id,
+                    notes = excluded.notes,
+                    updated_at = excluded.updated_at
+                """,
+                (station_id, factory_id, notes, now),
+            )
+        result = self.get_station_override(station_id)
+        assert result is not None
+        return result
+
+    def get_station_override(self, station_id: str) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM station_overrides WHERE station_id = ?", (station_id,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_station_overrides(self) -> dict[str, dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM station_overrides ORDER BY station_id"
+            ).fetchall()
+            return {row["station_id"]: dict(row) for row in rows}
+
+    def delete_station_override(self, station_id: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM station_overrides WHERE station_id = ?", (station_id,)
             )
             return cur.rowcount > 0
 

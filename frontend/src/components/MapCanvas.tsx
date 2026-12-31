@@ -28,6 +28,16 @@ import type { MapLayerVisibility } from '../store/slices/mapSlice';
 import { getViewById } from '../views/registry';
 import { drawBuiltInTerrainBackdrop } from './terrainBackdrop';
 import {
+  StationBayStripChips,
+  StationPill,
+  formatCanvasStationLabel,
+  getDirectionStyle,
+  getStationBayStrip,
+  getStationDirection,
+  getStationRawName,
+  getStationVisitingTrains,
+} from './StationPill';
+import {
   HealthBadge,
   InferredBadge,
   LegacyBadge,
@@ -161,6 +171,7 @@ const LAYER_ITEMS: Array<{ key: keyof MapLayerVisibility; label: string; accent:
 export function MapCanvas() {
   const hideLegacy = useAppStore((s) => s.hideLegacy);
   const setHideLegacy = useAppStore((s) => s.setHideLegacy);
+  const showRawStationNames = useAppStore((s) => s.showRawStationNames);
   const layers = useAppStore((s) => s.layers);
   const toggleLayer = useAppStore((s) => s.toggleLayer);
   const setLayerVisibility = useAppStore((s) => s.setLayerVisibility);
@@ -216,6 +227,9 @@ export function MapCanvas() {
   } | null>(null);
   const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number } | null>(null);
   const [hudZoom, setHudZoom] = useState(0.14);
+  const [selectedTrainStationIds, setSelectedTrainStationIds] = useState<Set<string>>(
+    () => new Set(),
+  );
 
   // Fetch world map data
   const fetchWorldMap = useCallback(
@@ -278,9 +292,12 @@ export function MapCanvas() {
     img.src = url;
   }, [worldMap?.terrain_calibration?.image_url]);
 
-  // Fetch selected train route polyline for live animated route pulse
+  // Fetch selected train route polyline and visited stations for semantic zoom expansion
   useEffect(() => {
-    if (!selectedTrainId) return;
+    if (!selectedTrainId) {
+      setSelectedTrainStationIds(new Set());
+      return;
+    }
     const ctrl = new AbortController();
     api
       .getTrainDetail(selectedTrainId, ctrl.signal)
@@ -288,6 +305,12 @@ export function MapCanvas() {
         if (detail.route_polyline && detail.route_polyline.length >= 2) {
           setHighlightedRoute(detail.route_polyline, detail.name);
         }
+        const ids = new Set<string>();
+        for (const stop of detail.stops ?? []) {
+          if (stop.station_id) ids.add(stop.station_id);
+        }
+        if (detail.docked_station_id) ids.add(detail.docked_station_id);
+        setSelectedTrainStationIds(ids);
       })
       .catch(() => {
         // Ignore if train detail endpoint is not yet live
@@ -376,6 +399,24 @@ export function MapCanvas() {
   const trains = worldMap?.trains ?? [];
   const powerCircuits = worldMap?.power_circuits ?? [];
   const resourceNodes = worldMap?.resource_nodes ?? [];
+
+  // Map factory_id -> attached station count (using backend station_count with station parent fallback)
+  const stationCountByFactoryId = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const st of stations) {
+      if (st.parent_factory_id) {
+        counts.set(st.parent_factory_id, (counts.get(st.parent_factory_id) ?? 0) + 1);
+      }
+    }
+    for (const fac of visibleFactories) {
+      if (typeof fac.station_count === 'number') {
+        counts.set(fac.factory_id, fac.station_count);
+      } else if (fac.attached_station_ids && fac.attached_station_ids.length > 0) {
+        counts.set(fac.factory_id, fac.attached_station_ids.length);
+      }
+    }
+    return counts;
+  }, [stations, visibleFactories]);
 
   const maxTraffic = useMemo(() => {
     let m = 1;
@@ -828,12 +869,22 @@ export function MapCanvas() {
           if (cam.zoom >= 0.1 || isSelected || isHovered) {
             const effText = `${Math.round(fac.avg_efficiency)}%`;
             const title = fac.name;
-            ctx.font = '600 11px Inter, system-ui, sans-serif';
-            const titleW = ctx.measureText(title).width;
+            const stnCount = stationCountByFactoryId.get(fac.factory_id) ?? 0;
+            const stnText = stnCount > 0 ? `${stnCount} stn` : '';
+
+            ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+            const clippedTitle =
+              title.length > 24 && !isSelected && !isHovered ? `${title.slice(0, 22)}..` : title;
+            const titleW = ctx.measureText(clippedTitle).width;
+
+            ctx.font = '600 9.5px JetBrains Mono, monospace';
+            const stnW = stnText ? ctx.measureText(stnText).width + 10 : 0;
+
             ctx.font = '600 10px JetBrains Mono, monospace';
             const effW = ctx.measureText(effText).width;
 
-            const boxW = Math.min(titleW + effW + 22, 230);
+            const gapCount = stnText ? 2 : 1;
+            const boxW = Math.min(titleW + stnW + effW + 14 + gapCount * 6, 280);
             const boxH = 20;
             const bx = cx - boxW / 2;
             const by = cy + 12;
@@ -850,13 +901,32 @@ export function MapCanvas() {
             ctx.font = '600 10.5px Inter, system-ui, sans-serif';
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
-            const clippedTitle =
-              title.length > 24 && !isSelected && !isHovered ? `${title.slice(0, 22)}..` : title;
             ctx.fillText(clippedTitle, bx + 6, by + boxH / 2);
+
+            if (stnText) {
+              const badgeW = stnW;
+              const badgeH = 14;
+              const badgeX = bx + boxW - effW - badgeW - 12;
+              const badgeY = by + (boxH - badgeH) / 2;
+              ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+              ctx.lineWidth = 0.8;
+              ctx.beginPath();
+              ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 3);
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.fillStyle = '#7dd3fc';
+              ctx.font = '600 9px JetBrains Mono, monospace';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(stnText, badgeX + badgeW / 2, by + boxH / 2);
+            }
 
             ctx.fillStyle = style.hex;
             ctx.font = '600 10px JetBrains Mono, monospace';
             ctx.textAlign = 'right';
+            ctx.textBaseline = 'middle';
             ctx.fillText(effText, bx + boxW - 6, by + boxH / 2);
           }
           ctx.restore();
@@ -992,14 +1062,29 @@ export function MapCanvas() {
         }
       }
 
-      // 9. Stations layer
+      // 9. Stations layer with semantic zoom (compact dock ticks when zoomed out, crisp concise pills when zoomed in or selected)
       if (layers.stations) {
         for (const st of stations) {
           const sx = wxToSx(st.pos_m.x);
           const sy = wyToSy(st.pos_m.y);
-          if (sx < -40 || sx > width + 40 || sy < -40 || sy > height + 40) continue;
+          if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
 
           const isSelected = st.station_id === selectedStationId;
+          const isHovered =
+            hovered?.entity.kind === 'station' &&
+            hovered.entity.data.station_id === st.station_id;
+          const parentSelected =
+            Boolean(selectedFactoryId) && st.parent_factory_id === selectedFactoryId;
+          const trainSelected =
+            Boolean(selectedTrainId) &&
+            (selectedTrainStationIds.has(st.station_id) ||
+              (st.visiting_trains ?? []).some((vt) => vt.train_id === selectedTrainId));
+          const isExpanded =
+            cam.zoom >= 0.32 || isSelected || parentSelected || trainSelected;
+
+          const dir = getStationDirection(st);
+          const dirStyle = getDirectionStyle(dir);
+          const hasMismatch = Boolean(st.direction_mismatch);
           const rad = (st.heading_deg * Math.PI) / 180;
 
           ctx.save();
@@ -1009,27 +1094,62 @@ export function MapCanvas() {
           if (st.is_docked) {
             const pulse = 0.4 + 0.5 * Math.sin(now / 300);
             ctx.beginPath();
-            ctx.arc(0, 0, 12, 0, Math.PI * 2);
+            ctx.arc(0, 0, isExpanded ? 12 : 8.5, 0, Math.PI * 2);
             ctx.strokeStyle = `rgba(56, 189, 248, ${pulse})`;
-            ctx.lineWidth = 1.8;
+            ctx.lineWidth = 1.6;
             ctx.stroke();
           }
 
+          if (!isExpanded) {
+            // Compact color-coded dock tick around the factory footprint
+            const tickW = 9;
+            const tickH = 4.5;
+            if (hasMismatch) {
+              ctx.beginPath();
+              ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
+              ctx.strokeStyle = '#f59e0b';
+              ctx.lineWidth = 1.4;
+              ctx.stroke();
+            }
+            ctx.fillStyle = dirStyle.hex;
+            ctx.strokeStyle = isHovered ? '#f8fafc' : '#080c12';
+            ctx.lineWidth = isHovered ? 1.5 : 1;
+            ctx.beginPath();
+            ctx.roundRect(-tickW / 2, -tickH / 2, tickW, tickH, 1.5);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+            continue;
+          }
+
+          // Expanded station marker
+          if (hasMismatch) {
+            ctx.beginPath();
+            ctx.arc(0, 0, 14, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
+            ctx.setLineDash([3, 2]);
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
           const len = Math.min(24, 10 + st.platform_count * 3);
-          ctx.fillStyle = isSelected ? '#818cf8' : '#1e293b';
-          ctx.strokeStyle = st.direction_ambiguous
+          ctx.fillStyle = isSelected ? dirStyle.hex : '#131d2d';
+          ctx.strokeStyle = hasMismatch
             ? '#f59e0b'
-            : isSelected
-              ? '#e0e7ff'
-              : '#818cf8';
-          ctx.lineWidth = isSelected ? 2 : 1.5;
+            : st.direction_ambiguous
+              ? '#f59e0b'
+              : isSelected
+                ? '#f8fafc'
+                : dirStyle.hex;
+          ctx.lineWidth = isSelected ? 2.1 : 1.6;
           ctx.beginPath();
           ctx.roundRect(-len / 2, -4.5, len, 9, 2);
           ctx.fill();
           ctx.stroke();
 
           // Forward head nose indicator
-          ctx.fillStyle = '#c7d2fe';
+          ctx.fillStyle = isSelected ? '#ffffff' : dirStyle.hex;
           ctx.beginPath();
           ctx.moveTo(len / 2 + 4, 0);
           ctx.lineTo(len / 2 - 1, 3.5);
@@ -1039,15 +1159,52 @@ export function MapCanvas() {
 
           ctx.restore();
 
-          if (cam.zoom >= 0.22 || isSelected) {
-            ctx.save();
-            ctx.fillStyle = '#c7d2fe';
-            ctx.font = '500 10px JetBrains Mono, monospace';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'bottom';
-            ctx.fillText(st.name, sx, sy - 10);
-            ctx.restore();
+          // Expanded concise canvas pill above station
+          const rawLabel = formatCanvasStationLabel(st, showRawStationNames);
+          const clippedLabel =
+            rawLabel.length > 30 && !isSelected && !isHovered
+              ? `${rawLabel.slice(0, 28)}..`
+              : rawLabel;
+
+          ctx.save();
+          ctx.font = '600 9.5px JetBrains Mono, monospace';
+          const textW = ctx.measureText(clippedLabel).width;
+          const warnW = hasMismatch ? 12 : 0;
+          const pillW = Math.min(textW + warnW + 14, 240);
+          const pillH = 17;
+          const px = sx - pillW / 2;
+          const py = sy - 27;
+
+          ctx.fillStyle = 'rgba(11, 17, 27, 0.92)';
+          ctx.strokeStyle = hasMismatch
+            ? '#f59e0b'
+            : isSelected
+              ? '#f8fafc'
+              : dirStyle.borderRgba;
+          ctx.lineWidth = hasMismatch || isSelected ? 1.4 : 1;
+          ctx.beginPath();
+          ctx.roundRect(px, py, pillW, pillH, 4);
+          ctx.fill();
+          ctx.stroke();
+
+          // Left accent bar in direction color
+          ctx.fillStyle = dirStyle.hex;
+          ctx.beginPath();
+          ctx.roundRect(px + 1, py + 2, 2.5, pillH - 4, 1.5);
+          ctx.fill();
+
+          ctx.fillStyle = isSelected ? '#ffffff' : '#e2e8f0';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(clippedLabel, px + 7, py + pillH / 2);
+
+          if (hasMismatch) {
+            ctx.fillStyle = '#fbbf24';
+            ctx.font = '700 10px JetBrains Mono, monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText('!', px + pillW - 5, py + pillH / 2);
           }
+          ctx.restore();
         }
       }
 
@@ -1157,6 +1314,9 @@ export function MapCanvas() {
     selectedFactoryId,
     selectedTrainId,
     selectedStationId,
+    selectedTrainStationIds,
+    stationCountByFactoryId,
+    showRawStationNames,
     highlightedRoutePolyline,
     hovered,
   ]);
@@ -1531,21 +1691,26 @@ export function MapCanvas() {
           )}
 
           {selectedStation && (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <div className="flex items-start justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <MapPin className="h-4 w-4 text-indigo-400" />
-                  <div>
-                    <div className="text-xs font-semibold text-slate-100">{selectedStation.name}</div>
-                    <div className="font-mono text-[10px] text-slate-400">
-                      {selectedStation.platform_count} platforms, heading {Math.round(selectedStation.heading_deg)} deg
-                    </div>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-1.5">
+                    <MapPin className="h-3.5 w-3.5 shrink-0 text-indigo-400" />
+                    <StationPill
+                      station={selectedStation}
+                      size="sm"
+                      showRawSubtitle
+                    />
+                  </div>
+                  <div className="font-mono text-[10px] text-slate-400">
+                    {selectedStation.platform_count} platforms, heading{' '}
+                    {Math.round(selectedStation.heading_deg)} deg
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setSelectedStationId(null)}
-                  className="text-slate-400 hover:text-slate-200"
+                  className="shrink-0 text-slate-400 hover:text-slate-200"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -1556,12 +1721,40 @@ export function MapCanvas() {
                     TRAIN DOCKED
                   </span>
                 )}
+                {selectedStation.direction_mismatch && (
+                  <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                    DIRECTION MISMATCH
+                  </span>
+                )}
                 {selectedStation.direction_ambiguous && (
                   <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
                     DIRECTION AMBIGUOUS
                   </span>
                 )}
               </div>
+              {getStationVisitingTrains(selectedStation).length > 0 && (
+                <div className="space-y-1 border-t border-[#1e2a3d] pt-2">
+                  <div className="font-mono text-[9px] uppercase tracking-wider text-slate-500">
+                    Visiting Trains
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {getStationVisitingTrains(selectedStation).map((vt) => (
+                      <button
+                        key={vt.train_id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedTrainId(vt.train_id);
+                          if (trainsViewRegistered) setActiveView('trains');
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-200 hover:bg-sky-500/20"
+                      >
+                        <TrainFront className="h-2.5 w-2.5" />
+                        {vt.train_name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1651,15 +1844,62 @@ export function MapCanvas() {
             </div>
           )}
 
-          {hovered.entity.kind === 'station' && (
-            <div className="space-y-1">
-              <div className="font-semibold text-slate-100">{hovered.entity.data.name}</div>
-              <div className="font-mono text-[11px] text-slate-300">
-                {hovered.entity.data.platform_count} platforms |{' '}
-                {hovered.entity.data.is_docked ? 'Docked' : 'Clear'}
+          {hovered.entity.kind === 'station' && (() => {
+            const st = hovered.entity.data;
+            const rawName = getStationRawName(st);
+            const dir = getStationDirection(st);
+            const dirStyle = getDirectionStyle(dir);
+            const bays = getStationBayStrip(st);
+            return (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase ${dirStyle.badgeClass}`}>
+                    {dirStyle.tag}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-400">
+                    {dirStyle.longLabel}
+                  </span>
+                </div>
+                <div className="font-semibold text-slate-100">{rawName}</div>
+                {st.parent_factory_name && (
+                  <div className="font-mono text-[10px] text-amber-300">
+                    Factory: {st.parent_factory_name}
+                  </div>
+                )}
+                {st.direction_mismatch && (
+                  <div className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-200">
+                    Name arrow hint conflicts with physical bay mode
+                  </div>
+                )}
+                {bays.length > 0 && (
+                  <div className="space-y-1 border-t border-[#1e2a3d] pt-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono text-[9px] uppercase text-slate-400">Bays</span>
+                      <StationBayStripChips bays={bays} size="sm" />
+                    </div>
+                    <div className="space-y-0.5 font-mono text-[10px] text-slate-300">
+                      {bays.slice(0, 4).map((b) => (
+                        <div key={`tip-bay-${b.bay_index}`} className="flex items-center justify-between gap-2">
+                          <span className="truncate">
+                            B{b.bay_index} {b.mode.toUpperCase()}: {b.item_name ?? (b.kind === 'empty' ? 'Empty' : 'None')}
+                          </span>
+                          <span className="cad-num shrink-0 text-slate-400">
+                            {Math.round(b.fill_pct)}%
+                          </span>
+                        </div>
+                      ))}
+                      {bays.length > 4 && (
+                        <div className="text-[9px] text-slate-500">+{bays.length - 4} more bays</div>
+                      )}
+                    </div>
+                  </div>
+                )}
+                <div className="font-mono text-[10px] text-slate-400">
+                  {st.platform_count} platforms | {st.is_docked ? 'Docked' : 'Clear'}
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {hovered.entity.kind === 'signal' && (
             <div className="space-y-1">

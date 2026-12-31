@@ -327,6 +327,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/stations/{station_id}/override": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Patch Station Override */
+        patch: operations["patch_station_override_api_stations__station_id__override_patch"];
+        trace?: never;
+    };
     "/api/trains/{train_id}/optimize-loop": {
         parameters: {
             query?: never;
@@ -1212,6 +1229,13 @@ export interface components {
              * @default 0
              */
             alert_count: number;
+            /**
+             * Station Count
+             * @default 0
+             */
+            station_count: number;
+            /** Attached Station Ids */
+            attached_station_ids?: string[];
             /** Notes */
             notes?: string | null;
             /** Merged Into Key */
@@ -1224,6 +1248,8 @@ export interface components {
             }[];
             /** Alerts */
             alerts?: components["schemas"]["FactoryAlertRef"][];
+            /** Attached Stations */
+            attached_stations?: components["schemas"]["FactoryTerminalStation"][];
         };
         /** FactoryFlow2D */
         FactoryFlow2D: {
@@ -1347,6 +1373,41 @@ export interface components {
              * @default 0
              */
             alert_count: number;
+            /**
+             * Station Count
+             * @default 0
+             */
+            station_count: number;
+            /** Attached Station Ids */
+            attached_station_ids?: string[];
+        };
+        /** FactoryTerminalStation */
+        FactoryTerminalStation: {
+            /** Station Id */
+            station_id: string;
+            /** Raw Name */
+            raw_name: string;
+            /** Concise Label */
+            concise_label: string;
+            /**
+             * Physical Direction
+             * @enum {string}
+             */
+            physical_direction: "import" | "export" | "mixed" | "empty";
+            /**
+             * Direction Mismatch
+             * @default false
+             */
+            direction_mismatch: boolean;
+            /**
+             * Station Override Active
+             * @default false
+             */
+            station_override_active: boolean;
+            /** Bay Strip */
+            bay_strip?: components["schemas"]["StationBayChip"][];
+            /** Visiting Trains */
+            visiting_trains?: components["schemas"]["StationVisitingTrain"][];
         };
         /** FloorLevel3D */
         FloorLevel3D: {
@@ -2089,6 +2150,13 @@ export interface components {
              * @default 0
              */
             alert_count: number;
+            /**
+             * Station Count
+             * @default 0
+             */
+            station_count: number;
+            /** Attached Station Ids */
+            attached_station_ids?: string[];
         };
         /** MapPowerCircuitSummary */
         MapPowerCircuitSummary: {
@@ -2210,6 +2278,40 @@ export interface components {
              * @default false
              */
             direction_ambiguous: boolean;
+            /**
+             * Raw Name
+             * @default
+             */
+            raw_name: string;
+            /**
+             * Concise Label
+             * @default
+             */
+            concise_label: string;
+            /**
+             * Physical Direction
+             * @default empty
+             * @enum {string}
+             */
+            physical_direction: "import" | "export" | "mixed" | "empty";
+            /**
+             * Direction Mismatch
+             * @default false
+             */
+            direction_mismatch: boolean;
+            /** Parent Factory Id */
+            parent_factory_id?: string | null;
+            /** Parent Factory Name */
+            parent_factory_name?: string | null;
+            /**
+             * Station Override Active
+             * @default false
+             */
+            station_override_active: boolean;
+            /** Bay Strip */
+            bay_strip?: components["schemas"]["StationBayChip"][];
+            /** Visiting Trains */
+            visiting_trains?: components["schemas"]["StationVisitingTrain"][];
         };
         /** MarkTestedRequest */
         MarkTestedRequest: {
@@ -3339,6 +3441,35 @@ export interface components {
              */
             inferred: boolean;
         };
+        /** StationBayChip */
+        StationBayChip: {
+            /** Bay Index */
+            bay_index: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "freight" | "fluid" | "empty";
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "load" | "unload" | "empty";
+            /** Item Class */
+            item_class?: string | null;
+            /** Item Name */
+            item_name?: string | null;
+            /**
+             * Fill Pct
+             * @default 0
+             */
+            fill_pct: number;
+            /**
+             * Is Reversed
+             * @default false
+             */
+            is_reversed: boolean;
+        };
         /** StationDetail */
         StationDetail: {
             /** Station Id */
@@ -3370,6 +3501,40 @@ export interface components {
             serving_train_ids?: string[];
             /** Serving Train Names */
             serving_train_names?: string[];
+            /**
+             * Raw Name
+             * @default
+             */
+            raw_name: string;
+            /**
+             * Concise Label
+             * @default
+             */
+            concise_label: string;
+            /**
+             * Physical Direction
+             * @default empty
+             * @enum {string}
+             */
+            physical_direction: "import" | "export" | "mixed" | "empty";
+            /**
+             * Direction Mismatch
+             * @default false
+             */
+            direction_mismatch: boolean;
+            /** Parent Factory Id */
+            parent_factory_id?: string | null;
+            /** Parent Factory Name */
+            parent_factory_name?: string | null;
+            /**
+             * Station Override Active
+             * @default false
+             */
+            station_override_active: boolean;
+            /** Bay Strip */
+            bay_strip?: components["schemas"]["StationBayChip"][];
+            /** Visiting Trains */
+            visiting_trains?: components["schemas"]["StationVisitingTrain"][];
         };
         /** StationListResponse */
         StationListResponse: {
@@ -3379,6 +3544,31 @@ export interface components {
             save_hash: string;
             /** Stations */
             stations?: components["schemas"]["StationDetail"][];
+        };
+        /** StationOverrideRequest */
+        StationOverrideRequest: {
+            /** Factory Id */
+            factory_id?: string | null;
+            /** Notes */
+            notes?: string | null;
+        };
+        /** StationOverrideResponse */
+        StationOverrideResponse: {
+            /** Station Id */
+            station_id: string;
+            /** Factory Id */
+            factory_id?: string | null;
+            /** Notes */
+            notes?: string | null;
+            /** Updated At */
+            updated_at: string;
+        };
+        /** StationVisitingTrain */
+        StationVisitingTrain: {
+            /** Train Id */
+            train_id: string;
+            /** Train Name */
+            train_name: string;
         };
         /** StopBayAlignment */
         StopBayAlignment: {
@@ -3450,6 +3640,40 @@ export interface components {
              * @default true
              */
             reachable_from_prev: boolean;
+            /**
+             * Raw Name
+             * @default
+             */
+            raw_name: string;
+            /**
+             * Concise Label
+             * @default
+             */
+            concise_label: string;
+            /**
+             * Physical Direction
+             * @default empty
+             * @enum {string}
+             */
+            physical_direction: "import" | "export" | "mixed" | "empty";
+            /**
+             * Direction Mismatch
+             * @default false
+             */
+            direction_mismatch: boolean;
+            /** Parent Factory Id */
+            parent_factory_id?: string | null;
+            /** Parent Factory Name */
+            parent_factory_name?: string | null;
+            /**
+             * Station Override Active
+             * @default false
+             */
+            station_override_active: boolean;
+            /** Bay Strip */
+            bay_strip?: components["schemas"]["StationBayChip"][];
+            /** Visiting Trains */
+            visiting_trains?: components["schemas"]["StationVisitingTrain"][];
         };
         /** TrainDelta */
         TrainDelta: {
@@ -4348,6 +4572,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StationListResponse"];
+                };
+            };
+        };
+    };
+    patch_station_override_api_stations__station_id__override_patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
+            path: {
+                station_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StationOverrideRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StationOverrideResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -298,6 +298,44 @@ class MapRailSignal(BaseModel):
     inferred: bool = True
 
 
+class StationBayChip(BaseModel):
+    bay_index: int
+    kind: Literal["freight", "fluid", "empty"]
+    mode: Literal["load", "unload", "empty"]
+    item_class: str | None = None
+    item_name: str | None = None
+    fill_pct: float = 0.0
+    is_reversed: bool = False
+
+
+class StationVisitingTrain(BaseModel):
+    train_id: str
+    train_name: str
+
+
+class FactoryTerminalStation(BaseModel):
+    station_id: str
+    raw_name: str
+    concise_label: str
+    physical_direction: Literal["import", "export", "mixed", "empty"]
+    direction_mismatch: bool = False
+    station_override_active: bool = False
+    bay_strip: list[StationBayChip] = Field(default_factory=list)
+    visiting_trains: list[StationVisitingTrain] = Field(default_factory=list)
+
+
+class StationOverrideRequest(BaseModel):
+    factory_id: str | None = None
+    notes: str | None = None
+
+
+class StationOverrideResponse(BaseModel):
+    station_id: str
+    factory_id: str | None = None
+    notes: str | None = None
+    updated_at: str
+
+
 class MapTrainStation(BaseModel):
     station_id: str
     name: str
@@ -306,6 +344,15 @@ class MapTrainStation(BaseModel):
     platform_count: int
     is_docked: bool = False
     direction_ambiguous: bool = False
+    raw_name: str = ""
+    concise_label: str = ""
+    physical_direction: Literal["import", "export", "mixed", "empty"] = "empty"
+    direction_mismatch: bool = False
+    parent_factory_id: str | None = None
+    parent_factory_name: str | None = None
+    station_override_active: bool = False
+    bay_strip: list[StationBayChip] = Field(default_factory=list)
+    visiting_trains: list[StationVisitingTrain] = Field(default_factory=list)
 
 
 class MapActiveTrain(BaseModel):
@@ -336,6 +383,8 @@ class MapFactoryFootprint(BaseModel):
     power_mw: float = 0.0
     primary_outputs: list[ItemRate] = Field(default_factory=list)
     alert_count: int = 0
+    station_count: int = 0
+    attached_station_ids: list[str] = Field(default_factory=list)
 
 
 class MapPowerCircuitSummary(BaseModel):
@@ -395,6 +444,8 @@ class FactorySummary(BaseModel):
     inputs: list[ItemRate] = Field(default_factory=list)
     serving_stations: list[str] = Field(default_factory=list)
     alert_count: int = 0
+    station_count: int = 0
+    attached_station_ids: list[str] = Field(default_factory=list)
 
 
 class FactoryListResponse(BaseModel):
@@ -439,6 +490,7 @@ class FactoryDetail(FactorySummary):
     machines: list[MachineDetail] = Field(default_factory=list)
     recipe_summary: list[dict[str, Any]] = Field(default_factory=list)
     alerts: list[FactoryAlertRef] = Field(default_factory=list)
+    attached_stations: list[FactoryTerminalStation] = Field(default_factory=list)
 
 
 class FactoryOverrideRequest(BaseModel):
@@ -629,6 +681,15 @@ class TimetableStopDetail(BaseModel):
     docking_rule_set: DockingRuleSetSchema
     distance_to_next_m: float | None = None
     reachable_from_prev: bool = True
+    raw_name: str = ""
+    concise_label: str = ""
+    physical_direction: Literal["import", "export", "mixed", "empty"] = "empty"
+    direction_mismatch: bool = False
+    parent_factory_id: str | None = None
+    parent_factory_name: str | None = None
+    station_override_active: bool = False
+    bay_strip: list[StationBayChip] = Field(default_factory=list)
+    visiting_trains: list[StationVisitingTrain] = Field(default_factory=list)
 
 
 class SlotBayMatch(BaseModel):
@@ -740,6 +801,15 @@ class StationDetail(BaseModel):
     platforms: list[PlatformBayDetail] = Field(default_factory=list)
     serving_train_ids: list[str] = Field(default_factory=list)
     serving_train_names: list[str] = Field(default_factory=list)
+    raw_name: str = ""
+    concise_label: str = ""
+    physical_direction: Literal["import", "export", "mixed", "empty"] = "empty"
+    direction_mismatch: bool = False
+    parent_factory_id: str | None = None
+    parent_factory_name: str | None = None
+    station_override_active: bool = False
+    bay_strip: list[StationBayChip] = Field(default_factory=list)
+    visiting_trains: list[StationVisitingTrain] = Field(default_factory=list)
 
 
 class StationListResponse(BaseModel):

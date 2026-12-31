@@ -33,6 +33,8 @@ from app.schemas import (
     PatchPreviewRequest,
     PatchPreviewResponse,
     StationListResponse,
+    StationOverrideRequest,
+    StationOverrideResponse,
     TrainDetail,
     TrainListResponse,
     TrainSummary,
@@ -204,6 +206,55 @@ async def list_stations() -> StationListResponse:
         snapshot_id=snap_id,
         save_hash=save_hash,
         stations=analysis.stations,
+    )
+
+
+@router.patch(
+    "/stations/{station_id}/override",
+    response_model=StationOverrideResponse,
+    dependencies=[Depends(require_write_auth)],
+)
+async def patch_station_override(
+    station_id: str, body: StationOverrideRequest
+) -> StationOverrideResponse:
+    rt = _get_runtime()
+    db = getattr(rt, "db", None)
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is unavailable.",
+        )
+
+    resolved_sid = station_id
+    world = getattr(rt, "world", None)
+    if world is not None:
+        analysis = _get_or_build_trains_analysis(rt, world)
+        for st in analysis.stations:
+            if station_id in (st.station_id, st.actor_id, st.identifier_path):
+                resolved_sid = st.station_id
+                break
+
+    record = db.upsert_station_override(
+        resolved_sid,
+        body.factory_id,
+        notes=body.notes,
+    )
+    invalidate = getattr(rt, "invalidate_analysis_cache", None)
+    if callable(invalidate):
+        invalidate()
+    else:
+        for attr in ("trains", "factories"):
+            if hasattr(rt, attr):
+                try:
+                    setattr(rt, attr, None)
+                except Exception:
+                    pass
+
+    return StationOverrideResponse(
+        station_id=resolved_sid,
+        factory_id=record.get("factory_id"),
+        notes=record.get("notes"),
+        updated_at=str(record.get("updated_at") or datetime.now(timezone.utc).isoformat()),
     )
 
 

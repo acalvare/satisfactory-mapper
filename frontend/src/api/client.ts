@@ -1,18 +1,67 @@
 import { useEffect, useRef, useState } from 'react';
 import type { components } from '../types/api';
 
+export type PhysicalStationDirection = 'import' | 'export' | 'mixed' | 'empty';
+
+export interface StationBayChip {
+  bay_index: number;
+  kind: 'freight' | 'fluid' | 'empty';
+  mode: 'load' | 'unload' | 'empty';
+  item_class?: string | null;
+  item_name?: string | null;
+  fill_pct: number;
+  is_reversed?: boolean;
+}
+
+export interface StationVisitingTrain {
+  train_id: string;
+  train_name: string;
+}
+
+export interface StationSemanticFields {
+  raw_name?: string | null;
+  concise_label?: string | null;
+  physical_direction?: PhysicalStationDirection | null;
+  direction_mismatch?: boolean;
+  parent_factory_id?: string | null;
+  parent_factory_name?: string | null;
+  station_override_active?: boolean;
+  bay_strip?: StationBayChip[];
+  visiting_trains?: StationVisitingTrain[];
+}
+
+export interface FactoryStationFields {
+  station_count?: number;
+  attached_station_ids?: string[];
+}
+
+export interface StationOverrideRequest {
+  factory_id: string | null;
+  notes?: string | null;
+}
+
+export interface StationOverrideResponse {
+  station_id: string;
+  factory_id?: string | null;
+  notes?: string | null;
+  updated_at?: string;
+}
+
 // Re-export commonly used OpenAPI schema types for all frontend views
 export type Schemas = components['schemas'];
 export type HealthResponse = Schemas['HealthResponse'];
 export type SnapshotSummary = Schemas['SnapshotSummary'];
 export type SnapshotListResponse = Schemas['SnapshotListResponse'];
 export type RescanResponse = Schemas['RescanResponse'];
-export type WorldMapResponse = Schemas['WorldMapResponse'];
 export type MapRailTrack = Schemas['MapRailTrack'];
 export type MapRailSignal = Schemas['MapRailSignal'];
-export type MapTrainStation = Schemas['MapTrainStation'];
+export type MapTrainStation = Schemas['MapTrainStation'] & StationSemanticFields;
 export type MapActiveTrain = Schemas['MapActiveTrain'];
-export type MapFactoryFootprint = Schemas['MapFactoryFootprint'];
+export type MapFactoryFootprint = Schemas['MapFactoryFootprint'] & FactoryStationFields;
+export type WorldMapResponse = Omit<Schemas['WorldMapResponse'], 'stations' | 'factories'> & {
+  stations?: MapTrainStation[];
+  factories?: MapFactoryFootprint[];
+};
 export type MapPowerCircuitSummary = Schemas['MapPowerCircuitSummary'];
 export type MapResourceNode = Schemas['MapResourceNode'];
 export type TerrainCalibration = Schemas['TerrainCalibration'];
@@ -23,9 +72,26 @@ export type ServerSaveRequest = Schemas['ServerSaveRequest'];
 export type ServerSaveResponse = Schemas['ServerSaveResponse'];
 export type ServerUploadRequest = Schemas['ServerUploadRequest'];
 export type ServerUploadResponse = Schemas['ServerUploadResponse'];
-export type FactorySummary = Schemas['FactorySummary'];
-export type FactoryListResponse = Schemas['FactoryListResponse'];
-export type FactoryDetail = Schemas['FactoryDetail'];
+export type FactorySummary = Schemas['FactorySummary'] & FactoryStationFields;
+export type FactoryListResponse = Omit<Schemas['FactoryListResponse'], 'factories'> & {
+  factories?: FactorySummary[];
+};
+export type StationDetail = Schemas['StationDetail'] & StationSemanticFields;
+export type StationListResponse = Omit<Schemas['StationListResponse'], 'stations'> & {
+  stations?: StationDetail[];
+};
+export type AttachedStationItem = Partial<StationDetail> &
+  StationSemanticFields & {
+    station_id: string;
+    name?: string;
+    is_docked?: boolean;
+    platform_count?: number;
+    pos_m?: { x: number; y: number; z?: number };
+  };
+export type FactoryDetail = Schemas['FactoryDetail'] &
+  FactoryStationFields & {
+    attached_stations?: AttachedStationItem[];
+  };
 export type FactoryOverrideRequest = Schemas['FactoryOverrideRequest'];
 export type FactoryOverrideResponse = Schemas['FactoryOverrideResponse'];
 export type FactoryLayout3D = Schemas['FactoryLayout3D'];
@@ -34,9 +100,10 @@ export type MachineDetail = Schemas['MachineDetail'];
 export type ItemRate = Schemas['ItemRate'];
 export type TrainSummary = Schemas['TrainSummary'];
 export type TrainListResponse = Schemas['TrainListResponse'];
-export type TrainDetail = Schemas['TrainDetail'];
-export type StationDetail = Schemas['StationDetail'];
-export type StationListResponse = Schemas['StationListResponse'];
+export type TimetableStopDetailWithStation = Schemas['TimetableStopDetail'] & StationSemanticFields;
+export type TrainDetail = Omit<Schemas['TrainDetail'], 'stops'> & {
+  stops?: TimetableStopDetailWithStation[];
+};
 export type OptimizeLoopRequest = Schemas['OptimizeLoopRequest'];
 export type OptimizeLoopResponse = Schemas['OptimizeLoopResponse'];
 export type PatchPreviewRequest = Schemas['PatchPreviewRequest'];
@@ -292,6 +359,16 @@ export const api = {
 
   listStations: (signal?: AbortSignal) =>
     requestJson<StationListResponse>('/api/stations', { signal }),
+
+  overrideStation: (
+    stationId: string,
+    body: StationOverrideRequest,
+    signal?: AbortSignal,
+  ) =>
+    requestJson<StationOverrideResponse>(
+      `/api/stations/${encodeURIComponent(stationId)}/override`,
+      { method: 'PATCH', body, signal },
+    ),
 
   optimizeTrainLoop: (
     trainId: string,

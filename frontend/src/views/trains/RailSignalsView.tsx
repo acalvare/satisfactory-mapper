@@ -17,6 +17,7 @@ import {
   api,
   type MapRailTrack,
   type RailDiagnosticsResponse,
+  type StationDetail,
 } from '../../api/client';
 import { useAppStore } from '../../store';
 import {
@@ -24,6 +25,11 @@ import {
   SeverityBadge,
   formatNumber,
 } from '../../components/telemetry';
+import {
+  StationPill,
+  getStationConciseLabel,
+  getStationRawName,
+} from '../../components/StationPill';
 import {
   formatDistanceKm,
   type RailSegmentSummary,
@@ -89,6 +95,9 @@ export function RailSignalsView() {
   const [tracksByActorId, setTracksByActorId] = useState<Map<string, MapRailTrack>>(
     () => new Map(),
   );
+  const [stationsById, setStationsById] = useState<Map<string, StationDetail>>(
+    () => new Map(),
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -107,9 +116,10 @@ export function RailSignalsView() {
     setLoading(true);
     setError(null);
     try {
-      const [diagRes, mapRes] = await Promise.all([
+      const [diagRes, mapRes, stationsRes] = await Promise.all([
         api.getRailDiagnostics(signal),
         api.getWorldMap({ hide_legacy: false }, signal).catch(() => null),
+        api.listStations(signal).catch(() => null),
       ]);
       if (signal?.aborted) return;
       setData(diagRes);
@@ -119,6 +129,13 @@ export function RailSignalsView() {
           trackMap.set(trk.actor_id, trk);
         }
         setTracksByActorId(trackMap);
+      }
+      if (stationsRes?.stations) {
+        const stMap = new Map<string, StationDetail>();
+        for (const st of stationsRes.stations) {
+          stMap.set(st.station_id, st);
+        }
+        setStationsById(stMap);
       }
     } catch (err: unknown) {
       if (signal?.aborted) return;
@@ -160,6 +177,7 @@ export function RailSignalsView() {
       if (selectedCode !== 'ALL' && iss.code !== selectedCode) return false;
       if (selectedSeverity !== 'ALL' && iss.severity !== selectedSeverity) return false;
       if (q) {
+        const st = iss.station_id ? stationsById.get(iss.station_id) : undefined;
         const hay = [
           iss.code,
           iss.title,
@@ -167,6 +185,9 @@ export function RailSignalsView() {
           iss.actor_id ?? '',
           iss.station_id ?? '',
           iss.train_id ?? '',
+          st ? getStationRawName(st) : '',
+          st ? getStationConciseLabel(st) : '',
+          st?.parent_factory_name ?? '',
         ]
           .join(' ')
           .toLowerCase();
@@ -174,7 +195,7 @@ export function RailSignalsView() {
       }
       return true;
     });
-  }, [issues, selectedCode, selectedSeverity, searchQuery]);
+  }, [issues, selectedCode, selectedSeverity, searchQuery, stationsById]);
 
   const sortedSegments = useMemo(() => {
     const base = onlyBidirectional ? segments.filter((s) => s.is_bidirectional) : [...segments];
@@ -498,6 +519,9 @@ export function RailSignalsView() {
                       const canMap = Boolean(
                         iss.pos_m || (iss.actor_id && tracksByActorId.has(iss.actor_id)),
                       );
+                      const resolvedStation = iss.station_id
+                        ? stationsById.get(iss.station_id)
+                        : undefined;
                       return (
                         <div key={`${iss.code}-${idx}`} className="space-y-2 p-3.5">
                           <div className="flex flex-wrap items-start justify-between gap-2">
@@ -510,6 +534,19 @@ export function RailSignalsView() {
                                 {iss.inferred && <InferredBadge />}
                               </div>
                               <h3 className="text-xs font-semibold text-slate-100">{iss.title}</h3>
+                              {iss.station_id && (
+                                <div className="pt-0.5">
+                                  <StationPill
+                                    station={
+                                      resolvedStation ?? {
+                                        station_id: iss.station_id,
+                                        name: iss.station_id,
+                                      }
+                                    }
+                                    size="sm"
+                                  />
+                                </div>
+                              )}
                               <p className="text-xs leading-relaxed text-slate-300">{iss.detail}</p>
                             </div>
 

@@ -27,6 +27,7 @@ import {
   Scale,
   Search,
   Settings,
+  Tag,
   TrainFront,
   Wrench,
   X,
@@ -52,6 +53,7 @@ import {
   type ViewId,
 } from '../views/registry';
 import { formatPlayDuration, formatRelativeAge } from './telemetry';
+import { getStationBayStrip, getStationConciseLabel, getStationRawName } from './StationPill';
 
 const GROUP_LABELS: Record<ViewGroup, string> = {
   workbench: 'Workbench',
@@ -109,6 +111,8 @@ export function Layout({ children }: { children: ReactNode }) {
   const setActiveView = useAppStore((s) => s.setActiveView);
   const hideLegacy = useAppStore((s) => s.hideLegacy);
   const setHideLegacy = useAppStore((s) => s.setHideLegacy);
+  const showRawStationNames = useAppStore((s) => s.showRawStationNames);
+  const toggleShowRawStationNames = useAppStore((s) => s.toggleShowRawStationNames);
   const alertDrawerOpen = useAppStore((s) => s.alertDrawerOpen);
   const setAlertDrawerOpen = useAppStore((s) => s.setAlertDrawerOpen);
   const alertCounts = useAppStore((s) => s.alertCounts);
@@ -300,12 +304,22 @@ export function Layout({ children }: { children: ReactNode }) {
     }
 
     for (const st of searchIndex.stations) {
-      if (!q || st.name.toLowerCase().includes(q) || st.station_id.toLowerCase().includes(q)) {
+      const rawName = getStationRawName(st);
+      const concise = getStationConciseLabel(st);
+      const bays = getStationBayStrip(st);
+      const bayHay = bays.map((b) => b.item_name ?? '').join(' ');
+      const hay = `${rawName} ${concise} ${st.parent_factory_name ?? ''} ${st.station_id} ${bayHay}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        const displayTitle = showRawStationNames
+          ? rawName
+          : st.parent_factory_name
+            ? `${st.parent_factory_name} / ${concise}`
+            : concise;
         hits.push({
           id: `st:${st.station_id}`,
           kind: 'station',
-          title: st.name,
-          subtitle: `${st.platforms?.length ?? 0} bays${st.is_docked ? ', docked' : ''}`,
+          title: displayTitle,
+          subtitle: `${rawName} (${st.platforms?.length ?? 0} bays${st.is_docked ? ', docked' : ''})`,
           coords: { x: st.pos_m.x, y: st.pos_m.y },
           entityId: st.station_id,
         });
@@ -329,7 +343,7 @@ export function Layout({ children }: { children: ReactNode }) {
     }
 
     return hits.slice(0, 24);
-  }, [searchIndex, searchQuery, hideLegacy]);
+  }, [searchIndex, searchQuery, hideLegacy, showRawStationNames]);
 
   useEffect(() => {
     setActiveSearchIdx(0);
@@ -565,6 +579,21 @@ export function Layout({ children }: { children: ReactNode }) {
             <EyeOff className="h-3.5 w-3.5" />
             <span className="hidden xl:inline">Hide Legacy</span>
             <span className="text-[10px] font-semibold">{hideLegacy ? 'ON' : 'OFF'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleShowRawStationNames}
+            className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+              showRawStationNames
+                ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+            }`}
+            title="Toggle between structured factory/bay station pills and raw in-game station names"
+          >
+            <Tag className="h-3.5 w-3.5" />
+            <span className="hidden xl:inline">Raw Names</span>
+            <span className="text-[10px] font-semibold">{showRawStationNames ? 'ON' : 'OFF'}</span>
           </button>
 
           {/* Staged Patches Pill */}

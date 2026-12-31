@@ -25,6 +25,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from app.analysis.factories import (
+    build_concise_station_label,
+    compute_direction_mismatch,
+    compute_physical_direction,
+)
 from app.analysis.rail_graph import RailGraph, canonical_station_id
 from app.infra.catalog import GameCatalog
 from app.parser.domain_extract import (
@@ -56,7 +61,9 @@ from app.schemas import (
     OptimizeLoopResponse,
     PlatformBayDetail,
     SlotBayMatch,
+    StationBayChip,
     StationDetail,
+    StationVisitingTrain,
     StopBayAlignment,
     TimetableStopDetail,
     TrainDetail,
@@ -1088,6 +1095,32 @@ def analyze_trains(
                 seen_sids.add(sid)
                 serving_trains_by_sid.setdefault(sid, []).append((tid, tr.name))
 
+    # Extract optional parent-factory mapping, overrides, and traced platform belt items
+    station_to_factory: dict[str, str] = {}
+    factory_name_by_id: dict[str, str] = {}
+    station_override_active_ids: set[str] = set()
+    platform_traced_items: dict[str, tuple[str, str]] = {}
+    if factories_result is not None:
+        raw_s2f = getattr(factories_result, "station_to_factory", None) or {}
+        if isinstance(raw_s2f, dict):
+            station_to_factory = dict(raw_s2f)
+        all_facs = (
+            getattr(factories_result, "all_factories", None)
+            or getattr(factories_result, "factories", None)
+            or []
+        )
+        for fac in all_facs:
+            fid = getattr(fac, "factory_id", None)
+            fname = getattr(fac, "name", None)
+            if fid and fname:
+                factory_name_by_id[str(fid)] = str(fname)
+        raw_ov_ids = getattr(factories_result, "station_override_active_ids", None)
+        if raw_ov_ids:
+            station_override_active_ids = set(raw_ov_ids)
+        raw_traced = getattr(factories_result, "platform_traced_items", None)
+        if isinstance(raw_traced, dict):
+            platform_traced_items = dict(raw_traced)
+
     # Build StationDetail & PlatformBayDetail models
     station_details: list[StationDetail] = []
     station_detail_by_id: dict[str, StationDetail] = {}
@@ -1106,6 +1139,7 @@ def analyze_trains(
                 docked_train_to_station[docked_tid] = sid
 
         bay_details: list[PlatformBayDetail] = []
+        bay_strip: list[StationBayChip] = []
         st_name_hint = _station_name_mode_hint(st.name)
 
         for bay_idx, plat_actor_id in enumerate(st.platform_chain, start=1):
@@ -1191,6 +1225,31 @@ def analyze_trains(
                 )
             )
 
+            chip_mode: Literal["load", "unload", "empty"] = (
+                "empty"
+                if (kind_schema == "empty" or plat.is_in_load_mode is None)
+                else ("load" if plat.is_in_load_mode else "unload")
+            )
+            chip_item_class: str | None = None
+            chip_item_name: str | None = None
+            if kind_schema != "empty":
+                if inv_entries:
+                    chip_item_class = inv_entries[0].item_class
+                    chip_item_name = inv_entries[0].display_name
+                elif plat.actor_id in platform_traced_items:
+                    chip_item_class, chip_item_name = platform_traced_items[plat.actor_id]
+            bay_strip.append(
+                StationBayChip(
+                    bay_index=bay_idx,
+                    kind=kind_schema,
+                    mode=chip_mode,
+                    item_class=chip_item_class,
+                    item_name=chip_item_name,
+                    fill_pct=fill_pct,
+                    is_reversed=bool(plat.is_orientation_reversed),
+                )
+            )
+
             # Check FLIPPED_PLATFORM_MODE (freight platforms only; never suggest fluid flip)
             if kind_schema == "freight" and plat.is_in_load_mode is not None:
                 has_in, has_out = platform_belt_dirs.get(plat.actor_id, (False, False))
@@ -1246,6 +1305,24 @@ def analyze_trains(
                         )
 
         serv_pairs = serving_trains_by_sid.get(sid, [])
+        visiting_trains = [
+            StationVisitingTrain(train_id=p[0], train_name=p[1]) for p in serv_pairs
+        ]
+        phys_dir = compute_physical_direction(bay_strip)
+        dir_mismatch = compute_direction_mismatch(st.name, phys_dir)
+        concise_label = build_concise_station_label(bay_strip, phys_dir)
+        parent_fid = (
+            station_to_factory.get(sid)
+            or station_to_factory.get(st.actor_id)
+            or (station_to_factory.get(st.identifier_path) if st.identifier_path else None)
+        )
+        parent_fname = factory_name_by_id.get(parent_fid) if parent_fid else None
+        ov_active = (
+            sid in station_override_active_ids
+            or st.actor_id in station_override_active_ids
+            or (bool(st.identifier_path) and st.identifier_path in station_override_active_ids)
+        )
+
         st_detail = StationDetail(
             station_id=sid,
             actor_id=st.actor_id,
@@ -1259,6 +1336,15 @@ def analyze_trains(
             platforms=bay_details,
             serving_train_ids=[p[0] for p in serv_pairs],
             serving_train_names=[p[1] for p in serv_pairs],
+            raw_name=st.name,
+            concise_label=concise_label,
+            physical_direction=phys_dir,
+            direction_mismatch=dir_mismatch,
+            parent_factory_id=parent_fid,
+            parent_factory_name=parent_fname,
+            station_override_active=ov_active,
+            bay_strip=bay_strip,
+            visiting_trains=visiting_trains,
         )
         station_details.append(st_detail)
         station_detail_by_id[sid] = st_detail
@@ -1342,6 +1428,7 @@ def analyze_trains(
             )
             st_name = st_raw.name if st_raw is not None else sid
             rule_schema = _schema_rule_from_data(raw_stop.docking_rule_set)
+            st_meta = station_detail_by_id.get(sid)
 
             stop_details.append(
                 TimetableStopDetail(
@@ -1353,6 +1440,15 @@ def analyze_trains(
                     docking_rule_set=rule_schema,
                     distance_to_next_m=None,
                     reachable_from_prev=True,
+                    raw_name=st_meta.raw_name if st_meta else st_name,
+                    concise_label=st_meta.concise_label if st_meta else "",
+                    physical_direction=st_meta.physical_direction if st_meta else "empty",
+                    direction_mismatch=st_meta.direction_mismatch if st_meta else False,
+                    parent_factory_id=st_meta.parent_factory_id if st_meta else None,
+                    parent_factory_name=st_meta.parent_factory_name if st_meta else None,
+                    station_override_active=st_meta.station_override_active if st_meta else False,
+                    bay_strip=list(st_meta.bay_strip) if st_meta else [],
+                    visiting_trains=list(st_meta.visiting_trains) if st_meta else [],
                 )
             )
 
@@ -1953,6 +2049,15 @@ def optimize_train_loop(
                 docking_rule_set=orig.docking_rule_set.model_copy(deep=True),
                 distance_to_next_m=round(d_next, 2) if math.isfinite(d_next) else None,
                 reachable_from_prev=math.isfinite(d_prev),
+                raw_name=orig.raw_name,
+                concise_label=orig.concise_label,
+                physical_direction=orig.physical_direction,
+                direction_mismatch=orig.direction_mismatch,
+                parent_factory_id=orig.parent_factory_id,
+                parent_factory_name=orig.parent_factory_name,
+                station_override_active=orig.station_override_active,
+                bay_strip=list(orig.bay_strip),
+                visiting_trains=list(orig.visiting_trains),
             )
         )
 

@@ -21,9 +21,12 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
+  Factory,
   GripVertical,
   Loader2,
+  Package,
   Plus,
   RotateCcw,
   Route,
@@ -36,12 +39,20 @@ import {
   api,
   type OptimizeLoopResponse,
   type StationDetail,
+  type TimetableStopDetailWithStation,
   type TrainDetail,
   type TrainSummary,
   type Vec2M,
 } from '../../api/client';
 import { useAppStore } from '../../store';
 import { formatNumber } from '../../components/telemetry';
+import {
+  StationPill,
+  getStationBayStrip,
+  getStationConciseLabel,
+  getStationRawName,
+  type StationPillData,
+} from '../../components/StationPill';
 import {
   FG_NONE_DESCRIPTOR,
   MAX_TIMETABLE_STOPS,
@@ -54,8 +65,311 @@ import {
   type TimetableStopDetail,
 } from './trainUtils';
 
-interface DraftStop extends TimetableStopDetail {
+interface DraftStop extends TimetableStopDetailWithStation {
   uid: string;
+}
+
+function normalizeItemClassKey(raw: string | null | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  const tail = trimmed.includes('.') ? trimmed.split('.').pop() ?? trimmed : trimmed;
+  return tail.toLowerCase();
+}
+
+interface StationStopPickerProps {
+  stations: StationDetail[];
+  trainCargoItemKeys: Set<string>;
+  selectedStationId?: string;
+  triggerLabel: string;
+  triggerVariant?: 'add' | 'swap';
+  disabled?: boolean;
+  onSelect: (station: StationDetail) => void;
+}
+
+function StationStopPicker({
+  stations,
+  trainCargoItemKeys,
+  selectedStationId,
+  triggerLabel,
+  triggerVariant = 'add',
+  disabled = false,
+  onSelect,
+}: StationStopPickerProps) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    window.setTimeout(() => inputRef.current?.focus(), 20);
+    const onMouseDown = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open]);
+
+  const { matchingCargo, factoryGroups, unassigned } = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const matched: Array<{ station: StationDetail; matchedItems: string[] }> = [];
+    const byFactory = new Map<string, { factoryName: string; stations: StationDetail[] }>();
+    const ungrouped: StationDetail[] = [];
+
+    for (const st of stations) {
+      const bays = getStationBayStrip(st);
+      const rawName = getStationRawName(st);
+      const concise = getStationConciseLabel(st);
+      const parentName = st.parent_factory_name ?? '';
+      const bayNames = bays.map((b) => b.item_name ?? '').filter(Boolean);
+      const bayClasses = bays.map((b) => b.item_class ?? '').filter(Boolean);
+
+      if (q) {
+        const hay = [rawName, concise, parentName, st.station_id, ...bayNames, ...bayClasses]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(q)) continue;
+      }
+
+      if (trainCargoItemKeys.size > 0) {
+        const hits: string[] = [];
+        for (const bay of bays) {
+          if (!bay.item_class) continue;
+          const fullKey = bay.item_class.toLowerCase();
+          const normKey = normalizeItemClassKey(bay.item_class);
+          if (trainCargoItemKeys.has(fullKey) || trainCargoItemKeys.has(normKey)) {
+            const label = bay.item_name ?? bay.item_class;
+            if (!hits.includes(label)) hits.push(label);
+          }
+        }
+        if (hits.length > 0) {
+          matched.push({ station: st, matchedItems: hits });
+        }
+      }
+
+      if (parentName) {
+        const key = st.parent_factory_id ?? parentName;
+        const bucket = byFactory.get(key);
+        if (bucket) {
+          bucket.stations.push(st);
+        } else {
+          byFactory.set(key, { factoryName: parentName, stations: [st] });
+        }
+      } else {
+        ungrouped.push(st);
+      }
+    }
+
+    const groups = Array.from(byFactory.values())
+      .map((g) => ({
+        ...g,
+        stations: [...g.stations].sort((a, b) =>
+          getStationRawName(a).localeCompare(getStationRawName(b)),
+        ),
+      }))
+      .sort((a, b) => a.factoryName.localeCompare(b.factoryName));
+
+    ungrouped.sort((a, b) => getStationRawName(a).localeCompare(getStationRawName(b)));
+    matched.sort((a, b) =>
+      (a.station.parent_factory_name ?? getStationRawName(a.station)).localeCompare(
+        b.station.parent_factory_name ?? getStationRawName(b.station),
+      ),
+    );
+
+    return {
+      matchingCargo: matched,
+      factoryGroups: groups,
+      unassigned: ungrouped,
+    };
+  }, [stations, trainCargoItemKeys, query]);
+
+  const handlePick = (st: StationDetail) => {
+    onSelect(st);
+    setOpen(false);
+    setQuery('');
+  };
+
+  return (
+    <div ref={rootRef} className="relative inline-block">
+      {triggerVariant === 'add' ? (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => setOpen((v) => !v)}
+          className="inline-flex items-center gap-1.5 rounded border border-sky-500/45 bg-sky-500/15 px-3 py-1.5 font-mono text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <Plus className="h-3.5 w-3.5" />
+          <span>{triggerLabel}</span>
+          <ChevronDown className="h-3.5 w-3.5 opacity-75" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => setOpen((v) => !v)}
+          className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#0e141f] px-2 py-0.5 font-mono text-[10px] text-slate-300 transition hover:border-amber-500/50 hover:text-amber-200 disabled:opacity-40"
+          title="Change stop station"
+        >
+          <span>{triggerLabel}</span>
+          <ChevronDown className="h-3 w-3" />
+        </button>
+      )}
+
+      {open && (
+        <div
+          className={`cad-panel absolute z-50 mt-1.5 w-[440px] max-w-[90vw] overflow-hidden rounded-lg border border-[#2c3e59] shadow-2xl ${
+            triggerVariant === 'swap' ? 'left-0' : 'left-0'
+          }`}
+        >
+          <div className="border-b border-[#1e2a3d] bg-[#0b1019] p-2.5">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+              <input
+                ref={inputRef}
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search factory, concise label, bay item, or raw station name..."
+                className="w-full rounded border border-[#243349] bg-[#080c12] py-1.5 pl-8 pr-7 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-400 focus:outline-none"
+              />
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-200"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="max-h-80 space-y-2.5 overflow-y-auto bg-[#080d15] p-2.5">
+            {/* Top section: Matching This Train's Cargo */}
+            {matchingCargo.length > 0 && (
+              <div className="space-y-1 rounded border border-emerald-500/30 bg-emerald-500/5 p-2">
+                <div className="flex items-center justify-between gap-2 px-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Package className="h-3 w-3" />
+                    Matching This Train&apos;s Cargo
+                  </span>
+                  <span className="cad-num text-emerald-200/80">{matchingCargo.length}</span>
+                </div>
+                <div className="space-y-1">
+                  {matchingCargo.map(({ station: st, matchedItems }) => {
+                    const isCurrent = st.station_id === selectedStationId;
+                    return (
+                      <button
+                        key={`cargo-${st.station_id}`}
+                        type="button"
+                        onClick={() => handlePick(st)}
+                        className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1.5 text-left transition ${
+                          isCurrent
+                            ? 'border-amber-400/60 bg-amber-500/15'
+                            : 'border-emerald-500/20 bg-[#0c1420] hover:border-emerald-400/50 hover:bg-[#121f31]'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <StationPill station={st} size="sm" disableFactoryJump showRawSubtitle />
+                        </div>
+                        <span className="shrink-0 rounded border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[9px] text-emerald-200">
+                          {matchedItems.slice(0, 2).join(', ')}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Grouped by Parent Factory */}
+            {factoryGroups.map((group) => (
+              <div key={group.factoryName} className="space-y-1">
+                <div className="flex items-center gap-1.5 px-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300/90">
+                  <Factory className="h-3 w-3" />
+                  <span className="truncate">{group.factoryName}</span>
+                  <span className="cad-num text-slate-400">({group.stations.length})</span>
+                </div>
+                <div className="space-y-1">
+                  {group.stations.map((st) => {
+                    const isCurrent = st.station_id === selectedStationId;
+                    return (
+                      <button
+                        key={`grp-${st.station_id}`}
+                        type="button"
+                        onClick={() => handlePick(st)}
+                        className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1.5 text-left transition ${
+                          isCurrent
+                            ? 'border-amber-400/60 bg-amber-500/15'
+                            : 'border-[#1a2538] bg-[#0b111c] hover:border-sky-500/45 hover:bg-[#121d2f]'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <StationPill station={st} size="sm" disableFactoryJump showRawSubtitle />
+                        </div>
+                        <span className="cad-num shrink-0 font-mono text-[9px] text-slate-500">
+                          {st.platforms?.length ?? 0}b
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+
+            {/* Unassigned Stations */}
+            {unassigned.length > 0 && (
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5 px-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  <span>Unassigned Stations</span>
+                  <span className="cad-num text-slate-500">({unassigned.length})</span>
+                </div>
+                <div className="space-y-1">
+                  {unassigned.map((st) => {
+                    const isCurrent = st.station_id === selectedStationId;
+                    return (
+                      <button
+                        key={`unassigned-${st.station_id}`}
+                        type="button"
+                        onClick={() => handlePick(st)}
+                        className={`flex w-full items-center justify-between gap-2 rounded border px-2 py-1.5 text-left transition ${
+                          isCurrent
+                            ? 'border-amber-400/60 bg-amber-500/15'
+                            : 'border-[#1a2538] bg-[#0b111c] hover:border-sky-500/45 hover:bg-[#121d2f]'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <StationPill station={st} size="sm" disableFactoryJump showRawSubtitle />
+                        </div>
+                        <span className="cad-num shrink-0 font-mono text-[9px] text-slate-500">
+                          {st.platforms?.length ?? 0}b
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {matchingCargo.length === 0 && factoryGroups.length === 0 && unassigned.length === 0 && (
+              <div className="py-6 text-center font-mono text-xs text-slate-500">
+                No stations match "{query}".
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }
 
 interface TimetableEditorProps {
@@ -309,6 +623,8 @@ interface SortableStopCardProps {
   stop: DraftStop;
   index: number;
   stations: StationDetail[];
+  stationsById: Map<string, StationDetail>;
+  trainCargoItemKeys: Set<string>;
   catalogItems: CatalogItemOption[];
   itemLookup: Map<string, CatalogItemOption>;
   onUpdate: (uid: string, updater: (prev: DraftStop) => DraftStop) => void;
@@ -319,6 +635,8 @@ function SortableStopCard({
   stop,
   index,
   stations,
+  stationsById,
+  trainCargoItemKeys,
   catalogItems,
   itemLookup,
   onUpdate,
@@ -334,6 +652,7 @@ function SortableStopCard({
   };
 
   const rule = stop.docking_rule_set;
+  const resolvedStation: StationPillData = stationsById.get(stop.station_id) ?? stop;
 
   const updateRule = (patch: Partial<DockingRuleSetSchema>) => {
     onUpdate(stop.uid, (prev) => ({
@@ -345,14 +664,20 @@ function SortableStopCard({
     }));
   };
 
-  const handleStationChange = (stationId: string) => {
-    const st = stations.find((s) => s.station_id === stationId);
-    if (!st) return;
+  const handleStationSelect = (st: StationDetail) => {
     onUpdate(stop.uid, (prev) => ({
       ...prev,
       station_id: st.station_id,
       station_identifier_path: st.identifier_path,
       station_name: st.name,
+      raw_name: st.raw_name,
+      concise_label: st.concise_label,
+      physical_direction: st.physical_direction,
+      direction_mismatch: st.direction_mismatch,
+      parent_factory_id: st.parent_factory_id,
+      parent_factory_name: st.parent_factory_name,
+      station_override_active: Boolean(st.station_override_active),
+      bay_strip: st.bay_strip,
     }));
   };
 
@@ -367,7 +692,7 @@ function SortableStopCard({
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e2a3d] bg-[#0b1019] px-3 py-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <button
             type="button"
             className="cursor-grab touch-none rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100 active:cursor-grabbing"
@@ -377,23 +702,20 @@ function SortableStopCard({
           >
             <GripVertical className="h-4 w-4" />
           </button>
-          <span className="cad-num flex h-5 w-6 items-center justify-center rounded bg-slate-800 text-[11px] font-semibold text-amber-300">
+          <span className="cad-num flex h-5 w-6 shrink-0 items-center justify-center rounded bg-slate-800 text-[11px] font-semibold text-amber-300">
             {index + 1}
           </span>
-          <select
-            value={stop.station_id}
-            onChange={(e) => handleStationChange(e.target.value)}
-            className="min-w-0 flex-1 truncate rounded border border-[#1e2a3d] bg-[#0e141f] px-2 py-1 text-xs font-medium text-slate-100 focus:border-amber-500/50 focus:outline-none"
-          >
-            {!stations.some((s) => s.station_id === stop.station_id) && (
-              <option value={stop.station_id}>{stop.station_name}</option>
-            )}
-            {stations.map((st) => (
-              <option key={st.station_id} value={st.station_id}>
-                {st.name}
-              </option>
-            ))}
-          </select>
+          <div className="min-w-0 flex-1">
+            <StationPill station={resolvedStation} size="sm" />
+          </div>
+          <StationStopPicker
+            stations={stations}
+            trainCargoItemKeys={trainCargoItemKeys}
+            selectedStationId={stop.station_id}
+            triggerLabel="Change"
+            triggerVariant="swap"
+            onSelect={handleStationSelect}
+          />
           {stop.is_current_stop && (
             <span className="shrink-0 rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
               Current Target
@@ -636,6 +958,7 @@ interface CloneTimetableModalProps {
   snapshotId: number;
   sourceTrain: TrainDetail;
   allTrains: TrainSummary[];
+  stationsById: Map<string, StationDetail>;
   onStageClone: (targetTrainId: string) => void;
 }
 
@@ -644,6 +967,7 @@ function CloneTimetableModal({
   onClose,
   sourceTrain,
   allTrains,
+  stationsById,
   onStageClone,
 }: CloneTimetableModalProps) {
   const eligibleTargets = useMemo(
@@ -789,11 +1113,19 @@ function CloneTimetableModal({
                       {targetStops.map((s, idx) => (
                         <li
                           key={`tgt-${idx}`}
-                          className="flex items-center justify-between rounded border border-rose-500/20 bg-rose-500/5 px-2 py-1 text-slate-200"
+                          className="flex items-center justify-between gap-2 rounded border border-rose-500/20 bg-rose-500/5 px-2 py-1 text-slate-200"
                         >
-                          <span className="truncate">
-                            {idx + 1}. {s.station_name}
-                          </span>
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="cad-num shrink-0 font-mono text-[10px] text-slate-400">
+                              {idx + 1}.
+                            </span>
+                            <StationPill
+                              station={stationsById.get(s.station_id) ?? s}
+                              size="sm"
+                              disableFactoryJump
+                              showBayStrip={false}
+                            />
+                          </div>
                           <span className="ml-2 shrink-0 font-mono text-[10px] text-slate-400">
                             {s.docking_rule_set.docking_definition === 'TDD_FullyLoadUnload' ? 'Full' : 'Once'}
                           </span>
@@ -815,11 +1147,19 @@ function CloneTimetableModal({
                       {sourceStops.map((s, idx) => (
                         <li
                           key={`src-${idx}`}
-                          className="flex items-center justify-between rounded border border-emerald-500/25 bg-emerald-500/5 px-2 py-1 text-slate-100"
+                          className="flex items-center justify-between gap-2 rounded border border-emerald-500/25 bg-emerald-500/5 px-2 py-1 text-slate-100"
                         >
-                          <span className="truncate">
-                            {idx + 1}. {s.station_name}
-                          </span>
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="cad-num shrink-0 font-mono text-[10px] text-slate-400">
+                              {idx + 1}.
+                            </span>
+                            <StationPill
+                              station={stationsById.get(s.station_id) ?? s}
+                              size="sm"
+                              disableFactoryJump
+                              showBayStrip={false}
+                            />
+                          </div>
                           <span className="ml-2 shrink-0 font-mono text-[10px] text-emerald-300">
                             {s.docking_rule_set.docking_definition === 'TDD_FullyLoadUnload' ? 'Full' : 'Once'}
                           </span>
@@ -880,7 +1220,6 @@ export function TimetableEditor({
   const [draftStops, setDraftStops] = useState<DraftStop[]>(() =>
     cloneStopsWithUid(train.stops ?? [], uidCounterRef),
   );
-  const [addStationId, setAddStationId] = useState<string>('');
   const [dirty, setDirty] = useState(false);
   const [stagedFeedback, setStagedFeedback] = useState<string | null>(null);
   const [cloneModalOpen, setCloneModalOpen] = useState(false);
@@ -907,16 +1246,46 @@ export function TimetableEditor({
   }, [train.train_id, train.stops]);
 
   useEffect(() => {
-    if (stations.length > 0 && !addStationId) {
-      setAddStationId(stations[0].station_id);
-    }
-  }, [stations, addStationId]);
-
-  useEffect(() => {
     if (focusOptimizerNonce > 0) {
       optimizerPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }, [focusOptimizerNonce]);
+
+  const stationsById = useMemo(() => {
+    const map = new Map<string, StationDetail>();
+    for (const st of stations) {
+      map.set(st.station_id, st);
+    }
+    return map;
+  }, [stations]);
+
+  // Build item class set currently carried by the train's wagons or configured in its timetable filters
+  const trainCargoItemKeys = useMemo(() => {
+    const keys = new Set<string>();
+    const pushItem = (raw: string | null | undefined) => {
+      if (!raw || isNoneDescriptor(raw)) return;
+      keys.add(raw.trim().toLowerCase());
+      const norm = normalizeItemClassKey(raw);
+      if (norm) keys.add(norm);
+    };
+    for (const v of train.vehicles ?? []) {
+      for (const inv of v.inventory ?? []) {
+        pushItem(inv.item_class);
+      }
+    }
+    for (const cap of train.car_capacities ?? []) {
+      pushItem(cap.item_class);
+    }
+    for (const st of draftStops) {
+      for (const desc of st.docking_rule_set.load_filter_descriptors ?? []) {
+        pushItem(desc);
+      }
+      for (const desc of st.docking_rule_set.unload_filter_descriptors ?? []) {
+        pushItem(desc);
+      }
+    }
+    return keys;
+  }, [train.vehicles, train.car_capacities, draftStops]);
 
   const itemLookup = useMemo(() => {
     const map = new Map<string, CatalogItemOption>();
@@ -944,10 +1313,8 @@ export function TimetableEditor({
     setStagedFeedback(null);
   };
 
-  const handleAddStop = () => {
+  const handleAddStationStop = (st: StationDetail) => {
     if (draftStops.length >= MAX_TIMETABLE_STOPS) return;
-    const st = stations.find((s) => s.station_id === addStationId) ?? stations[0];
-    if (!st) return;
     uidCounterRef.current += 1;
     const newStop: DraftStop = {
       uid: `stop-${uidCounterRef.current}`,
@@ -955,6 +1322,14 @@ export function TimetableEditor({
       station_id: st.station_id,
       station_identifier_path: st.identifier_path,
       station_name: st.name,
+      raw_name: st.raw_name,
+      concise_label: st.concise_label,
+      physical_direction: st.physical_direction,
+      direction_mismatch: st.direction_mismatch,
+      parent_factory_id: st.parent_factory_id,
+      parent_factory_name: st.parent_factory_name,
+      station_override_active: Boolean(st.station_override_active),
+      bay_strip: st.bay_strip,
       is_current_stop: false,
       docking_rule_set: makeDefaultRuleSet(),
       distance_to_next_m: null,
@@ -1148,6 +1523,8 @@ export function TimetableEditor({
                 stop={stop}
                 index={idx}
                 stations={stations}
+                stationsById={stationsById}
+                trainCargoItemKeys={trainCargoItemKeys}
                 catalogItems={catalogItems}
                 itemLookup={itemLookup}
                 onUpdate={handleUpdateStop}
@@ -1163,28 +1540,21 @@ export function TimetableEditor({
         </SortableContext>
       </DndContext>
 
-      {/* Add stop bar */}
-      <div className="flex flex-wrap items-center gap-2 rounded border border-[#1e2a3d] bg-[#0b1019] p-2.5">
-        <select
-          value={addStationId}
-          onChange={(e) => setAddStationId(e.target.value)}
-          className="min-w-[220px] flex-1 rounded border border-[#1e2a3d] bg-[#0e141f] px-2.5 py-1.5 text-xs text-slate-100 focus:border-amber-500/50 focus:outline-none"
-        >
-          {stations.map((st) => (
-            <option key={st.station_id} value={st.station_id}>
-              {st.name} ({st.platforms?.length ?? 0} bays)
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          onClick={handleAddStop}
-          disabled={draftStops.length >= MAX_TIMETABLE_STOPS || stations.length === 0}
-          className="inline-flex items-center gap-1.5 rounded border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 font-mono text-xs text-sky-200 hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          Add Stop
-        </button>
+      {/* Factory-Grouped & Item-Aware Add Stop Picker */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1e2a3d] bg-[#0b1019] p-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <StationStopPicker
+            stations={stations}
+            trainCargoItemKeys={trainCargoItemKeys}
+            triggerLabel="Add Stop..."
+            triggerVariant="add"
+            disabled={draftStops.length >= MAX_TIMETABLE_STOPS || stations.length === 0}
+            onSelect={handleAddStationStop}
+          />
+          <span className="font-mono text-[11px] text-slate-400">
+            Grouped by parent factory with cargo-matching stations highlighted on top.
+          </span>
+        </div>
         {draftStops.length >= MAX_TIMETABLE_STOPS && (
           <span className="font-mono text-[11px] text-rose-300">
             MAX_STOPS ({MAX_TIMETABLE_STOPS}) reached.
@@ -1396,6 +1766,7 @@ export function TimetableEditor({
         snapshotId={snapshotId}
         sourceTrain={train}
         allTrains={allTrains}
+        stationsById={stationsById}
         onStageClone={(targetTrainId) => {
           stageOperation(snapshotId, {
             op: 'clone_timetable',

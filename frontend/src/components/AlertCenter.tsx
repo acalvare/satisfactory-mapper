@@ -22,11 +22,21 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { api, type AlertItem, type AlertListResponse } from '../api/client';
+import {
+  api,
+  type AlertItem,
+  type AlertListResponse,
+  type StationDetail,
+} from '../api/client';
 import { useAppStore } from '../store';
 import type { StagedPatchOperation } from '../store/slices/trainsSlice';
 import { getViewById } from '../views/registry';
 import { InferredBadge, LegacyBadge, SeverityBadge } from './telemetry';
+import {
+  StationPill,
+  getStationConciseLabel,
+  getStationRawName,
+} from './StationPill';
 
 type AlertCategory = AlertItem['category'] | 'all';
 
@@ -77,6 +87,9 @@ export function AlertCenter() {
   const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
 
   const [data, setData] = useState<AlertListResponse | null>(null);
+  const [stationsById, setStationsById] = useState<Map<string, StationDetail>>(
+    () => new Map(),
+  );
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [category, setCategory] = useState<AlertCategory>('all');
@@ -90,18 +103,27 @@ export function AlertCenter() {
     (signal?: AbortSignal) => {
       setLoading(true);
       setError(null);
-      api
-        .getAlerts(
+      Promise.all([
+        api.getAlerts(
           { hide_legacy: hideLegacy, include_muted: includeMutedAlerts },
           signal,
-        )
-        .then((res) => {
+        ),
+        api.listStations(signal).catch(() => null),
+      ])
+        .then(([res, stationsRes]) => {
           setData(res);
           setAlertCounts({
             critical: res.critical_count,
             warning: res.warning_count,
             info: res.info_count,
           });
+          if (stationsRes?.stations) {
+            const stMap = new Map<string, StationDetail>();
+            for (const st of stationsRes.stations) {
+              stMap.set(st.station_id, st);
+            }
+            setStationsById(stMap);
+          }
         })
         .catch((err: unknown) => {
           if (signal?.aborted) return;
@@ -126,12 +148,13 @@ export function AlertCenter() {
     return all.filter((al) => {
       if (category !== 'all' && al.category !== category) return false;
       if (q) {
-        const hay = `${al.title} ${al.detail} ${al.diagnosis ?? ''} ${al.highlight_item_name ?? ''} ${al.code} ${al.category} ${al.entity_id ?? ''}`.toLowerCase();
+        const st = al.entity_id ? stationsById.get(al.entity_id) : undefined;
+        const hay = `${al.title} ${al.detail} ${al.diagnosis ?? ''} ${al.highlight_item_name ?? ''} ${al.code} ${al.category} ${al.entity_id ?? ''} ${st ? getStationRawName(st) : ''} ${st ? getStationConciseLabel(st) : ''} ${st?.parent_factory_name ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [data?.alerts, category, query]);
+  }, [data?.alerts, category, query, stationsById]);
 
   const grouped = useMemo(() => {
     const groups: Record<AlertItem['severity'], ActionableAlertItem[]> = {
@@ -469,6 +492,12 @@ export function AlertCenter() {
                     );
                     const hasQuickFix = Boolean(alert.quick_fix_op);
                     const recommendedActions = alert.recommended_actions ?? [];
+                    const referencedStation =
+                      alert.entity_id && stationsById.has(alert.entity_id)
+                        ? stationsById.get(alert.entity_id)!
+                        : alert.entity_type === 'station' && alert.entity_id
+                          ? { station_id: alert.entity_id, name: alert.entity_id }
+                          : null;
                     const diagnosisText =
                       alert.diagnosis && alert.diagnosis.trim().length > 0
                         ? alert.diagnosis
@@ -535,6 +564,22 @@ export function AlertCenter() {
                         <h3 className="mt-2 text-xs font-semibold text-slate-100">
                           {alert.title}
                         </h3>
+                        {referencedStation && (
+                          <div
+                            className="mt-1.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <StationPill
+                              station={referencedStation}
+                              size="sm"
+                              onFactoryClick={(fid) => {
+                                setSelectedFactoryId(fid);
+                                setActiveView('map');
+                                setAlertDrawerOpen(false);
+                              }}
+                            />
+                          </div>
+                        )}
                         <p className="mt-1 text-xs leading-relaxed text-slate-400">
                           {alert.detail}
                         </p>

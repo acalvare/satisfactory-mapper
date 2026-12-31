@@ -33,6 +33,7 @@ export interface MapAlertCounts {
 export interface MapSlice {
   activeView: ViewId;
   hideLegacy: boolean;
+  showRawStationNames: boolean;
   selectedFactoryId: string | null;
   selectedTrainId: string | null;
   selectedStationId: string | null;
@@ -48,6 +49,8 @@ export interface MapSlice {
   alertCounts: MapAlertCounts;
   setActiveView: (view: ViewId) => void;
   setHideLegacy: (hide: boolean) => void;
+  setShowRawStationNames: (show: boolean) => void;
+  toggleShowRawStationNames: () => void;
   setSelectedFactoryId: (id: string | null) => void;
   setSelectedTrainId: (id: string | null) => void;
   setSelectedStationId: (id: string | null) => void;
@@ -68,9 +71,28 @@ export interface MapSlice {
 
 let focusNonceCounter = 0;
 
+const SHOW_RAW_STATION_NAMES_KEY = 'satisfactory_mapper_show_raw_station_names';
+
+function loadShowRawStationNames(): boolean {
+  try {
+    return window.localStorage.getItem(SHOW_RAW_STATION_NAMES_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveShowRawStationNames(value: boolean): void {
+  try {
+    window.localStorage.setItem(SHOW_RAW_STATION_NAMES_KEY, value ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
+
 export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) => ({
   activeView: 'map',
   hideLegacy: true,
+  showRawStationNames: loadShowRawStationNames(),
   selectedFactoryId: null,
   selectedTrainId: null,
   selectedStationId: null,
@@ -100,6 +122,16 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
   },
   setActiveView: (activeView) => set({ activeView }),
   setHideLegacy: (hideLegacy) => set({ hideLegacy }),
+  setShowRawStationNames: (showRawStationNames) => {
+    saveShowRawStationNames(showRawStationNames);
+    set({ showRawStationNames });
+  },
+  toggleShowRawStationNames: () =>
+    set((state) => {
+      const next = !state.showRawStationNames;
+      saveShowRawStationNames(next);
+      return { showRawStationNames: next };
+    }),
   setSelectedFactoryId: (selectedFactoryId) =>
     set((state) => ({
       selectedFactoryId,

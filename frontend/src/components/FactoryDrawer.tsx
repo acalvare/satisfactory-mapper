@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Box,
@@ -9,19 +9,34 @@ import {
   GitBranch,
   Link2,
   MapPin,
+  Plus,
   RefreshCw,
   Save,
+  Search,
   Sliders,
+  TrainFront,
+  Unlink,
   X,
 } from 'lucide-react';
 import {
   api,
+  type AttachedStationItem,
   type FactoryDetail,
   type FactorySummary,
   type ItemRate,
   type MachineDetail,
+  type StationDetail,
 } from '../api/client';
 import { useAppStore } from '../store';
+import { getViewById } from '../views/registry';
+import {
+  StationPill,
+  getStationBayStrip,
+  getStationConciseLabel,
+  getStationDirection,
+  getStationRawName,
+  getStationVisitingTrains,
+} from './StationPill';
 import {
   HealthBadge,
   InferredBadge,
@@ -127,6 +142,8 @@ function MachineRow({ machine }: { machine: MachineDetail }) {
 export function FactoryDrawer() {
   const selectedFactoryId = useAppStore((s) => s.selectedFactoryId);
   const setSelectedFactoryId = useAppStore((s) => s.setSelectedFactoryId);
+  const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
+  const setActiveView = useAppStore((s) => s.setActiveView);
   const openFactory3D = useAppStore((s) => s.openFactory3D);
   const setAlertDrawerOpen = useAppStore((s) => s.setAlertDrawerOpen);
   const focusMapOn = useAppStore((s) => s.focusMapOn);
@@ -135,10 +152,17 @@ export function FactoryDrawer() {
 
   const [detail, setDetail] = useState<FactoryDetail | null>(null);
   const [allFactories, setAllFactories] = useState<FactorySummary[]>([]);
+  const [allStations, setAllStations] = useState<StationDetail[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'recipes' | 'machines'>('recipes');
   const [overridesOpen, setOverridesOpen] = useState(true);
+
+  // Rail Terminal attach / detach state
+  const [attachPickerOpen, setAttachPickerOpen] = useState(false);
+  const [attachSearch, setAttachSearch] = useState('');
+  const [stationMutatingId, setStationMutatingId] = useState<string | null>(null);
+  const [stationActionError, setStationActionError] = useState<string | null>(null);
 
   // Override form state
   const [customName, setCustomName] = useState('');
@@ -166,16 +190,19 @@ export function FactoryDrawer() {
     Promise.all([
       api.getFactoryDetail(selectedFactoryId, ctrl.signal),
       api.listFactories({ hide_legacy: false }, ctrl.signal).catch(() => null),
+      api.listStations(ctrl.signal).catch(() => null),
     ])
-      .then(([facDetail, facList]) => {
+      .then(([facDetail, facList, stList]) => {
         setDetail(facDetail);
         setAllFactories(facList?.factories ?? []);
+        setAllStations(stList?.stations ?? []);
         setCustomName(facDetail.custom_name ?? facDetail.name ?? '');
         setIsLegacy(facDetail.is_legacy);
         setMergedIntoKey(facDetail.merged_into_key ?? '');
         setLinkedPlanId(facDetail.linked_plan_id ?? '');
         setNotes(facDetail.notes ?? '');
         setSplitActorIdsText('');
+        setStationActionError(null);
       })
       .catch((err: unknown) => {
         if (ctrl.signal.aborted) return;
@@ -188,7 +215,117 @@ export function FactoryDrawer() {
     return () => ctrl.abort();
   }, [selectedFactoryId, dataVersion]);
 
+  const stationsById = useMemo(() => {
+    const map = new Map<string, StationDetail>();
+    for (const st of allStations) {
+      map.set(st.station_id, st);
+    }
+    return map;
+  }, [allStations]);
+
+  const attachedStations = useMemo<AttachedStationItem[]>(() => {
+    if (!detail) return [];
+    if (detail.attached_stations && detail.attached_stations.length > 0) {
+      return detail.attached_stations.map((st) => {
+        const full = stationsById.get(st.station_id);
+        return full ? { ...full, ...st } : st;
+      });
+    }
+    // Fallback if backend did not populate attached_stations yet
+    const byParent = allStations.filter((st) => st.parent_factory_id === detail.factory_id);
+    if (byParent.length > 0) return byParent;
+    return [];
+  }, [detail, allStations, stationsById]);
+
+  const attachedStationIdSet = useMemo(
+    () => new Set(attachedStations.map((st) => st.station_id)),
+    [attachedStations],
+  );
+
+  const groupedAttachedStations = useMemo(() => {
+    const imports: AttachedStationItem[] = [];
+    const exports: AttachedStationItem[] = [];
+    const other: AttachedStationItem[] = [];
+    for (const st of attachedStations) {
+      const dir = getStationDirection(st);
+      if (dir === 'import') imports.push(st);
+      else if (dir === 'export') exports.push(st);
+      else other.push(st);
+    }
+    return { imports, exports, other };
+  }, [attachedStations]);
+
+  const attachableStations = useMemo(() => {
+    const q = attachSearch.trim().toLowerCase();
+    const candidates = allStations.filter((st) => !attachedStationIdSet.has(st.station_id));
+    const filtered = q
+      ? candidates.filter((st) => {
+          const bays = getStationBayStrip(st);
+          const hay = [
+            getStationRawName(st),
+            getStationConciseLabel(st),
+            st.parent_factory_name ?? '',
+            st.station_id,
+            ...bays.map((b) => b.item_name ?? ''),
+          ]
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(q);
+        })
+      : candidates;
+    // Unassigned stations first, then alphabetical by parent factory / name
+    return [...filtered].sort((a, b) => {
+      const aUnassigned = !a.parent_factory_id;
+      const bUnassigned = !b.parent_factory_id;
+      if (aUnassigned !== bUnassigned) return aUnassigned ? -1 : 1;
+      const aGroup = a.parent_factory_name ?? '';
+      const bGroup = b.parent_factory_name ?? '';
+      if (aGroup !== bGroup) return aGroup.localeCompare(bGroup);
+      return getStationRawName(a).localeCompare(getStationRawName(b));
+    });
+  }, [allStations, attachedStationIdSet, attachSearch]);
+
   if (!selectedFactoryId) return null;
+
+  const handleAttachStation = async (stationId: string) => {
+    if (!detail) return;
+    setStationMutatingId(stationId);
+    setStationActionError(null);
+    try {
+      await api.overrideStation(stationId, { factory_id: detail.factory_id });
+      setAttachPickerOpen(false);
+      setAttachSearch('');
+      bumpDataVersion();
+    } catch (err: unknown) {
+      setStationActionError(
+        err instanceof Error ? err.message : 'Unable to attach station to factory.',
+      );
+    } finally {
+      setStationMutatingId(null);
+    }
+  };
+
+  const handleDetachStation = async (stationId: string) => {
+    setStationMutatingId(stationId);
+    setStationActionError(null);
+    try {
+      await api.overrideStation(stationId, { factory_id: null });
+      bumpDataVersion();
+    } catch (err: unknown) {
+      setStationActionError(
+        err instanceof Error ? err.message : 'Unable to detach station from factory.',
+      );
+    } finally {
+      setStationMutatingId(null);
+    }
+  };
+
+  const handleJumpToTrain = (trainId: string) => {
+    setSelectedTrainId(trainId);
+    if (getViewById('trains')) {
+      setActiveView('trains');
+    }
+  };
 
   const handleSaveOverrides = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -481,24 +618,211 @@ export function FactoryDrawer() {
               )}
             </div>
 
-            {/* Serving Stations */}
-            {servingStations.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                  Serving Train Stations
+            {/* Rail Terminal: Attached Stations grouped by Import / Export / Mixed */}
+            <div className="space-y-2.5 rounded-md border border-[#1e2a3d] bg-[#0b1019] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <TrainFront className="h-3.5 w-3.5 text-sky-400" />
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+                    Rail Terminal
+                  </span>
+                  <span className="cad-num rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                    {attachedStations.length}
+                  </span>
                 </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {servingStations.map((stId) => (
-                    <span
-                      key={stId}
-                      className="rounded border border-indigo-500/35 bg-indigo-500/10 px-2 py-0.5 font-mono text-[11px] text-indigo-200"
-                    >
-                      {stId}
-                    </span>
-                  ))}
-                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setAttachPickerOpen((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 font-mono text-[10px] text-sky-200 transition hover:bg-sky-500/25"
+                >
+                  <Plus className="h-3 w-3" />
+                  Attach Station...
+                </button>
               </div>
-            )}
+
+              {stationActionError && (
+                <div className="rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] text-rose-200">
+                  {stationActionError}
+                </div>
+              )}
+
+              {/* Searchable Attach Station selector */}
+              {attachPickerOpen && (
+                <div className="space-y-2 rounded border border-[#2c3e59] bg-[#080d15] p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-[10px] uppercase tracking-wider text-sky-300">
+                      Attach Station to {detail.name}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAttachPickerOpen(false);
+                        setAttachSearch('');
+                      }}
+                      className="text-slate-400 hover:text-slate-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
+                    <input
+                      type="text"
+                      value={attachSearch}
+                      onChange={(e) => setAttachSearch(e.target.value)}
+                      placeholder="Search unassigned or other stations by name, item, factory..."
+                      className="w-full rounded border border-[#243349] bg-[#0e141f] py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-400 focus:outline-none"
+                    />
+                  </div>
+                  <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
+                    {attachableStations.length === 0 ? (
+                      <div className="py-3 text-center font-mono text-[11px] text-slate-500">
+                        No matching stations available to attach.
+                      </div>
+                    ) : (
+                      attachableStations.slice(0, 40).map((cand) => {
+                        const busy = stationMutatingId === cand.station_id;
+                        return (
+                          <button
+                            key={cand.station_id}
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleAttachStation(cand.station_id)}
+                            className="flex w-full items-center justify-between gap-2 rounded border border-[#1a2538] bg-[#0d1421] px-2 py-1.5 text-left transition hover:border-sky-500/45 hover:bg-[#131f33] disabled:opacity-50"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <StationPill
+                                station={cand}
+                                size="sm"
+                                disableFactoryJump
+                                showRawSubtitle
+                              />
+                            </div>
+                            <span className="shrink-0 font-mono text-[9px] text-slate-400">
+                              {busy
+                                ? 'Saving...'
+                                : cand.parent_factory_name
+                                  ? 'Reassign'
+                                  : 'Unassigned'}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Grouped Attached Stations */}
+              {attachedStations.length === 0 ? (
+                <div className="rounded border border-dashed border-[#1e2a3d] px-3 py-3 text-center font-mono text-[11px] text-slate-500">
+                  No train stations attached to this factory.
+                  {servingStations.length > 0 && (
+                    <div className="mt-1 text-[10px] text-slate-400">
+                      Legacy serving refs: {servingStations.join(', ')}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {(
+                    [
+                      ['Imports (UNLOAD)', 'text-sky-300', groupedAttachedStations.imports],
+                      ['Exports (LOAD)', 'text-emerald-300', groupedAttachedStations.exports],
+                      ['Mixed / Empty', 'text-amber-300', groupedAttachedStations.other],
+                    ] as const
+                  ).map(([groupTitle, titleClass, groupList]) => {
+                    if (groupList.length === 0) return null;
+                    return (
+                      <div key={groupTitle} className="space-y-1.5">
+                        <div className={`font-mono text-[10px] font-semibold uppercase tracking-wider ${titleClass}`}>
+                          {groupTitle} ({groupList.length})
+                        </div>
+                        <div className="space-y-1.5">
+                          {groupList.map((st) => {
+                            const rawName = getStationRawName(st);
+                            const visiting = getStationVisitingTrains(st);
+                            const busy = stationMutatingId === st.station_id;
+                            return (
+                              <div
+                                key={st.station_id}
+                                className="cad-surface space-y-1.5 rounded p-2.5"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <div className="min-w-0 flex-1">
+                                    <StationPill
+                                      station={st}
+                                      size="md"
+                                      disableFactoryJump
+                                    />
+                                    <div
+                                      className="mt-0.5 truncate font-mono text-[10px] text-slate-500"
+                                      title={`Raw in-game name: ${rawName}`}
+                                    >
+                                      {rawName}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex shrink-0 items-center gap-1">
+                                    {st.pos_m && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          focusMapOn({
+                                            x: st.pos_m!.x,
+                                            y: st.pos_m!.y,
+                                            zoom: 0.65,
+                                            entityType: 'station',
+                                            entityId: st.station_id,
+                                            label: rawName,
+                                          })
+                                        }
+                                        className="rounded border border-[#243349] p-1 text-slate-400 hover:border-sky-500/50 hover:text-sky-300"
+                                        title="Focus station on map"
+                                      >
+                                        <MapPin className="h-3 w-3" />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => handleDetachStation(st.station_id)}
+                                      className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#0a1019] px-1.5 py-0.5 font-mono text-[10px] text-slate-400 transition hover:border-rose-500/50 hover:text-rose-300 disabled:opacity-50"
+                                      title="Detach station from this factory"
+                                    >
+                                      <Unlink className="h-2.5 w-2.5" />
+                                      {busy ? '...' : 'Detach'}
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {visiting.length > 0 && (
+                                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                    {visiting.map((vt) => (
+                                      <button
+                                        key={`${st.station_id}-tr-${vt.train_id}`}
+                                        type="button"
+                                        onClick={() => handleJumpToTrain(vt.train_id)}
+                                        className="inline-flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-200 transition hover:bg-sky-500/20"
+                                        title={`Inspect train "${vt.train_name}" in Trains view`}
+                                      >
+                                        <TrainFront className="h-2.5 w-2.5" />
+                                        <span className="max-w-[140px] truncate">{vt.train_name}</span>
+                                      </button>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {/* Inline Factory Overrides (PATCH /api/factories/{id}/override) */}
             <div className="rounded-md border border-[#1e2a3d] bg-[#0b1019]">

@@ -303,6 +303,15 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                     platform_count=len(st.platforms),
                     is_docked=st.is_docked,
                     direction_ambiguous=st.direction_ambiguous,
+                    raw_name=st.raw_name or st.name,
+                    concise_label=st.concise_label,
+                    physical_direction=st.physical_direction,
+                    direction_mismatch=st.direction_mismatch,
+                    parent_factory_id=st.parent_factory_id,
+                    parent_factory_name=st.parent_factory_name,
+                    station_override_active=st.station_override_active,
+                    bay_strip=list(st.bay_strip),
+                    visiting_trains=list(st.visiting_trains),
                 )
             )
         for tr in trains_res.trains:
@@ -340,6 +349,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                     platform_count=len(st.platform_chain),
                     is_docked=bool(st.docking_locomotive),
                     direction_ambiguous=False,
+                    raw_name=st.name,
                 )
             )
         for tr in extract_trains(world, include_inventories=False):
@@ -421,6 +431,8 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                     power_mw=summary.power_mw,
                     primary_outputs=summary.outputs[:3],
                     alert_count=summary.alert_count,
+                    station_count=summary.station_count,
+                    attached_station_ids=list(summary.attached_station_ids),
                 )
             )
 

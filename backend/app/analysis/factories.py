@@ -66,10 +66,13 @@ from app.schemas import (
     FactoryDetail,
     FactoryHealthStatus,
     FactorySummary,
+    FactoryTerminalStation,
     InventoryEntry,
     ItemRate,
     MachineDetail,
     MachineHealthStatus,
+    StationBayChip,
+    StationVisitingTrain,
     Vec2M,
     Vec3M,
 )
@@ -124,6 +127,14 @@ _RESOURCE_NAME_HINTS: list[tuple[str, str]] = [
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _STATION_PREFIX_RE = re.compile(r"^(?:->|<-|\s)+")
 _STATION_PARENS_RE = re.compile(r"\([^)]*\)")
+_STATION_ROLE_SUFFIX_RE = re.compile(
+    r"(?:[\s\-_/]+(?:in|out|input|output|import|imports|export|exports))+$",
+    re.IGNORECASE,
+)
+_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_FREIGHT_PLATFORM_SLOTS = 48
+_FLUID_PLATFORM_CAPACITY_M3 = 2400.0
+_STATION_SPATIAL_FALLBACK_M = 350.0
 
 
 @dataclass
@@ -166,6 +177,9 @@ class FactoryAnalysisResult:
     factory_polygons_m: dict[str, list[Vec2M]] = field(default_factory=dict)
     unpowered_machine_ids: set[str] = field(default_factory=set)
     extracted: ExtractedWorldCache | None = None
+    station_override_active_ids: set[str] = field(default_factory=set)
+    station_terminals: dict[str, FactoryTerminalStation] = field(default_factory=dict)
+    platform_traced_items: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def get_factory(self, factory_id: str) -> FactoryDetail | None:
         for fac in self.all_factories or self.factories:
@@ -175,7 +189,7 @@ class FactoryAnalysisResult:
 
 
 # ---------------------------------------------------------------------------
-# Helpers: Geometry, Naming, Catalog Lookups
+# Helpers: Geometry, Naming, Catalog Lookups, Structured Station Metadata
 # ---------------------------------------------------------------------------
 
 
@@ -186,12 +200,274 @@ def _slugify(text: str, max_len: int = 36) -> str:
     return slug[:max_len].rstrip("-")
 
 
-def _clean_station_name(name: str) -> str:
+def normalize_station_base_name(name: str) -> str:
+    """Strip leading arrows, parenthesized bay annotations, and In/Out/Export/Import suffixes."""
     cleaned = _STATION_PARENS_RE.sub("", name)
+    if "(" in cleaned:
+        cleaned = cleaned.split("(", 1)[0]
     cleaned = _STATION_PREFIX_RE.sub("", cleaned)
     cleaned = cleaned.replace("->", "").replace("<-", "").strip(" -/|,")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    stripped = _STATION_ROLE_SUFFIX_RE.sub("", cleaned).strip(" -/|,")
+    if stripped:
+        cleaned = stripped
     return cleaned or name.strip()
+
+
+def _clean_station_name(name: str) -> str:
+    return normalize_station_base_name(name)
+
+
+def _norm_token(text: str) -> str:
+    t = _ALNUM_RE.sub("", text.lower())
+    if len(t) > 3 and t.endswith("s"):
+        t = t[:-1]
+    return t
+
+
+def _name_acronyms(text: str) -> set[str]:
+    """Generate common Satisfactory abbreviations from a display name (e.g. HSC, HMF, SmP, AI)."""
+    words = [w for w in re.split(r"[\s\-_/]+", text.strip()) if w]
+    if not words:
+        return set()
+    acronyms: set[str] = set()
+    if len(words) >= 2:
+        acronyms.add("".join(w[0].lower() for w in words if w[0].isalnum()))
+    if len(words) >= 2 and words[0].isupper() and len(words[0]) >= 2:
+        acronyms.add(words[0].lower())
+    # Special common 2-word abbreviations like Smart Plating -> smp, Quickwire -> qw
+    low = text.lower()
+    if low == "smart plating":
+        acronyms.add("smp")
+    elif low == "quickwire":
+        acronyms.add("qw")
+    elif low == "ai limiter":
+        acronyms.add("ai")
+    elif low == "aluminum casing":
+        acronyms.add("ac")
+    elif low == "alclad aluminum sheet":
+        acronyms.add("as")
+    elif low == "steel pipe":
+        acronyms.add("sp")
+    elif low == "steel beam":
+        acronyms.add("sb")
+    elif low == "computer":
+        acronyms.add("comp")
+    elif low == "caterium ingot":
+        acronyms.add("cat")
+    return acronyms
+
+
+def _is_clean_area_tag(raw_station_name: str, base_factory_name: str) -> str | None:
+    """Return a clean human-readable area tag if raw_station_name is a place name, not noisy syntax."""
+    raw = raw_station_name.strip()
+    if not raw:
+        return None
+    # Reject noisy routing syntax or slash-separated bay descriptions
+    if "/" in raw or "->" in raw or "<-" in raw:
+        return None
+    # Strip trailing (Legacy) / (Obsolete) markers only
+    tag = re.sub(r"\s*\((?:legacy|obsolete)\)\s*$", "", raw, flags=re.IGNORECASE).strip()
+    if "(" in tag or ")" in tag:
+        return None
+    if not (2 <= len(tag) <= 36):
+        return None
+    norm_tag = _norm_token(tag)
+    norm_base = _norm_token(base_factory_name)
+    norm_base_fac = _norm_token(f"{base_factory_name} factory")
+    if not norm_tag or norm_tag in (norm_base, norm_base_fac):
+        return None
+    return tag
+
+
+def _station_name_matches_factory(
+    station_raw_name: str,
+    factory_names: list[str],
+    output_names: list[str],
+) -> float:
+    """Score how strongly a station's normalized base name matches a factory's names/outputs."""
+    base = normalize_station_base_name(station_raw_name)
+    if not base or "/" in base:
+        return 0.0
+    base_norm = _norm_token(base)
+    base_words = [w.lower() for w in re.split(r"[\s\-_/]+", base) if w]
+    if not base_norm:
+        return 0.0
+
+    best = 0.0
+    all_targets = [t for t in (*factory_names, *output_names) if t]
+    for target in all_targets:
+        t_norm = _norm_token(target)
+        t_words = [w.lower() for w in re.split(r"[\s\-_/]+", target) if w]
+        if not t_norm:
+            continue
+        if base_norm == t_norm:
+            best = max(best, 3.0)
+            continue
+        # Strip trailing "factory" from base when comparing
+        base_no_fac = re.sub(r"\bfactory\b", "", base, flags=re.IGNORECASE).strip()
+        if base_no_fac and _norm_token(base_no_fac) == t_norm:
+            best = max(best, 2.8)
+            continue
+        acronyms = _name_acronyms(target)
+        if base_norm in acronyms or (base_words and base_words[0] in acronyms):
+            best = max(best, 2.5)
+            continue
+        if len(base_norm) >= 3 and (t_norm.startswith(base_norm) or base_norm.startswith(t_norm)):
+            best = max(best, 2.0)
+            continue
+        if len(base_words) >= 1 and len(base_words[0]) >= 4:
+            if any(tw.startswith(base_words[0]) for tw in t_words):
+                best = max(best, 1.5)
+    return best
+
+
+def compute_physical_direction(
+    bay_strip: list[StationBayChip],
+) -> Literal["import", "export", "mixed", "empty"]:
+    """Derive physical direction strictly from mIsInLoadMode across non-empty cargo bays."""
+    has_load = any(chip.mode == "load" for chip in bay_strip if chip.kind != "empty")
+    has_unload = any(chip.mode == "unload" for chip in bay_strip if chip.kind != "empty")
+    if has_load and has_unload:
+        return "mixed"
+    if has_unload:
+        return "import"
+    if has_load:
+        return "export"
+    return "empty"
+
+
+def compute_direction_mismatch(
+    raw_name: str,
+    physical_direction: Literal["import", "export", "mixed", "empty"],
+) -> bool:
+    """Return True if leading arrow hint contradicts actual physical bay direction."""
+    stripped = raw_name.strip()
+    if stripped.startswith("->") and physical_direction == "export":
+        return True
+    if stripped.startswith("<-") and physical_direction == "import":
+        return True
+    return False
+
+
+def build_concise_station_label(
+    bay_strip: list[StationBayChip],
+    physical_direction: Literal["import", "export", "mixed", "empty"],
+) -> str:
+    """Build a crisp, grouped station summary like 'IN: Cable x2' or 'OUT: High-Speed Connector'."""
+    if physical_direction == "empty":
+        return "Empty"
+    prefix = {
+        "import": "IN",
+        "export": "OUT",
+        "mixed": "MIXED",
+    }[physical_direction]
+
+    ordered_counts: dict[str, int] = {}
+    for chip in bay_strip:
+        if chip.kind == "empty" or not chip.item_name:
+            continue
+        ordered_counts[chip.item_name] = ordered_counts.get(chip.item_name, 0) + 1
+
+    if not ordered_counts:
+        return f"{prefix}: Empty"
+
+    parts = [
+        f"{item} x{cnt}" if cnt > 1 else item
+        for item, cnt in ordered_counts.items()
+    ]
+    if len(parts) > 3:
+        shown = ", ".join(parts[:3])
+        return f"{prefix}: {shown} +{len(parts) - 3}"
+    return f"{prefix}: {', '.join(parts)}"
+
+
+def compute_platform_fill_pct(plat: TrainPlatformData, catalog: GameCatalog) -> float:
+    """Compute platform storage fill percentage (48 solid slots or 2400 m3 fluid)."""
+    if plat.platform_kind == "empty" or not plat.inventory:
+        return 0.0
+    total_frac = 0.0
+    for inv in plat.inventory:
+        meta = catalog.items.get(inv.item_short_class, {})
+        is_fl = bool(meta.get("is_fluid")) or inv.is_fluid
+        if is_fl:
+            qty_m3 = inv.raw_num_items / 1000.0
+            total_frac += qty_m3 / _FLUID_PLATFORM_CAPACITY_M3
+        else:
+            stack = max(1, int(meta.get("stack_size") or 100))
+            total_frac += (float(inv.raw_num_items) / stack) / _FREIGHT_PLATFORM_SLOTS
+    return round(min(100.0, total_frac * 100.0), 1)
+
+
+def _trace_platform_item(
+    plat: TrainPlatformData,
+    catalog: GameCatalog,
+    belt_item_map: dict[str, str],
+    directed_in: dict[str, list[tuple[str, str]]],
+    directed_out: dict[str, list[tuple[str, str]]],
+    pipe_net_fluid_by_actor: dict[str, str],
+    buildings_by_id: dict[str, FactoryBuildingData],
+) -> tuple[str | None, str | None]:
+    """Resolve dominant item for a platform from inventory or traced connected belts/pipes."""
+    if plat.platform_kind == "empty":
+        return None, None
+
+    if plat.inventory:
+        dom = max(plat.inventory, key=lambda x: x.quantity)
+        short, display, _, _, _, _ = _lookup_item_meta(catalog, dom.item_short_class)
+        return short, display
+
+    if plat.platform_kind == "liquid":
+        fl = pipe_net_fluid_by_actor.get(plat.actor_id)
+        if fl:
+            short, display, _, _, _, _ = _lookup_item_meta(catalog, fl)
+            return short, display
+        return None, None
+
+    # Walk connected conveyor graph up to 4 hops to find traced belt/lift item
+    def _walk_dir(graph: dict[str, list[tuple[str, str]]]) -> str | None:
+        q: deque[tuple[str, int]] = deque([(plat.actor_id, 0)])
+        seen: set[str] = {plat.actor_id}
+        while q:
+            cur, depth = q.popleft()
+            if depth >= 4:
+                continue
+            for nb, _ in graph.get(cur, ()):
+                if nb in seen:
+                    continue
+                seen.add(nb)
+                traced = belt_item_map.get(nb)
+                if traced:
+                    return traced
+                b = buildings_by_id.get(nb)
+                if b is None or b.category in ("splitter", "merger", "storage"):
+                    q.append((nb, depth + 1))
+        return None
+
+    primary_graph = directed_in if plat.is_in_load_mode is True else directed_out
+    secondary_graph = directed_out if plat.is_in_load_mode is True else directed_in
+    found = _walk_dir(primary_graph) or _walk_dir(secondary_graph)
+    if found:
+        short, display, _, _, _, _ = _lookup_item_meta(catalog, found)
+        return short, display
+    return None, None
+
+
+def _resolve_station_overrides(
+    station_overrides: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    """Use explicit station_overrides or read from active AppRuntime DB if already initialized."""
+    if station_overrides is not None:
+        return station_overrides
+    try:
+        import app.runtime as _rt_mod
+
+        rt = getattr(_rt_mod, "_RUNTIME_SINGLETON", None)
+        if rt is not None and getattr(rt, "db", None) is not None:
+            return rt.db.list_station_overrides()
+    except Exception:
+        pass
+    return {}
 
 
 def _spline_length_m(points: list[SplinePointData]) -> float:
@@ -1218,9 +1494,11 @@ def analyze_factories(
     hide_legacy: bool = False,
     power_circuits: dict[str, Any] | None = None,
     belt_cut_threshold_m: float = 120.0,
+    station_overrides: dict[str, dict[str, Any]] | None = None,
 ) -> FactoryAnalysisResult:
     """Cluster microfactories, trace belt/pipe items, and compute net flows & health."""
     overrides_map = overrides or {}
+    station_overrides_map = _resolve_station_overrides(station_overrides)
 
     # 1. Extract domain entities once
     buildings = extract_factory_buildings(world, include_inventories=True)
@@ -1279,13 +1557,21 @@ def analyze_factories(
         for plat_id in st.platform_chain:
             platform_to_station[plat_id] = st
 
-    # Map station identifier -> visiting train names (for legacy detection)
+    # Map station identifier -> visiting train (id, name) pairs (deduplicated per train)
     station_visiting_trains: dict[str, list[str]] = defaultdict(list)
+    station_visiting_train_objs: dict[str, list[StationVisitingTrain]] = defaultdict(list)
     for tr in trains:
         if tr.timetable:
+            tid = short_class_name(tr.actor_id)
+            seen_idents: set[str] = set()
             for stop in tr.timetable.stops:
-                if stop.station_identifier_path:
-                    station_visiting_trains[stop.station_identifier_path].append(tr.name)
+                ident = stop.station_identifier_path
+                if ident and ident not in seen_idents:
+                    seen_idents.add(ident)
+                    station_visiting_trains[ident].append(tr.name)
+                    station_visiting_train_objs[ident].append(
+                        StationVisitingTrain(train_id=tid, train_name=tr.name)
+                    )
 
     # Build preliminary cluster actor membership lookup
     actor_to_cluster: dict[str, int] = {}
@@ -1293,9 +1579,9 @@ def analyze_factories(
         for aid in members:
             actor_to_cluster[aid] = idx
 
-    # 5. Attach train stations to clusters (platform belt/pipe reachability + spatial fallback)
-    cluster_stations: dict[int, list[TrainStationData]] = defaultdict(list)
-    station_cluster_votes: dict[str, Counter[int]] = defaultdict(Counter)
+    # 5. Physical platform-to-machine connectivity (Priority 2 data)
+    cluster_phys_stations: dict[int, list[TrainStationData]] = defaultdict(list)
+    station_phys_cluster_votes: dict[str, Counter[int]] = defaultdict(Counter)
 
     for plat in platforms:
         st = platform_to_station.get(plat.actor_id)
@@ -1318,9 +1604,9 @@ def analyze_factories(
                 elif nb not in extracted.platforms_by_id and nb not in extracted.stations_by_id:
                     q.append((nb, depth + 1))
         for cidx in found_clusters:
-            station_cluster_votes[st.actor_id][cidx] += 1
-            if st not in cluster_stations[cidx]:
-                cluster_stations[cidx].append(st)
+            station_phys_cluster_votes[st.actor_id][cidx] += 1
+            if st not in cluster_phys_stations[cidx]:
+                cluster_phys_stations[cidx].append(st)
 
     # Compute cluster centroids for spatial fallback & stable IDs
     cluster_centroids: dict[int, tuple[float, float, float]] = {}
@@ -1340,25 +1626,10 @@ def analyze_factories(
         else:
             cluster_centroids[idx] = (0.0, 0.0, 0.0)
 
-    # Spatial fallback for stations with no direct belt/pipe match (within 150m)
-    for st in stations:
-        if st.actor_id in station_cluster_votes:
-            continue
-        sx, sy, _sz = unreal_cm_to_m(st.pos_cm)
-        best_idx: int | None = None
-        best_dist = 150.0
-        for idx, (cx, cy, _cz) in cluster_centroids.items():
-            d = math.hypot(sx - cx, sy - cy)
-            if d < best_dist:
-                best_dist = d
-                best_idx = idx
-        if best_idx is not None:
-            station_cluster_votes[st.actor_id][best_idx] += 1
-            if st not in cluster_stations[best_idx]:
-                cluster_stations[best_idx].append(st)
-
-    # 6. Assign deterministic factory_id & auto-names before applying merge/manual overrides
-    def _primary_output_name(members: set[str]) -> str:
+    # 6. Cleaner Factory Auto-Naming: prefer catalog primary output display name
+    # (including co-primary pairs like "Rubber & Plastic"), falling back to clean
+    # normalized station base name only when a cluster has no net outputs.
+    def _cluster_net_output_info(members: set[str]) -> tuple[str, list[str]]:
         prod_rates: Counter[str] = Counter()
         cons_rates: Counter[str] = Counter()
         gen_count = 0
@@ -1375,52 +1646,100 @@ def analyze_factories(
                 if rec:
                     mult = max(0.01, b.current_potential * max(1.0, b.current_production_boost))
                     for p in rec.get("products", []):
-                        prod_rates[short_class_name(str(p.get("item_class", "")))] += float(p.get("per_min", 0.0)) * mult
+                        ic = short_class_name(str(p.get("item_class", "")))
+                        if ic:
+                            prod_rates[ic] += float(p.get("per_min", 0.0)) * mult
                     for i in rec.get("ingredients", []):
-                        cons_rates[short_class_name(str(i.get("item_class", "")))] += float(i.get("per_min", 0.0)) * max(0.01, b.current_potential)
+                        ic = short_class_name(str(i.get("item_class", "")))
+                        if ic:
+                            cons_rates[ic] += float(i.get("per_min", 0.0)) * max(0.01, b.current_potential)
         if gen_count > prod_count and prod_count == 0:
-            return "Power Plant"
-        net_outs = [(item, rate - cons_rates.get(item, 0.0)) for item, rate in prod_rates.items()]
-        net_outs = [(item, r) for item, r in net_outs if r > 0.01]
+            return "Power Plant", []
+
+        net_outs = [
+            (item, rate - cons_rates.get(item, 0.0))
+            for item, rate in prod_rates.items()
+            if rate - cons_rates.get(item, 0.0) > 0.01
+        ]
         if net_outs:
-            # Prefer non-fluid, higher-tier (higher sink points) primary product
-            def _rank(pair: tuple[str, float]) -> tuple[int, int, float]:
-                item, rate = pair
-                meta = catalog.items.get(item, {})
-                is_solid = 0 if meta.get("is_fluid") else 1
-                pts = int(meta.get("sink_points", 0) or 0)
-                return (is_solid, pts, rate)
+            solids = [
+                pair for pair in net_outs if not catalog.items.get(pair[0], {}).get("is_fluid")
+            ]
+            pool = solids if solids else net_outs
 
-            best_item = max(net_outs, key=_rank)[0]
-            _, disp, _, _, _, _ = _lookup_item_meta(catalog, best_item)
-            return f"{disp} Factory"
+            def _item_pts(item_cls: str) -> int:
+                return int(catalog.items.get(item_cls, {}).get("sink_points", 0) or 0)
+
+            ranked = sorted(
+                pool,
+                key=lambda pair: (_item_pts(pair[0]), pair[1], pair[0]),
+                reverse=True,
+            )
+            top1_item, top1_rate = ranked[0]
+            top1_pts = _item_pts(top1_item)
+            _, disp1, _, _, _, _ = _lookup_item_meta(catalog, top1_item)
+            all_disps = [_lookup_item_meta(catalog, ic)[1] for ic, _ in ranked]
+
+            if len(ranked) >= 2:
+                # Pick runner-up by value (sink_points * rate) among remaining items
+                runner_up = max(
+                    ranked[1:],
+                    key=lambda pair: (_item_pts(pair[0]) * pair[1], _item_pts(pair[0]), pair[1]),
+                )
+                top2_item, top2_rate = runner_up
+                top2_pts = _item_pts(top2_item)
+                is_coprimary = False
+                if top1_pts > 0 and top2_pts > 0:
+                    top1_val = top1_pts * top1_rate
+                    top2_val = top2_pts * top2_rate
+                    if (
+                        top2_pts >= top1_pts * 0.5
+                        and top2_val >= top1_val * 0.25
+                        and top2_rate >= top1_rate * 0.25
+                    ):
+                        is_coprimary = True
+                elif top1_pts == 0 and top2_pts == 0 and top2_rate >= top1_rate * 0.4:
+                    is_coprimary = True
+
+                if is_coprimary:
+                    _, disp2, _, _, _, _ = _lookup_item_meta(catalog, top2_item)
+                    if {disp1, disp2} == {"Plastic", "Rubber"}:
+                        return "Rubber & Plastic", all_disps
+                    return f"{disp1} & {disp2}", all_disps
+
+            return disp1, all_disps
+
         if gen_count > 0:
-            return "Power & Refining Complex"
-        return "Microfactory"
+            return "Power & Refining Complex", []
+        return "", []
 
-    def _auto_name_cluster(idx: int, members: set[str]) -> str:
-        sts = cluster_stations.get(idx, [])
+    def _base_auto_name_cluster(idx: int, members: set[str]) -> tuple[str, list[str]]:
+        out_name, out_disps = _cluster_net_output_info(members)
+        if out_name:
+            return out_name, out_disps
+        # Fallback to normalized clean station base name when cluster has no net outputs
+        sts = cluster_phys_stations.get(idx, [])
         if sts:
-            # Prefer export stations (starting with <- or containing Export) or closest station
             cx, cy, _ = cluster_centroids[idx]
 
             def _st_rank(s: TrainStationData) -> tuple[int, float]:
                 nm = s.name.strip()
                 low = nm.lower()
+                is_noisy = 1 if ("/" in nm) else 0
                 is_input = 1 if (nm.startswith("->") or "import" in low or "input" in low) else 0
-                is_export = 0 if (nm.startswith("<-") or "export" in low or "<-" in nm) else (1 if ("factory" in low or "works" in low) else 2)
                 sx, sy, _ = unreal_cm_to_m(s.pos_cm)
-                return (is_input * 4 + is_export, math.hypot(sx - cx, sy - cy))
+                return (is_noisy * 4 + is_input, math.hypot(sx - cx, sy - cy))
 
             best_st = min(sts, key=_st_rank)
-            cleaned = _clean_station_name(best_st.name)
-            if cleaned:
-                return cleaned
-        return _primary_output_name(members)
+            cleaned = normalize_station_base_name(best_st.name)
+            if cleaned and "/" not in cleaned:
+                return cleaned, out_disps
+        return "Microfactory", out_disps
 
     used_keys: set[str] = set()
     cluster_key: dict[int, str] = {}
-    cluster_auto_name: dict[int, str] = {}
+    cluster_base_name: dict[int, str] = {}
+    cluster_output_disps: dict[int, list[str]] = {}
 
     # Sort deterministically by quantized centroid so keys are stable across saves
     ordered_indices = sorted(
@@ -1433,10 +1752,11 @@ def analyze_factories(
     )
 
     for idx in ordered_indices:
-        auto_name = _auto_name_cluster(idx, raw_clusters[idx])
-        cluster_auto_name[idx] = auto_name
+        base_name, out_disps = _base_auto_name_cluster(idx, raw_clusters[idx])
+        cluster_base_name[idx] = base_name
+        cluster_output_disps[idx] = out_disps
         cx, cy, _ = cluster_centroids[idx]
-        base_slug = _slugify(auto_name, max_len=28)
+        base_slug = _slugify(base_name, max_len=28)
         qx = int(round(cx / 100.0)) * 100
         qy = int(round(cy / 100.0)) * 100
         candidate = f"fac-{base_slug}"
@@ -1449,16 +1769,23 @@ def analyze_factories(
         used_keys.add(candidate)
         cluster_key[idx] = candidate
 
-    # 7. Apply SQLite overrides: merged_into_key & manual_actor_ids
+    # 7. Apply SQLite factory overrides: merged_into_key & manual_actor_ids
     key_to_members: dict[str, set[str]] = {}
-    key_to_stations: dict[str, list[TrainStationData]] = {}
-    key_to_auto_name: dict[str, str] = {}
+    key_to_base_name: dict[str, str] = {}
+    key_to_output_disps: dict[str, list[str]] = {}
+    key_to_phys_stations: dict[str, list[TrainStationData]] = {}
+    station_phys_factory_votes: dict[str, Counter[str]] = defaultdict(Counter)
 
     for idx in ordered_indices:
         fkey = cluster_key[idx]
         key_to_members[fkey] = set(raw_clusters[idx])
-        key_to_stations[fkey] = list(cluster_stations.get(idx, []))
-        key_to_auto_name[fkey] = cluster_auto_name[idx]
+        key_to_base_name[fkey] = cluster_base_name[idx]
+        key_to_output_disps[fkey] = list(cluster_output_disps[idx])
+        key_to_phys_stations[fkey] = list(cluster_phys_stations.get(idx, []))
+
+    for st_actor_id, c_votes in station_phys_cluster_votes.items():
+        for cidx, cnt in c_votes.items():
+            station_phys_factory_votes[st_actor_id][cluster_key[cidx]] += cnt
 
     # Resolve merge chains safely (prevent cycles)
     def _resolve_merge_target(fkey: str) -> str:
@@ -1477,15 +1804,22 @@ def analyze_factories(
         target = _resolve_merge_target(fkey)
         if target != fkey:
             key_to_members[target].update(key_to_members[fkey])
-            for st in key_to_stations[fkey]:
-                if st not in key_to_stations[target]:
-                    key_to_stations[target].append(st)
+            for st in key_to_phys_stations[fkey]:
+                if st not in key_to_phys_stations[target]:
+                    key_to_phys_stations[target].append(st)
+            for disp in key_to_output_disps[fkey]:
+                if disp not in key_to_output_disps[target]:
+                    key_to_output_disps[target].append(disp)
+            for st_aid, f_votes in station_phys_factory_votes.items():
+                if fkey in f_votes:
+                    f_votes[target] += f_votes.pop(fkey)
             merged_keys.add(fkey)
 
     for mk in merged_keys:
         key_to_members.pop(mk, None)
-        key_to_stations.pop(mk, None)
-        key_to_auto_name.pop(mk, None)
+        key_to_phys_stations.pop(mk, None)
+        key_to_base_name.pop(mk, None)
+        key_to_output_disps.pop(mk, None)
 
     # Apply manual_actor_ids overrides
     for fkey, ov in overrides_map.items():
@@ -1494,56 +1828,278 @@ def analyze_factories(
             continue
         if fkey not in key_to_members:
             key_to_members[fkey] = set()
-            key_to_stations[fkey] = []
-            key_to_auto_name[fkey] = ov.get("custom_name") or fkey
+            key_to_phys_stations[fkey] = []
+            key_to_base_name[fkey] = ov.get("custom_name") or fkey
+            key_to_output_disps[fkey] = []
         for aid in manual_ids:
             for other_key, other_members in key_to_members.items():
                 if other_key != fkey:
                     other_members.discard(aid)
             key_to_members[fkey].add(aid)
 
-    # 8. Build FactoryDetail, net boundary flows, polygons, and reverse lookup maps
+    # Filter out any empty keys without production/generator core buildings
+    valid_factory_keys: list[str] = []
+    factory_centroids: dict[str, tuple[float, float, float]] = {}
+    factory_core_counts: dict[str, int] = {}
+    for fkey, members in key_to_members.items():
+        core_bldgs = [
+            extracted.buildings_by_id[aid]
+            for aid in members
+            if aid in extracted.buildings_by_id
+            and extracted.buildings_by_id[aid].category in ("production", "generator")
+        ]
+        if not core_bldgs:
+            continue
+        valid_factory_keys.append(fkey)
+        factory_core_counts[fkey] = len(core_bldgs)
+        pts = [unreal_cm_to_m(b.pos_cm) for b in core_bldgs]
+        factory_centroids[fkey] = (
+            sum(p[0] for p in pts) / len(pts),
+            sum(p[1] for p in pts) / len(pts),
+            sum(p[2] for p in pts) / len(pts),
+        )
+    valid_factory_set = set(valid_factory_keys)
+
+    # Build factory search metadata (base names, custom names, outputs) for station matching
+    factory_match_names: dict[str, list[str]] = {}
+    for fk in valid_factory_keys:
+        ov = overrides_map.get(fk)
+        names_list = [key_to_base_name.get(fk, "")]
+        if ov and ov.get("custom_name"):
+            names_list.append(str(ov["custom_name"]))
+        factory_match_names[fk] = [n for n in names_list if n]
+
+    # 8. Station-to-Factory Linking with strict 3-level priority:
+    # (1) SQLite station_overrides (attach to factory_id, or explicit detach if factory_id is None)
+    # (2) Physical platform-to-machine belt/pipe connectivity
+    # (3) Normalized station base-name match + spatial proximity fallback (within 350m)
+    station_to_factory: dict[str, str] = {}
+    station_override_active_ids: set[str] = set()
+    key_to_attached_stations: dict[str, list[TrainStationData]] = defaultdict(list)
+
+    for st in stations:
+        sid = short_class_name(st.actor_id)
+        sx, sy, _ = unreal_cm_to_m(st.pos_cm)
+
+        # Priority 1: SQLite station_overrides
+        st_ov = (
+            station_overrides_map.get(sid)
+            or station_overrides_map.get(st.actor_id)
+            or (station_overrides_map.get(st.identifier_path) if st.identifier_path else None)
+        )
+        if st_ov is not None:
+            station_override_active_ids.add(sid)
+            station_override_active_ids.add(st.actor_id)
+            if st.identifier_path:
+                station_override_active_ids.add(st.identifier_path)
+            raw_target = st_ov.get("factory_id")
+            if raw_target:
+                resolved_target = _resolve_merge_target(str(raw_target))
+                if resolved_target in valid_factory_set:
+                    station_to_factory[st.actor_id] = resolved_target
+                    station_to_factory[sid] = resolved_target
+                    if st.identifier_path:
+                        station_to_factory[st.identifier_path] = resolved_target
+                    key_to_attached_stations[resolved_target].append(st)
+            # If raw_target is None / empty -> explicitly detached (do NOT auto-assign)
+            continue
+
+        # Priority 2: Physical platform-to-machine belt/pipe connectivity
+        phys_votes = {
+            fk: cnt
+            for fk, cnt in station_phys_factory_votes.get(st.actor_id, {}).items()
+            if fk in valid_factory_set and cnt > 0
+        }
+        chosen_fk: str | None = None
+        if phys_votes:
+            def _phys_rank(fk: str) -> tuple[int, int, float, float]:
+                votes = phys_votes[fk]
+                m_score = _station_name_matches_factory(
+                    st.name, factory_match_names[fk], key_to_output_disps.get(fk, [])
+                )
+                cx, cy, _ = factory_centroids[fk]
+                dist = math.hypot(sx - cx, sy - cy)
+                return (1 if m_score >= 1.5 else 0, votes, m_score, -dist)
+
+            chosen_fk = max(phys_votes.keys(), key=_phys_rank)
+
+        # Priority 3: Normalized station base-name match + spatial proximity fallback (<= 350m)
+        if chosen_fk is None:
+            name_candidates: list[tuple[int, float, float, str]] = []
+            for fk in valid_factory_keys:
+                m_score = _station_name_matches_factory(
+                    st.name, factory_match_names[fk], key_to_output_disps.get(fk, [])
+                )
+                if m_score <= 0.0:
+                    continue
+                cx, cy, _ = factory_centroids[fk]
+                dist = math.hypot(sx - cx, sy - cy)
+                if dist <= 800.0:
+                    within_350 = 1 if dist <= _STATION_SPATIAL_FALLBACK_M else 0
+                    name_candidates.append((within_350, m_score, -dist, fk))
+            if name_candidates:
+                name_candidates.sort(reverse=True)
+                chosen_fk = name_candidates[0][3]
+            else:
+                best_fk: str | None = None
+                best_dist = _STATION_SPATIAL_FALLBACK_M
+                for fk in valid_factory_keys:
+                    cx, cy, _ = factory_centroids[fk]
+                    d = math.hypot(sx - cx, sy - cy)
+                    if d <= best_dist:
+                        best_dist = d
+                        best_fk = fk
+                chosen_fk = best_fk
+
+        if chosen_fk is not None:
+            station_to_factory[st.actor_id] = chosen_fk
+            station_to_factory[sid] = chosen_fk
+            if st.identifier_path:
+                station_to_factory[st.identifier_path] = chosen_fk
+            key_to_attached_stations[chosen_fk].append(st)
+
+    # Disambiguate duplicate auto-names cleanly using attached station area tags or #2, #3
+    # Also retain clean uppercase 3+ letter acronyms (e.g. HMF, FMF, RCU, RIP) for 3+ word outputs
+    # when an attached station uses that exact acronym as its base name.
+    key_to_auto_name: dict[str, str] = {}
+    base_name_groups: dict[str, list[str]] = defaultdict(list)
+    for fkey in valid_factory_keys:
+        base_name_groups[key_to_base_name.get(fkey, fkey)].append(fkey)
+
+    def _station_exact_acronym(fk: str, base_name: str) -> str | None:
+        words = base_name.split()
+        if len(words) < 3 or "&" in base_name:
+            return None
+        initials = "".join(w[0].upper() for w in words if w and w[0].isalnum())
+        if len(initials) < 3:
+            return None
+        for st in key_to_attached_stations.get(fk, ()):
+            st_base = normalize_station_base_name(st.name).strip()
+            if st_base.upper() == initials:
+                return initials
+        return None
+
+    for base_name, group_keys in base_name_groups.items():
+        if len(group_keys) == 1:
+            fk = group_keys[0]
+            acr = _station_exact_acronym(fk, base_name)
+            key_to_auto_name[fk] = f"{base_name} ({acr})" if acr else base_name
+            continue
+        # Prefer active rail-connected factories first, then largest machine count, then centroid
+        group_keys.sort(
+            key=lambda fk: (
+                0 if key_to_attached_stations.get(fk) else 1,
+                -factory_core_counts.get(fk, 0),
+                round(factory_centroids[fk][0] / 50.0),
+                round(factory_centroids[fk][1] / 50.0),
+                fk,
+            )
+        )
+        taken_names: set[str] = set()
+        next_num = 2
+        for fk in group_keys:
+            # Check for a clean human-readable area tag from this factory's attached stations
+            cx, cy, _ = factory_centroids[fk]
+            clean_tags: list[tuple[int, float, str]] = []
+            for st in key_to_attached_stations.get(fk, ()):
+                tag = _is_clean_area_tag(st.name, base_name)
+                if tag is not None:
+                    sx, sy, _ = unreal_cm_to_m(st.pos_cm)
+                    is_exchange = 1 if "exchange" in tag.lower() else 0
+                    clean_tags.append((is_exchange, math.hypot(sx - cx, sy - cy), tag))
+            clean_tags.sort()
+            chosen: str | None = None
+            for _ex, _d, tag in clean_tags:
+                cand = f"{base_name} ({tag})"
+                if cand not in taken_names:
+                    chosen = cand
+                    break
+            if chosen is None:
+                if base_name not in taken_names:
+                    chosen = base_name
+                else:
+                    while f"{base_name} #{next_num}" in taken_names:
+                        next_num += 1
+                    chosen = f"{base_name} #{next_num}"
+                    next_num += 1
+            taken_names.add(chosen)
+            key_to_auto_name[fk] = chosen
+
+    # 9. Compute structured station metadata (bay_strip, physical_direction,
+    # direction_mismatch, concise_label, visiting_trains, FactoryTerminalStation)
+    platform_traced_items: dict[str, tuple[str, str]] = {}
+    station_terminals: dict[str, FactoryTerminalStation] = {}
+
+    for st in stations:
+        sid = short_class_name(st.actor_id)
+        bay_strip: list[StationBayChip] = []
+        for bay_idx, plat_actor_id in enumerate(st.platform_chain, start=1):
+            plat = extracted.platforms_by_id.get(plat_actor_id)
+            if plat is None:
+                continue
+            kind: Literal["freight", "fluid", "empty"] = (
+                "fluid" if plat.platform_kind == "liquid" else plat.platform_kind
+            )
+            mode: Literal["load", "unload", "empty"] = (
+                "empty"
+                if (kind == "empty" or plat.is_in_load_mode is None)
+                else ("load" if plat.is_in_load_mode else "unload")
+            )
+            item_cls, item_name = _trace_platform_item(
+                plat,
+                catalog,
+                belt_item_map,
+                directed_in,
+                directed_out,
+                pipe_net_fluid_by_actor,
+                extracted.buildings_by_id,
+            )
+            if item_cls and item_name:
+                platform_traced_items[plat.actor_id] = (item_cls, item_name)
+            fill_pct = compute_platform_fill_pct(plat, catalog)
+            bay_strip.append(
+                StationBayChip(
+                    bay_index=bay_idx,
+                    kind=kind,
+                    mode=mode,
+                    item_class=item_cls,
+                    item_name=item_name,
+                    fill_pct=fill_pct,
+                    is_reversed=bool(plat.is_orientation_reversed),
+                )
+            )
+
+        phys_dir = compute_physical_direction(bay_strip)
+        dir_mismatch = compute_direction_mismatch(st.name, phys_dir)
+        concise = build_concise_station_label(bay_strip, phys_dir)
+        visiting = list(station_visiting_train_objs.get(st.identifier_path, []))
+        ov_active = sid in station_override_active_ids
+
+        station_terminals[sid] = FactoryTerminalStation(
+            station_id=sid,
+            raw_name=st.name,
+            concise_label=concise,
+            physical_direction=phys_dir,
+            direction_mismatch=dir_mismatch,
+            station_override_active=ov_active,
+            bay_strip=bay_strip,
+            visiting_trains=visiting,
+        )
+
+    # 10. Build FactoryDetail, net boundary flows, polygons, and reverse lookup maps
     all_factory_details: list[FactoryDetail] = []
     machine_to_factory: dict[str, str] = {}
-    station_to_factory: dict[str, str] = {}
     net_item_flows: dict[str, dict[str, dict[str, float]]] = {}
     factory_members_out: dict[str, set[str]] = {}
     factory_stations_out: dict[str, list[str]] = {}
     factory_polygons_m: dict[str, list[Vec2M]] = {}
 
-    # Build station -> primary factory mapping (most platform connections / closest)
-    for fkey, members in key_to_members.items():
-        for aid in members:
+    for fkey in valid_factory_keys:
+        for aid in key_to_members[fkey]:
             machine_to_factory[aid] = fkey
 
-    for st in stations:
-        best_fkey: str | None = None
-        best_score = -1.0
-        sx, sy, _ = unreal_cm_to_m(st.pos_cm)
-        for fkey, st_list in key_to_stations.items():
-            if st in st_list:
-                # Score by number of platforms linked + closeness
-                pts = [
-                    unreal_cm_to_m(extracted.buildings_by_id[m].pos_cm)
-                    for m in key_to_members[fkey]
-                    if m in extracted.buildings_by_id
-                ]
-                if pts:
-                    cx = sum(p[0] for p in pts) / len(pts)
-                    cy = sum(p[1] for p in pts) / len(pts)
-                    dist = math.hypot(sx - cx, sy - cy)
-                else:
-                    dist = 1000.0
-                score = 10000.0 - dist
-                if score > best_score:
-                    best_score = score
-                    best_fkey = fkey
-        if best_fkey is not None:
-            station_to_factory[st.actor_id] = best_fkey
-            if st.identifier_path:
-                station_to_factory[st.identifier_path] = best_fkey
-
-    for fkey, members in key_to_members.items():
+    for fkey in valid_factory_keys:
+        members = key_to_members[fkey]
         core_bldgs = [
             extracted.buildings_by_id[aid]
             for aid in members
@@ -1782,23 +2338,40 @@ def analyze_factories(
                 )
             )
 
-        # Serving stations & Legacy auto-suggestion
-        st_objs = key_to_stations.get(fkey, [])
-        serving_station_ids = [s.actor_id for s in st_objs]
+        # Serving & attached stations + Legacy auto-suggestion
+        dir_order = {"export": 0, "mixed": 1, "import": 2, "empty": 3}
+        attached_st_objs = sorted(
+            key_to_attached_stations.get(fkey, []),
+            key=lambda s: (
+                dir_order.get(
+                    station_terminals[short_class_name(s.actor_id)].physical_direction, 3
+                ),
+                s.name.lower(),
+                s.actor_id,
+            ),
+        )
+        serving_station_ids = [s.actor_id for s in attached_st_objs]
+        attached_station_ids = [short_class_name(s.actor_id) for s in attached_st_objs]
+        attached_terminals = [station_terminals[sid] for sid in attached_station_ids]
         factory_stations_out[fkey] = serving_station_ids
         factory_members_out[fkey] = set(members)
 
+        # Use physically connected OR attached stations for legacy detection
+        legacy_check_sts = attached_st_objs or key_to_phys_stations.get(fkey, [])
         auto_is_legacy = False
         gen_count = sum(1 for b in core_bldgs if b.category == "generator")
         is_power_plant = gen_count > (len(core_bldgs) * 0.5)
 
-        if st_objs:
-            if any("legacy" in s.name.lower() or "obsolete" in s.name.lower() for s in st_objs):
+        if legacy_check_sts:
+            if any(
+                "legacy" in s.name.lower() or "obsolete" in s.name.lower()
+                for s in legacy_check_sts
+            ):
                 auto_is_legacy = True
             else:
                 visiting_trains = [
                     tname
-                    for s in st_objs
+                    for s in legacy_check_sts
                     for tname in station_visiting_trains.get(s.identifier_path, [])
                 ]
                 if visiting_trains and all(
@@ -1836,11 +2409,14 @@ def analyze_factories(
             inputs=inputs,
             serving_stations=serving_station_ids,
             alert_count=len(alerts),
+            station_count=len(attached_station_ids),
+            attached_station_ids=attached_station_ids,
             notes=notes,
             merged_into_key=merged_into,
             machines=machines,
             recipe_summary=recipe_summary,
             alerts=alerts,
+            attached_stations=attached_terminals,
         )
         all_factory_details.append(detail)
 
@@ -1869,6 +2445,8 @@ def analyze_factories(
             inputs=f.inputs,
             serving_stations=f.serving_stations,
             alert_count=f.alert_count,
+            station_count=f.station_count,
+            attached_station_ids=f.attached_station_ids,
         )
         for f in visible_details
     ]
@@ -1886,6 +2464,9 @@ def analyze_factories(
         factory_polygons_m=factory_polygons_m,
         unpowered_machine_ids=unpowered_ids,
         extracted=extracted,
+        station_override_active_ids=station_override_active_ids,
+        station_terminals=station_terminals,
+        platform_traced_items=platform_traced_items,
     )
 
 
@@ -1893,4 +2474,9 @@ __all__ = [
     "ExtractedWorldCache",
     "FactoryAnalysisResult",
     "analyze_factories",
+    "build_concise_station_label",
+    "compute_direction_mismatch",
+    "compute_physical_direction",
+    "compute_platform_fill_pct",
+    "normalize_station_base_name",
 ]

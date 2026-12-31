@@ -39,6 +39,11 @@ import {
   SeverityBadge,
   formatNumber,
 } from '../../components/telemetry';
+import {
+  StationPill,
+  formatCanvasStationLabel,
+  type StationPillData,
+} from '../../components/StationPill';
 import { TimetableEditor } from './TimetableEditor';
 import {
   FG_NONE_DESCRIPTOR,
@@ -69,6 +74,7 @@ function hasDiagCode(train: TrainSummary, code: TrainDiagnostic['code']): boolea
 export function TrainsView() {
   const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
   const dataVersion = useAppStore((s) => s.dataVersion);
+  const showRawStationNames = useAppStore((s) => s.showRawStationNames);
   const selectedTrainId = useAppStore((s) => s.selectedTrainId);
   const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
   const setHighlightedRoute = useAppStore((s) => s.setHighlightedRoute);
@@ -860,7 +866,13 @@ export function TrainsView() {
                     )}
                     {trainDetail.is_docked && (
                       <span className="rounded border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] uppercase text-amber-200">
-                        Docked at {trainDetail.docked_station_id ?? 'Station'}
+                        Docked at{' '}
+                        {trainDetail.docked_station_id && stationsById.get(trainDetail.docked_station_id)
+                          ? formatCanvasStationLabel(
+                              stationsById.get(trainDetail.docked_station_id)!,
+                              showRawStationNames,
+                            )
+                          : trainDetail.docked_station_id ?? 'Station'}
                       </span>
                     )}
                     {legacyTrainIds.has(trainDetail.train_id) && <LegacyBadge />}
@@ -1262,10 +1274,19 @@ export function TrainsView() {
                                           </button>
                                         </div>
                                       ) : (
-                                        <div className="mt-1 flex items-center gap-1">
-                                          <span className="text-xs font-medium text-slate-100">
-                                            {stagedStName ?? align.station_name}
-                                          </span>
+                                        <div className="mt-1 flex items-start justify-between gap-1.5">
+                                          <StationPill
+                                            station={
+                                              (station ?? {
+                                                ...stopInfo,
+                                                station_id: align.station_id,
+                                                name: align.station_name,
+                                              }) as StationPillData
+                                            }
+                                            size="sm"
+                                            overrideLabel={stagedStName}
+                                            showBayStrip
+                                          />
                                           <button
                                             type="button"
                                             onClick={() => {
@@ -1274,7 +1295,7 @@ export function TrainsView() {
                                                 stagedStName ?? align.station_name,
                                               );
                                             }}
-                                            className="text-slate-500 hover:text-amber-300"
+                                            className="mt-0.5 shrink-0 text-slate-500 hover:text-amber-300"
                                             title="Stage station rename"
                                           >
                                             <Edit3 className="h-3 w-3" />
@@ -1573,6 +1594,14 @@ export function TrainsView() {
                             ? platformsByActorId.get(diag.platform_actor_id)
                             : undefined;
                           const plat = platEntry?.platform;
+                          const diagStop =
+                            diag.stop_index !== null && diag.stop_index !== undefined
+                              ? (trainDetail.stops ?? [])[diag.stop_index]
+                              : undefined;
+                          const diagStation: StationPillData | undefined =
+                            platEntry?.station ??
+                            (diag.station_id ? stationsById.get(diag.station_id) : undefined) ??
+                            (diagStop ? stationsById.get(diagStop.station_id) ?? diagStop : undefined);
                           const isFluid = plat?.platform_kind === 'fluid';
                           const isMidDock = Boolean(
                             plat?.has_docked_actor || plat?.is_load_unloading,
@@ -1606,6 +1635,11 @@ export function TrainsView() {
                                     </span>
                                   )}
                                 </div>
+                                {diagStation && (
+                                  <div className="pt-0.5">
+                                    <StationPill station={diagStation} size="sm" />
+                                  </div>
+                                )}
                                 <p className="text-xs text-slate-200">{diag.message}</p>
                                 {isFluid && (
                                   <p className="font-mono text-[11px] text-cyan-300/90">
@@ -1727,10 +1761,13 @@ export function TrainsView() {
                           className="rounded border border-[#1e2a3d] bg-[#0b1019]"
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e2a3d] px-4 py-2.5">
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs font-semibold text-slate-100">
-                                {stagedStName ?? st.name}
-                              </span>
+                            <div className="flex min-w-0 flex-wrap items-center gap-2">
+                              <StationPill
+                                station={st}
+                                size="md"
+                                showRawSubtitle
+                                overrideLabel={stagedStName}
+                              />
                               {stagedStName && (
                                 <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
                                   Staged Rename
