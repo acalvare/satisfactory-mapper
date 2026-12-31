@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import AsyncGenerator
@@ -280,7 +281,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                 MapRailSignal(
                     actor_id=sig.actor_id,
                     pos_m=_track_pt(mx, my),
-                    heading_deg=round(heading_deg_from_xy(fwd[0], -fwd[1]), 1),
+                    heading_deg=round(heading_deg_from_xy(fwd[0], fwd[1]), 1),
                     is_path_signal=sig.is_path_signal,
                     is_bidirectional=sig.is_bidirectional,
                     aspect="unknown",
@@ -297,7 +298,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                 MapTrainStation(
                     station_id=st.station_id,
                     name=st.name,
-                    pos_m=_track_pt(st.pos_m.x, -st.pos_m.y),
+                    pos_m=_track_pt(st.pos_m.x, st.pos_m.y),
                     heading_deg=st.heading_deg,
                     platform_count=len(st.platforms),
                     is_docked=st.is_docked,
@@ -314,7 +315,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                 MapActiveTrain(
                     train_id=tr.train_id,
                     name=tr.name,
-                    pos_m=_track_pt(tr.pos_m.x, -tr.pos_m.y),
+                    pos_m=_track_pt(tr.pos_m.x, tr.pos_m.y),
                     heading_deg=0.0,
                     consist=tr.consist,
                     speed_m_s=0.0,
@@ -376,7 +377,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
             if hide_legacy and summary.is_legacy:
                 continue
             cx = summary.centroid_m.x
-            cy = -summary.centroid_m.y
+            cy = summary.centroid_m.y
             centroid = _track_pt(cx, cy)
             # Prefer precomputed convex-hull polygon from factories.py when present
             pre_poly = polygons_by_id.get(summary.factory_id)
@@ -391,7 +392,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
                 detail = details_by_id.get(summary.factory_id)
                 if detail is not None and getattr(detail, "machines", None):
                     mxs = [m.pos_m.x for m in detail.machines]
-                    mys = [-m.pos_m.y for m in detail.machines]
+                    mys = [m.pos_m.y for m in detail.machines]
                     pad = 12.0
                     min_x, max_x = min(mxs) - pad, max(mxs) + pad
                     min_y, max_y = min(mys) - pad, max(mys) + pad
@@ -431,7 +432,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
         map_circuits.append(
             MapPowerCircuitSummary(
                 circuit_id=c.circuit_id,
-                centroid_m=_track_pt(cx, -cy),
+                centroid_m=_track_pt(cx, cy),
                 capacity_mw=c.capacity_mw,
                 consumption_mw=c.consumption_mw,
                 deficit_inferred=c.deficit_inferred,
@@ -444,7 +445,7 @@ async def get_world_map(hide_legacy: bool = Query(default=True)) -> WorldMapResp
         MapResourceNode(
             actor_id=n.actor_id,
             node_kind=n.node_kind,
-            pos_m=_track_pt(n.pos_m.x, -n.pos_m.y),
+            pos_m=_track_pt(n.pos_m.x, n.pos_m.y),
             resource_class=n.resource_class,
             resource_name=n.resource_name,
             purity=n.purity,
@@ -583,11 +584,27 @@ async def upload_terrain_map(file: UploadFile = File(...)) -> TerrainMapUploadRe
     rt.terrain_image_path.parent.mkdir(parents=True, exist_ok=True)
     rt.terrain_image_path.write_bytes(raw)
     current = rt.get_terrain_calibration()
+    image_url = f"/api/settings/terrain-map/image?v={int(time.time() * 1000)}"
     cal = current.model_copy(
-        update={"enabled": True, "image_url": "/api/settings/terrain-map/image"}
+        update={"enabled": True, "image_url": image_url}
     )
     rt.set_terrain_calibration(cal)
-    return TerrainMapUploadResponse(image_url=cal.image_url or "", calibration=cal)
+    return TerrainMapUploadResponse(image_url=image_url, calibration=cal)
+
+
+@router.delete(
+    "/settings/terrain-map",
+    response_model=TerrainCalibration,
+    dependencies=[Depends(require_api_key)],
+)
+async def delete_terrain_map() -> TerrainCalibration:
+    rt = get_runtime()
+    if rt.terrain_image_path.is_file():
+        rt.terrain_image_path.unlink()
+    current = rt.get_terrain_calibration()
+    cal = current.model_copy(update={"enabled": True, "image_url": None})
+    rt.set_terrain_calibration(cal)
+    return cal
 
 
 @router.get("/settings/terrain-map/image")
@@ -595,7 +612,10 @@ async def get_terrain_map_image() -> FileResponse:
     rt = get_runtime()
     if not rt.terrain_image_path.is_file():
         raise HTTPException(status_code=404, detail="No terrain map image uploaded.")
-    return FileResponse(str(rt.terrain_image_path))
+    return FileResponse(
+        str(rt.terrain_image_path),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post(

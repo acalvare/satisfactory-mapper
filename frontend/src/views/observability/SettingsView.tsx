@@ -12,6 +12,7 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  RotateCcw,
   Save,
   Server,
   Settings,
@@ -45,9 +46,9 @@ interface NormalizedCalibration {
 }
 
 const DEFAULT_CALIBRATION: NormalizedCalibration = {
-  enabled: false,
+  enabled: true,
   image_url: null,
-  opacity: 0.45,
+  opacity: 0.55,
   p1_img: { x: 0, y: 0 },
   p1_world_m: { x: -3246, y: -3750 },
   p2_img: { x: 1, y: 1 },
@@ -74,6 +75,7 @@ function defaultManualSaveName(): string {
 
 export function SettingsView() {
   const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
+  const setLayerVisibility = useAppStore((s) => s.setLayerVisibility);
   const setTerrainOpacity = useAppStore((s) => s.setTerrainOpacity);
   const setHideLegacy = useAppStore((s) => s.setHideLegacy);
 
@@ -163,6 +165,7 @@ export function SettingsView() {
       });
       setSettings(updated);
       syncFormFromSettings(updated);
+      setLayerVisibility('terrain', updated.terrain_calibration?.enabled ?? calibration.enabled);
       setTerrainOpacity(updated.terrain_calibration?.opacity ?? calibration.opacity);
       setHideLegacy(updated.hide_legacy_default);
       setSaveMessage({ kind: 'success', message: 'Settings saved.' });
@@ -220,10 +223,11 @@ export function SettingsView() {
       const res = await api.uploadTerrainMap(file);
       const nextCalib = normalizeCalibration(res.calibration);
       setCalibration(nextCalib);
+      setLayerVisibility('terrain', true);
       setTerrainOpacity(nextCalib.opacity);
       setTerrainFeedback({
         kind: 'success',
-        message: `Terrain backdrop uploaded (${res.image_url}). Adjust 2-point calibration and save below.`,
+        message: `Custom terrain backdrop uploaded (${res.image_url}). Adjust 2-point calibration and save below.`,
       });
       await loadAll();
       bumpDataVersion();
@@ -231,6 +235,31 @@ export function SettingsView() {
       setTerrainFeedback({
         kind: 'error',
         message: (err as Error).message || 'Failed to upload terrain PNG',
+      });
+    } finally {
+      setUploadingSlot(null);
+    }
+  };
+
+  const handleResetTerrainMap = async () => {
+    setUploadingSlot('terrain_reset');
+    setTerrainFeedback(null);
+    try {
+      const res = await api.deleteTerrainMap();
+      const nextCalib = normalizeCalibration(res);
+      setCalibration(nextCalib);
+      setLayerVisibility('terrain', true);
+      setTerrainOpacity(nextCalib.opacity);
+      setTerrainFeedback({
+        kind: 'success',
+        message: 'Custom terrain PNG cleared. Reverted to built-in MASSAGE-2(A-B)b biome map.',
+      });
+      await loadAll();
+      bumpDataVersion();
+    } catch (err) {
+      setTerrainFeedback({
+        kind: 'error',
+        message: (err as Error).message || 'Failed to reset terrain backdrop',
       });
     } finally {
       setUploadingSlot(null);
@@ -674,21 +703,41 @@ export function SettingsView() {
                   </div>
                 </div>
 
-                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-sky-500/45 bg-sky-500/10 px-3 py-1.5 font-mono text-xs text-sky-200 hover:bg-sky-500/20">
-                  {uploadingSlot === 'terrain' ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Upload className="h-3.5 w-3.5" />
+                <div className="flex flex-wrap items-center gap-2">
+                  {calibration.image_url && (
+                    <button
+                      type="button"
+                      disabled={uploadingSlot !== null}
+                      onClick={() => void handleResetTerrainMap()}
+                      className="inline-flex items-center gap-1.5 rounded border border-amber-500/45 bg-amber-500/10 px-3 py-1.5 font-mono text-xs text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+                    >
+                      {uploadingSlot === 'terrain_reset' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      )}
+                      Reset to Built-in Biome Map
+                    </button>
                   )}
-                  Upload Terrain PNG
-                  <input
-                    type="file"
-                    accept="image/png,image/webp,image/jpeg"
-                    className="hidden"
-                    disabled={uploadingSlot !== null}
-                    onChange={(e) => void handleTerrainUpload(e.target.files?.[0] ?? null)}
-                  />
-                </label>
+                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded border border-sky-500/45 bg-sky-500/10 px-3 py-1.5 font-mono text-xs text-sky-200 hover:bg-sky-500/20">
+                    {uploadingSlot === 'terrain' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Upload className="h-3.5 w-3.5" />
+                    )}
+                    Upload Terrain PNG
+                    <input
+                      type="file"
+                      accept="image/png,image/webp,image/jpeg"
+                      className="hidden"
+                      disabled={uploadingSlot !== null}
+                      onChange={(e) => {
+                        void handleTerrainUpload(e.target.files?.[0] ?? null);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
               </div>
 
               {renderFeedback(terrainFeedback)}
@@ -699,7 +748,10 @@ export function SettingsView() {
                     Backdrop Display
                   </div>
                   <div className="font-mono text-[11px] text-slate-400 break-all">
-                    Image: <span className="text-slate-200">{calibration.image_url ?? 'None'}</span>
+                    Source:{' '}
+                    <span className={calibration.image_url ? 'text-sky-300' : 'text-emerald-300'}>
+                      {calibration.image_url ?? 'Built-in Biome Map (MASSAGE-2(A-B)b)'}
+                    </span>
                   </div>
                   <label className="flex items-center gap-2 text-xs text-slate-300">
                     <input

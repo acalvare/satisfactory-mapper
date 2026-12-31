@@ -879,18 +879,26 @@ class AppRuntime:
 
     def get_terrain_calibration(self) -> TerrainCalibration:
         raw = self.db.get_setting("terrain_calibration")
+        has_file = self.terrain_image_path.is_file()
         if isinstance(raw, dict):
             try:
-                return TerrainCalibration.model_validate(raw)
+                cal = TerrainCalibration.model_validate(raw)
+                if (
+                    cal.image_url
+                    and cal.image_url.startswith("/api/settings/terrain-map/image")
+                    and not has_file
+                ):
+                    return cal.model_copy(update={"image_url": None})
+                return cal
             except Exception:
                 pass
+        default_url: str | None = None
+        if has_file:
+            mtime_ms = int(self.terrain_image_path.stat().st_mtime * 1000)
+            default_url = f"/api/settings/terrain-map/image?v={mtime_ms}"
         return TerrainCalibration(
-            enabled=self.terrain_image_path.is_file(),
-            image_url=(
-                "/api/settings/terrain-map/image"
-                if self.terrain_image_path.is_file()
-                else None
-            ),
+            enabled=True,
+            image_url=default_url,
         )
 
     def set_terrain_calibration(self, cal: TerrainCalibration) -> TerrainCalibration:

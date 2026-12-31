@@ -225,6 +225,12 @@ export const api = {
       signal,
     }),
 
+  deleteTerrainMap: (signal?: AbortSignal) =>
+    requestJson<TerrainCalibration>('/api/settings/terrain-map', {
+      method: 'DELETE',
+      signal,
+    }),
+
   uploadResourceLookup: (file: File, signal?: AbortSignal) =>
     requestJson<ResourceLookupUploadResponse>('/api/settings/resource-lookup', {
       method: 'POST',

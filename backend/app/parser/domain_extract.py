@@ -135,8 +135,8 @@ def unreal_cm_to_m(pos_cm: tuple[float, float, float]) -> tuple[float, float, fl
 
 
 def unreal_to_map_2d(pos_cm: tuple[float, float, float]) -> tuple[float, float]:
-    """Convert Unreal cm (X east, Y south) to 2D map meters with Y flipped (north up)."""
-    return (pos_cm[0] / 100.0, -pos_cm[1] / 100.0)
+    """Convert Unreal cm (X east, Y south) to 2D canvas map meters (north up: -Y is top, +Y is bottom)."""
+    return (pos_cm[0] / 100.0, pos_cm[1] / 100.0)
 
 
 def quat_rotate_vec(

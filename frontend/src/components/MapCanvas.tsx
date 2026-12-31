@@ -10,6 +10,7 @@ import {
   Plus,
   RefreshCw,
   TrainFront,
+  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -25,6 +26,7 @@ import {
 import { useAppStore } from '../store';
 import type { MapLayerVisibility } from '../store/slices/mapSlice';
 import { getViewById } from '../views/registry';
+import { drawBuiltInTerrainBackdrop } from './terrainBackdrop';
 import {
   HealthBadge,
   InferredBadge,
@@ -222,7 +224,7 @@ export function MapCanvas() {
           ) {
             syncedTerrainDefaultRef.current = true;
             setLayerVisibility('terrain', true);
-            setTerrainOpacity(res.terrain_calibration.opacity ?? 0.45);
+            setTerrainOpacity(res.terrain_calibration.opacity ?? 0.55);
           }
         })
         .catch((err: unknown) => {
@@ -257,6 +259,11 @@ export function MapCanvas() {
     img.onload = () => {
       if (terrainImgRef.current === entry) {
         entry.ready = true;
+      }
+    };
+    img.onerror = () => {
+      if (terrainImgRef.current === entry) {
+        terrainImgRef.current = null;
       }
     };
     img.src = url;
@@ -535,29 +542,40 @@ export function MapCanvas() {
       const wxToSx = (wx: number) => (wx - cam.x) * cam.zoom + width / 2;
       const wyToSy = (wy: number) => (wy - cam.y) * cam.zoom + height / 2;
 
-      // 1. Optional 2-point calibrated terrain backdrop
+      // 1. Terrain backdrop (2-point calibrated custom PNG or built-in MASSAGE-2(A-B)b biome map)
       const cal = worldMap?.terrain_calibration;
       const tEntry = terrainImgRef.current;
-      if (layers.terrain && cal && tEntry && tEntry.ready) {
-        const p1i = cal.p1_img ?? { x: 0, y: 0 };
-        const p2i = cal.p2_img ?? { x: 1, y: 1 };
-        const p1w = cal.p1_world_m ?? { x: -3246, y: -3750 };
-        const p2w = cal.p2_world_m ?? { x: 4253, y: 3750 };
-        const diX = p2i.x - p1i.x;
-        const diY = p2i.y - p1i.y;
-        if (Math.abs(diX) > 1e-6 && Math.abs(diY) > 1e-6) {
-          const scaleX = (p2w.x - p1w.x) / diX;
-          const scaleY = (p2w.y - p1w.y) / diY;
-          const worldLeft = p1w.x - p1i.x * scaleX;
-          const worldTop = p1w.y - p1i.y * scaleY;
-          const sx1 = wxToSx(worldLeft);
-          const sy1 = wyToSy(worldTop);
-          const sw = scaleX * cam.zoom;
-          const sh = scaleY * cam.zoom;
-          ctx.save();
-          ctx.globalAlpha = terrainOpacity;
-          ctx.drawImage(tEntry.img, sx1, sy1, sw, sh);
-          ctx.restore();
+      if (layers.terrain && terrainOpacity > 0.005) {
+        if (cal && tEntry && tEntry.ready) {
+          const p1i = cal.p1_img ?? { x: 0, y: 0 };
+          const p2i = cal.p2_img ?? { x: 1, y: 1 };
+          const p1w = cal.p1_world_m ?? { x: -3246, y: -3750 };
+          const p2w = cal.p2_world_m ?? { x: 4253, y: 3750 };
+          const diX = p2i.x - p1i.x;
+          const diY = p2i.y - p1i.y;
+          if (Math.abs(diX) > 1e-6 && Math.abs(diY) > 1e-6) {
+            const scaleX = (p2w.x - p1w.x) / diX;
+            const scaleY = (p2w.y - p1w.y) / diY;
+            const worldLeft = p1w.x - p1i.x * scaleX;
+            const worldTop = p1w.y - p1i.y * scaleY;
+            const sx1 = wxToSx(worldLeft);
+            const sy1 = wyToSy(worldTop);
+            const sw = scaleX * cam.zoom;
+            const sh = scaleY * cam.zoom;
+            ctx.save();
+            ctx.globalAlpha = terrainOpacity;
+            ctx.drawImage(tEntry.img, sx1, sy1, sw, sh);
+            ctx.restore();
+          }
+        } else {
+          drawBuiltInTerrainBackdrop(ctx, {
+            width,
+            height,
+            camX: cam.x,
+            camY: cam.y,
+            zoom: cam.zoom,
+            opacity: terrainOpacity,
+          });
         }
       }
 
@@ -1261,7 +1279,7 @@ export function MapCanvas() {
                       />
                     </label>
                     {isTerrain && enabled && (
-                      <div className="px-1.5 pb-1">
+                      <div className="space-y-1.5 px-1.5 pb-1">
                         <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
                           <span>Opacity</span>
                           <span className="cad-num">{Math.round(terrainOpacity * 100)}%</span>
@@ -1273,13 +1291,26 @@ export function MapCanvas() {
                           step={0.05}
                           value={terrainOpacity}
                           onChange={(e) => setTerrainOpacity(Number(e.target.value))}
-                          className="mt-1 w-full accent-amber-400"
+                          className="w-full accent-amber-400"
                         />
-                        {!hasTerrainImage && (
-                          <p className="mt-0.5 text-[10px] text-slate-500">
-                            Upload a 2-point calibrated map image in Settings.
-                          </p>
-                        )}
+                        <div className="flex items-center justify-between gap-2 pt-0.5">
+                          <span
+                            className={`truncate font-mono text-[10px] ${
+                              hasTerrainImage ? 'text-sky-300' : 'text-emerald-300/90'
+                            }`}
+                          >
+                            {hasTerrainImage ? 'Custom PNG' : 'Built-in Biome Map'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setActiveView('settings')}
+                            className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0d1522] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300"
+                            title="Upload or calibrate a custom terrain PNG in Settings"
+                          >
+                            <Upload className="h-2.5 w-2.5" />
+                            Upload PNG
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>

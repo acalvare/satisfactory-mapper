@@ -571,7 +571,7 @@ def build_macro_graph(
                 kind="factory",
                 health_status=f.health_status,
                 is_legacy=f.is_legacy,
-                pos_m=Vec2M(x=round(f.centroid_m.x, 2), y=round(-f.centroid_m.y, 2)),
+                pos_m=Vec2M(x=round(f.centroid_m.x, 2), y=round(f.centroid_m.y, 2)),
                 power_mw=round(f.power_mw, 2),
                 machine_count=f.machine_count,
             )
@@ -587,7 +587,7 @@ def build_macro_graph(
             plat_items = {
                 p.bay_index: [i.item_class for i in p.inventory] for p in st.platforms
             }
-            pos_2d = Vec2M(x=round(st.pos_m.x, 2), y=round(-st.pos_m.y, 2))
+            pos_2d = Vec2M(x=round(st.pos_m.x, 2), y=round(st.pos_m.y, 2))
             station_meta[st.station_id] = (st.name, pos_2d, modes, plat_items)
             if st.identifier_path:
                 station_meta[st.identifier_path] = (st.name, pos_2d, modes, plat_items)

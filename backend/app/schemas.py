@@ -155,9 +155,9 @@ class RescanResponse(BaseModel):
 
 
 class TerrainCalibration(BaseModel):
-    enabled: bool = False
+    enabled: bool = True
     image_url: str | None = None
-    opacity: float = Field(default=0.45, ge=0.0, le=1.0)
+    opacity: float = Field(default=0.55, ge=0.0, le=1.0)
     p1_img: Vec2M = Field(default_factory=lambda: Vec2M(x=0.0, y=0.0))
     p1_world_m: Vec2M = Field(default_factory=lambda: Vec2M(x=-3246.0, y=-3750.0))
     p2_img: Vec2M = Field(default_factory=lambda: Vec2M(x=1.0, y=1.0))

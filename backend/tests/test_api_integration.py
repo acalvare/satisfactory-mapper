@@ -561,3 +561,39 @@ def test_observability_suite_endpoints(integrated_env: IntegratedEnv) -> None:
     assert r_plan.status_code == 200, r_plan.text
     plan = PlanCompareResponse.model_validate(r_plan.json())
     assert plan.plan_loaded is False
+
+
+def test_terrain_map_upload_cache_bust_and_delete(integrated_env: IntegratedEnv) -> None:
+    client = integrated_env.client
+
+    # Minimal 1x1 PNG bytes
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    r_up1 = client.post(
+        "/api/settings/terrain-map",
+        files={"file": ("terrain.png", png_bytes, "image/png")},
+    )
+    assert r_up1.status_code == 200, r_up1.text
+    body1 = r_up1.json()
+    assert body1["image_url"].startswith("/api/settings/terrain-map/image?v=")
+    assert body1["calibration"]["image_url"] == body1["image_url"]
+    assert body1["calibration"]["enabled"] is True
+
+    r_img = client.get("/api/settings/terrain-map/image")
+    assert r_img.status_code == 200
+    assert r_img.headers.get("cache-control") == "no-store"
+    assert r_img.content == png_bytes
+
+    # Reset back to built-in biome map via DELETE
+    r_del = client.delete("/api/settings/terrain-map")
+    assert r_del.status_code == 200, r_del.text
+    del_cal = r_del.json()
+    assert del_cal["image_url"] is None
+    assert del_cal["enabled"] is True
+
+    r_img_404 = client.get("/api/settings/terrain-map/image")
+    assert r_img_404.status_code == 404

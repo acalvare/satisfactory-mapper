@@ -75,9 +75,9 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
   selectedTrainId: null,
   selectedStationId: null,
   alertDrawerOpen: false,
-  terrainOpacity: 0.45,
+  terrainOpacity: 0.55,
   layers: {
-    terrain: false,
+    terrain: true,
     railTracks: true,
     railSignals: true,
     trafficHeatmap: false,
