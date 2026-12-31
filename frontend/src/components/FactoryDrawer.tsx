@@ -6,13 +6,16 @@ import {
   ChevronDown,
   ChevronRight,
   Cpu,
+  Droplets,
   GitBranch,
   Link2,
   MapPin,
+  Pickaxe,
   Plus,
   RefreshCw,
   Save,
   Search,
+  Share2,
   Sliders,
   TrainFront,
   Unlink,
@@ -53,6 +56,52 @@ interface RecipeSummaryRow {
   building_name?: string;
   machine_count?: number;
   avg_efficiency?: number;
+}
+
+interface FactoryExtractorDetailLocal {
+  actor_id: string;
+  building_class: string;
+  building_name: string;
+  resource_class?: string | null;
+  resource_name: string;
+  purity: string;
+  clock_pct: number;
+  live_efficiency: number;
+  health_status: string;
+  power_mw: number;
+  rate_per_min: number;
+  rate_inferred: boolean;
+  shared_factory_count: number;
+  distance_m: number;
+  pos_m: { x: number; y: number; z: number };
+}
+
+type FactoryDetailWithExtractors = FactoryDetail & {
+  extractors?: FactoryExtractorDetailLocal[];
+};
+
+interface ExtractorResourceGroup {
+  resourceName: string;
+  isFluid: boolean;
+  unit: 'items/min' | 'm3/min';
+  totalRate: number;
+  totalPowerMw: number;
+  hasInferred: boolean;
+  units: FactoryExtractorDetailLocal[];
+}
+
+function isFluidExtractorDetail(ext: FactoryExtractorDetailLocal): boolean {
+  const hay = `${ext.resource_class ?? ''} ${ext.resource_name} ${ext.building_class} ${ext.building_name}`;
+  return /water|crude oil|liquid ?oil|nitrogen|fluid|oilpump|waterpump|fracking|oil extractor|water extractor|resource well/i.test(
+    hay,
+  );
+}
+
+function formatPurityLabel(purity: string | undefined | null): string | null {
+  if (!purity) return null;
+  const clean = purity.trim().toLowerCase();
+  if (!clean || clean === 'unknown' || clean === 'unmapped') return null;
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
 function FlowList({
@@ -156,6 +205,9 @@ export function FactoryDrawer() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'recipes' | 'machines'>('recipes');
+  const [collapsedExtractorGroups, setCollapsedExtractorGroups] = useState<Record<string, boolean>>(
+    {},
+  );
   const [overridesOpen, setOverridesOpen] = useState(true);
 
   // Rail Terminal attach / detach state
@@ -186,6 +238,7 @@ export function FactoryDrawer() {
     setLoading(true);
     setError(null);
     setSaveMessage(null);
+    setCollapsedExtractorGroups({});
 
     Promise.all([
       api.getFactoryDetail(selectedFactoryId, ctrl.signal),
@@ -254,6 +307,46 @@ export function FactoryDrawer() {
     }
     return { imports, exports, other };
   }, [attachedStations]);
+
+  const extractors = useMemo<FactoryExtractorDetailLocal[]>(() => {
+    const raw = (detail as FactoryDetailWithExtractors | null)?.extractors;
+    return Array.isArray(raw) ? raw : [];
+  }, [detail]);
+
+  const extractorGroups = useMemo<ExtractorResourceGroup[]>(() => {
+    if (extractors.length === 0) return [];
+    const byRes = new Map<string, FactoryExtractorDetailLocal[]>();
+    for (const ext of extractors) {
+      const key = ext.resource_name?.trim() || 'Unknown Resource';
+      if (!byRes.has(key)) byRes.set(key, []);
+      byRes.get(key)!.push(ext);
+    }
+
+    const groups: ExtractorResourceGroup[] = [];
+    for (const [resourceName, list] of byRes.entries()) {
+      const sortedUnits = [...list].sort((a, b) => a.distance_m - b.distance_m);
+      const isFluid = sortedUnits.some((u) => isFluidExtractorDetail(u));
+      groups.push({
+        resourceName,
+        isFluid,
+        unit: isFluid ? 'm3/min' : 'items/min',
+        totalRate: sortedUnits.reduce((acc, u) => acc + (u.rate_per_min || 0), 0),
+        totalPowerMw: sortedUnits.reduce((acc, u) => acc + (u.power_mw || 0), 0),
+        hasInferred: sortedUnits.some((u) => u.rate_inferred),
+        units: sortedUnits,
+      });
+    }
+
+    return groups.sort((a, b) => {
+      if (Math.abs(b.totalRate - a.totalRate) > 0.01) return b.totalRate - a.totalRate;
+      return a.resourceName.localeCompare(b.resourceName);
+    });
+  }, [extractors]);
+
+  const totalExtractorPowerMw = useMemo(
+    () => extractors.reduce((acc, ex) => acc + (ex.power_mw || 0), 0),
+    [extractors],
+  );
 
   const attachableStations = useMemo(() => {
     const q = attachSearch.trim().toLowerCase();
@@ -614,6 +707,171 @@ export function FactoryDrawer() {
                   ) : (
                     machines.map((m) => <MachineRow key={m.actor_id} machine={m} />)
                   )}
+                </div>
+              )}
+            </div>
+
+            {/* Local Raw Extraction: Miners, Oil Extractors, Water Extractors, Resource Wells */}
+            <div className="space-y-2.5 rounded-md border border-[#1e2a3d] bg-[#0b1019] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Pickaxe className="h-3.5 w-3.5 text-teal-400" />
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+                    Local Raw Extraction
+                  </span>
+                  <span className="cad-num rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                    {extractors.length}
+                  </span>
+                </div>
+                {extractors.length > 0 && (
+                  <span className="cad-num font-mono text-[10px] text-sky-300">
+                    {formatMw(totalExtractorPowerMw)}
+                  </span>
+                )}
+              </div>
+
+              {extractorGroups.length === 0 ? (
+                <div className="rounded border border-dashed border-[#1e2a3d] px-3 py-3 text-center font-mono text-[11px] text-slate-500">
+                  No local miners, oil pumps, or water extractors traced to this factory.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {extractorGroups.map((grp) => {
+                    const collapsed = Boolean(collapsedExtractorGroups[grp.resourceName]);
+                    return (
+                      <div
+                        key={grp.resourceName}
+                        className="rounded border border-[#1a2538] bg-[#080d16]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCollapsedExtractorGroups((prev) => ({
+                              ...prev,
+                              [grp.resourceName]: !prev[grp.resourceName],
+                            }))
+                          }
+                          className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition hover:bg-[#0e1624]"
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {collapsed ? (
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                            )}
+                            {grp.isFluid ? (
+                              <Droplets className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                            ) : (
+                              <Pickaxe className="h-3.5 w-3.5 shrink-0 text-teal-400" />
+                            )}
+                            <span className="truncate text-xs font-semibold text-slate-100">
+                              {grp.resourceName}
+                            </span>
+                            <span className="cad-num shrink-0 rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[9px] text-slate-300">
+                              {grp.units.length}x
+                            </span>
+                            {grp.hasInferred && (
+                              <InferredBadge
+                                label="inferred"
+                                title="One or more extractors have inferred rates due to unmapped node purity."
+                              />
+                            )}
+                          </div>
+
+                          <div className="cad-num shrink-0 font-mono text-[11px] text-teal-300">
+                            {formatRate(grp.totalRate, grp.unit)}
+                          </div>
+                        </button>
+
+                        {!collapsed && (
+                          <div className="space-y-1.5 border-t border-[#162033] p-2">
+                            {grp.units.map((ext) => {
+                              const purityLabel = formatPurityLabel(ext.purity);
+                              return (
+                                <div
+                                  key={ext.actor_id}
+                                  className="cad-surface space-y-1.5 rounded p-2 text-xs"
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="truncate font-medium text-slate-200">
+                                          {ext.building_name}
+                                        </span>
+                                        {purityLabel && (
+                                          <span className="rounded border border-teal-500/35 bg-teal-500/10 px-1.5 py-0 font-mono text-[9px] uppercase text-teal-200">
+                                            {purityLabel}
+                                          </span>
+                                        )}
+                                        {ext.shared_factory_count > 1 && (
+                                          <span
+                                            className="inline-flex items-center gap-1 rounded border border-purple-500/40 bg-purple-500/15 px-1.5 py-0 font-mono text-[9px] text-purple-200"
+                                            title={`Feeds ${ext.shared_factory_count} factory clusters`}
+                                          >
+                                            <Share2 className="h-2.5 w-2.5" />
+                                            Shared ({ext.shared_factory_count} factories)
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <HealthBadge status={ext.health_status} compact />
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          focusMapOn(
+                                            {
+                                              x: ext.pos_m.x,
+                                              y: ext.pos_m.y,
+                                              zoom: 0.75,
+                                              entityType: 'resource',
+                                              entityId: ext.actor_id,
+                                              label: `${ext.building_name} (${ext.resource_name})`,
+                                            },
+                                            true,
+                                          )
+                                        }
+                                        className="rounded border border-[#243349] p-1 text-slate-400 hover:border-teal-500/50 hover:text-teal-300"
+                                        title={`Jump to ${ext.building_name} on 2D Map (${Math.round(ext.pos_m.x)}, ${Math.round(ext.pos_m.y)}m)`}
+                                        aria-label={`Jump to ${ext.building_name} on 2D Map`}
+                                      >
+                                        <MapPin className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-slate-400">
+                                    <span className="cad-num text-teal-300">
+                                      {formatRate(ext.rate_per_min, grp.unit)}
+                                    </span>
+                                    {ext.rate_inferred && (
+                                      <InferredBadge
+                                        label="rate inferred"
+                                        title="Extraction rate inferred because resource node purity is unmapped."
+                                      />
+                                    )}
+                                    <span className="cad-num">
+                                      Clock {formatNumber(ext.clock_pct, 0)}%
+                                    </span>
+                                    <span className="cad-num">
+                                      Eff {formatNumber(ext.live_efficiency, 1)}%
+                                    </span>
+                                    <span className="cad-num text-sky-300">
+                                      {formatMw(ext.power_mw)}
+                                    </span>
+                                    <span className="cad-num text-slate-400">
+                                      {Math.round(ext.distance_m)}m
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>

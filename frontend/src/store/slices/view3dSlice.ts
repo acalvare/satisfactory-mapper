@@ -3,7 +3,30 @@ import type { StateCreator } from 'zustand';
 export type FactoryInspectMode = '3d' | 'flow2d';
 export type ColorMode3D = 'health' | 'category';
 export type CameraPreset3D = 'isometric' | 'top' | 'reset';
+export type LabelMode3D = 'stations_rows' | 'problems_only' | 'off';
 export type MacroTransportFilter = 'all' | 'train' | 'belt' | 'pipe' | 'drone';
+
+const LABEL_MODE_3D_KEY = 'satisfactory_mapper_label_mode_3d';
+
+function loadLabelMode3D(): LabelMode3D {
+  try {
+    const raw = window.localStorage.getItem(LABEL_MODE_3D_KEY);
+    if (raw === 'stations_rows' || raw === 'problems_only' || raw === 'off') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors in private mode
+  }
+  return 'stations_rows';
+}
+
+function saveLabelMode3D(mode: LabelMode3D): void {
+  try {
+    window.localStorage.setItem(LABEL_MODE_3D_KEY, mode);
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
 
 export interface Selected3DEntity {
   kind: 'building' | 'spline' | 'lift';
@@ -21,6 +44,8 @@ export interface View3DSlice {
   showFlowAnimation: boolean;
   showFloorSlabs3D: boolean;
   colorMode3D: ColorMode3D;
+  labelMode3D: LabelMode3D;
+  hoveredTrainId3D: string | null;
   cameraPreset3D: CameraPreset3D;
   cameraPresetNonce: number;
   macroItemFilter: string | null;
@@ -42,6 +67,8 @@ export interface View3DSlice {
   setShowFlowAnimation: (enabled: boolean) => void;
   setShowFloorSlabs3D: (enabled: boolean) => void;
   setColorMode3D: (mode: ColorMode3D) => void;
+  setLabelMode3D: (mode: LabelMode3D) => void;
+  setHoveredTrainId3D: (trainId: string | null) => void;
   triggerCameraPreset3D: (preset: CameraPreset3D) => void;
   setMacroItemFilter: (itemClass: string | null) => void;
   setMacroTransportFilter: (mode: MacroTransportFilter) => void;
@@ -61,6 +88,8 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
   showFlowAnimation: true,
   showFloorSlabs3D: true,
   colorMode3D: 'health',
+  labelMode3D: loadLabelMode3D(),
+  hoveredTrainId3D: null,
   cameraPreset3D: 'isometric',
   cameraPresetNonce: 0,
   macroItemFilter: null,
@@ -76,6 +105,7 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
       highlightedItemClass: initialHighlightItem ?? null,
       selectedActorId3D: null,
       selectedEntity3D: null,
+      hoveredTrainId3D: null,
       cameraPreset3D: 'isometric',
       cameraPresetNonce: state.cameraPresetNonce + 1,
     })),
@@ -87,6 +117,7 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
       highlightedItemClass: null,
       selectedActorId3D: null,
       selectedEntity3D: null,
+      hoveredTrainId3D: null,
     }),
   setInspectMode: (inspectMode) => set({ inspectMode }),
   setActiveFloorIndex: (activeFloorIndex) =>
@@ -119,6 +150,11 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
   setShowFlowAnimation: (showFlowAnimation) => set({ showFlowAnimation }),
   setShowFloorSlabs3D: (showFloorSlabs3D) => set({ showFloorSlabs3D }),
   setColorMode3D: (colorMode3D) => set({ colorMode3D }),
+  setLabelMode3D: (labelMode3D) => {
+    saveLabelMode3D(labelMode3D);
+    set({ labelMode3D });
+  },
+  setHoveredTrainId3D: (hoveredTrainId3D) => set({ hoveredTrainId3D }),
   triggerCameraPreset3D: (cameraPreset3D) =>
     set((state) => ({
       cameraPreset3D,
@@ -136,6 +172,7 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
       highlightedItemClass: null,
       selectedActorId3D: null,
       selectedEntity3D: null,
+      hoveredTrainId3D: null,
       cameraPreset3D: 'reset',
       cameraPresetNonce: state.cameraPresetNonce + 1,
     })),

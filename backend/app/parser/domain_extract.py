@@ -602,6 +602,38 @@ class PipeData:
 
 
 @dataclass(slots=True)
+class ConduitConnectorData:
+    actor_id: str
+    class_path: str
+    short_class: str
+    category: Literal["connector", "passthrough"]
+    subkind: Literal["pipe_junction", "pipe_pump_valve", "passthrough_hole", "conduit_support"]
+    pos_cm: tuple[float, float, float]
+    quat: tuple[float, float, float, float]
+    fluid_box_m3: float | None = None
+    bottom_snapped_connection: str | None = None
+    top_snapped_connection: str | None = None
+    components: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class FactoryDomainData:
+    buildings: list[FactoryBuildingData]
+    belts: list[BeltData]
+    lifts: list[LiftData]
+    pipes: list[PipeData]
+    pipe_networks: list[PipeNetworkData]
+    connectors: list[ConduitConnectorData]
+    factory_connections: list[FactoryConnectionData]
+    pipe_connections: list[PipeConnectionData]
+    platforms: list[TrainPlatformData]
+    stations: list[TrainStationData]
+    trains: list[TrainData]
+    power_info: list[PowerInfoData]
+    resource_nodes: list[ResourceNodeData]
+
+
+@dataclass(slots=True)
 class PipeNetworkData:
     actor_id: str
     pipe_network_id: int
@@ -1432,6 +1464,49 @@ FLUID_BUFFER_SHORT_CLASSES: frozenset[str] = frozenset(
     }
 )
 
+PIPE_JUNCTION_SHORT_CLASSES: frozenset[str] = frozenset(
+    {
+        "Build_PipelineJunction_Cross_C",
+        "Build_PipelineJunction_T_C",
+    }
+)
+
+PIPE_PUMP_VALVE_SHORT_CLASSES: frozenset[str] = frozenset(
+    {
+        "Build_PipelinePump_C",
+        "Build_PipelinePumpMk2_C",
+        "Build_Valve_C",
+    }
+)
+
+PASSTHROUGH_SHORT_CLASSES: frozenset[str] = frozenset(
+    {
+        "Build_PipelineHoleWall_C",
+        "Build_PipelineWallHole_C",
+        "Build_PipelineFloorHole_C",
+        "Build_FoundationPassthrough_Pipe_C",
+        "Build_ConveyorBeltWallHole_C",
+        "Build_ConveyorWallHole_C",
+        "Build_ConveyorLiftFloorHole_C",
+        "Build_FoundationPassthrough_Lift_C",
+    }
+)
+
+CONDUIT_SUPPORT_SHORT_CLASSES: frozenset[str] = frozenset(
+    {
+        "Build_ConveyorPole_C",
+        "Build_ConveyorPoleStackable_C",
+        "Build_ConveyorPoleWall_C",
+        "Build_ConveyorCeilingAttachment_C",
+        "Build_PipelineSupport_C",
+        "Build_PipelineSupportWall_C",
+        "Build_PipelineSupportWallHole_C",
+        "Build_Wall_Conveyor_8x4_01_C",
+        "Build_Wall_Conveyor_8x4_02_C",
+        "Build_Wall_Conveyor_8x4_03_C",
+    }
+)
+
 _BELT_TIER_RE = re.compile(r"Build_ConveyorBeltMk(\d+)_C$")
 _LIFT_TIER_RE = re.compile(r"Build_ConveyorLiftMk(\d+)_C$")
 
@@ -1516,6 +1591,16 @@ def extract_factory_buildings(
                     or prop_obj_ref_path(buf, props, "mStorageInventory")
                     or prop_obj_ref_path(buf, props, "mBufferInventory")
                 )
+                if not out_ref and category in ("extractor", "storage"):
+                    for comp_ref in dec.components:
+                        cpath = comp_ref.path
+                        if (
+                            cpath.endswith(".OutputInventory")
+                            or cpath.endswith(".StorageInventory")
+                            or cpath.endswith(".BufferInventory")
+                        ):
+                            out_ref = cpath
+                            break
                 pot_ref = prop_obj_ref_path(buf, props, "mInventoryPotential")
                 if in_ref:
                     in_inv = extract_inventory_items(world, in_ref, fluid_classes=fluids)
@@ -1660,6 +1745,122 @@ def extract_pipes(world: SaveWorld) -> list[PipeData]:
                 )
             )
     return pipes
+
+
+def extract_conduit_connectors(
+    world: SaveWorld,
+    *,
+    connected_actor_ids: set[str] | None = None,
+) -> list[ConduitConnectorData]:
+    """Extract pipeline junctions, pumps, valves, floor/wall holes, and connected conduit supports."""
+    buf = world.body
+    connectors: list[ConduitConnectorData] = []
+
+    def _classify_connector(
+        short_cls: str,
+    ) -> tuple[
+        Literal["connector", "passthrough"],
+        Literal["pipe_junction", "pipe_pump_valve", "passthrough_hole", "conduit_support"],
+        bool,
+    ] | None:
+        if short_cls in PIPE_JUNCTION_SHORT_CLASSES:
+            return "connector", "pipe_junction", False
+        if short_cls in PIPE_PUMP_VALVE_SHORT_CLASSES:
+            return "connector", "pipe_pump_valve", False
+        if short_cls in PASSTHROUGH_SHORT_CLASSES:
+            return "passthrough", "passthrough_hole", False
+        if short_cls in CONDUIT_SUPPORT_SHORT_CLASSES:
+            return "connector", "conduit_support", True
+        return None
+
+    for short_cls, idxs in world.index.by_short_class.items():
+        spec = _classify_connector(short_cls)
+        if spec is None:
+            continue
+        category, subkind, require_connected = spec
+        for idx in idxs:
+            span = world.index.objects[idx]
+            if require_connected:
+                if connected_actor_ids is None or span.instance_name not in connected_actor_ids:
+                    continue
+            dec = world.decode_object(idx, cache=False)
+            props = dec.properties
+            connectors.append(
+                ConduitConnectorData(
+                    actor_id=dec.instance_name,
+                    class_path=dec.class_path,
+                    short_class=short_cls,
+                    category=category,
+                    subkind=subkind,
+                    pos_cm=dec.span.pos or (0.0, 0.0, 0.0),
+                    quat=dec.span.quat or (0.0, 0.0, 0.0, 1.0),
+                    fluid_box_m3=prop_fluid_box_m3(buf, props),
+                    bottom_snapped_connection=prop_obj_ref_path(
+                        buf, props, "mBottomSnappedConnection"
+                    ),
+                    top_snapped_connection=prop_obj_ref_path(
+                        buf, props, "mTopSnappedConnection"
+                    ),
+                    components=[r.path for r in dec.components if r.path],
+                )
+            )
+    return connectors
+
+
+def extract_factory_domain(
+    world: SaveWorld,
+    *,
+    include_inventories: bool = True,
+    fluid_classes: frozenset[str] | None = None,
+) -> FactoryDomainData:
+    """Extract all factory buildings, conduits, intermediate connectors/passthroughs, stations, and power."""
+    fluids = fluid_classes if fluid_classes is not None else get_fluid_class_names()
+    buildings = extract_factory_buildings(
+        world, include_inventories=include_inventories, fluid_classes=fluids
+    )
+    belts = extract_belts(world)
+    lifts = extract_lifts(world)
+    pipes = extract_pipes(world)
+    pipe_networks = extract_pipe_networks(world)
+    fconns = extract_factory_connections(world)
+    pconns = extract_pipe_connections(world)
+
+    connected_actors: set[str] = set()
+    for fc in fconns:
+        if fc.connected_component and fc.outer_path:
+            connected_actors.add(fc.outer_path)
+    for pc in pconns:
+        if pc.connected_component and pc.outer_path:
+            connected_actors.add(pc.outer_path)
+    for lf in lifts:
+        connected_actors.update(lf.snapped_passthroughs)
+    for pp in pipes:
+        connected_actors.update(pp.snapped_passthroughs)
+
+    connectors = extract_conduit_connectors(world, connected_actor_ids=connected_actors)
+    platforms = extract_train_platforms(
+        world, include_inventories=include_inventories, fluid_classes=fluids
+    )
+    stations = extract_train_stations(world, platforms=platforms)
+    trains = extract_trains(world, include_inventories=False, fluid_classes=fluids)
+    power_info = extract_power_info(world)
+    resource_nodes = extract_resource_nodes(world)
+
+    return FactoryDomainData(
+        buildings=buildings,
+        belts=belts,
+        lifts=lifts,
+        pipes=pipes,
+        pipe_networks=pipe_networks,
+        connectors=connectors,
+        factory_connections=fconns,
+        pipe_connections=pconns,
+        platforms=platforms,
+        stations=stations,
+        trains=trains,
+        power_info=power_info,
+        resource_nodes=resource_nodes,
+    )
 
 
 def extract_pipe_networks(world: SaveWorld) -> list[PipeNetworkData]:
@@ -1854,15 +2055,21 @@ def extract_world_summary_counts(world: SaveWorld) -> dict[str, int]:
 
 __all__ = [
     "BeltData",
+    "CONDUIT_SUPPORT_SHORT_CLASSES",
+    "ConduitConnectorData",
     "DockingRuleSetData",
     "EXTRACTOR_SHORT_CLASSES",
     "FLUID_BUFFER_SHORT_CLASSES",
     "FactoryBuildingData",
     "FactoryConnectionData",
+    "FactoryDomainData",
     "GENERATOR_SHORT_CLASSES",
     "InventoryItemData",
     "LiftData",
     "MERGER_SHORT_CLASSES",
+    "PASSTHROUGH_SHORT_CLASSES",
+    "PIPE_JUNCTION_SHORT_CLASSES",
+    "PIPE_PUMP_VALVE_SHORT_CLASSES",
     "PRODUCTION_SHORT_CLASSES",
     "PipeConnectionData",
     "PipeData",
@@ -1890,8 +2097,10 @@ __all__ = [
     "TrainVehicleData",
     "TransformData",
     "extract_belts",
+    "extract_conduit_connectors",
     "extract_factory_buildings",
     "extract_factory_connections",
+    "extract_factory_domain",
     "extract_inventory_items",
     "extract_lifts",
     "extract_pipe_connections",

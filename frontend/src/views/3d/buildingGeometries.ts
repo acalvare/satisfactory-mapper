@@ -22,6 +22,9 @@ export type ArchetypeKey =
   | 'train_station'
   | 'freight_platform'
   | 'sink'
+  | 'pipe_junction'
+  | 'pipe_pump_valve'
+  | 'passthrough_hole'
   | 'default';
 
 export const ALL_ARCHETYPES: readonly ArchetypeKey[] = [
@@ -45,6 +48,9 @@ export const ALL_ARCHETYPES: readonly ArchetypeKey[] = [
   'train_station',
   'freight_platform',
   'sink',
+  'pipe_junction',
+  'pipe_pump_valve',
+  'passthrough_hole',
   'default',
 ] as const;
 
@@ -69,6 +75,9 @@ export const ARCHETYPE_LABELS: Record<ArchetypeKey, string> = {
   train_station: 'Train Station Gantry',
   freight_platform: 'Freight Crane Platform',
   sink: 'AWESOME Sink Hopper',
+  pipe_junction: '4-Way Pipe Junction',
+  pipe_pump_valve: 'Inline Pipe Pump / Valve',
+  passthrough_hole: 'Wall / Floor Passthrough',
   default: 'Industrial Block',
 };
 
@@ -173,12 +182,38 @@ export function classifyBuildingArchetype(
     return 'sink';
   }
 
-  // 6. Fluid buffers, power storage, and inline pipeline pumps
+  // 5b. Compact pipeline & belt fittings (junctions, pumps, valves, wall/floor passthroughs)
+  if (
+    short.includes('pipelinejunction_cross') ||
+    short.includes('pipelinejunction') ||
+    cat === 'pipe_junction'
+  ) {
+    return 'pipe_junction';
+  }
+  if (
+    short.includes('pipelinepump') ||
+    short.includes('valve') ||
+    cat === 'pipe_pump_valve'
+  ) {
+    return 'pipe_pump_valve';
+  }
+  if (
+    short.includes('pipelineholewall') ||
+    short.includes('pipelinefloorhole') ||
+    short.includes('conveyorbeltwallhole') ||
+    short.includes('conveyorliftfloorhole') ||
+    short.includes('wallhole') ||
+    short.includes('floorhole') ||
+    cat === 'passthrough_hole'
+  ) {
+    return 'passthrough_hole';
+  }
+
+  // 6. Fluid buffers and power storage
   if (
     short.includes('industrialtank') ||
     short.includes('pipestoragetank') ||
     short.includes('powerstorage') ||
-    short.includes('pipelinepump') ||
     cat === 'power_storage' ||
     cat === 'fluid_buffer' ||
     lbl.includes('fluid buffer') ||
@@ -187,12 +222,10 @@ export function classifyBuildingArchetype(
     return 'fluid_buffer';
   }
 
-  // 7. Splitters, mergers, junctions, valves, power switches
+  // 7. Splitters, mergers, and power switches
   if (
     short.includes('splitter') ||
     short.includes('merger') ||
-    short.includes('pipelinejunction') ||
-    short.includes('valve') ||
     short.includes('powerswitch') ||
     cat === 'splitter_merger' ||
     cat === 'splitter' ||
@@ -929,6 +962,66 @@ function buildSink(): THREE.BufferGeometry {
   ]);
 }
 
+function buildPipeJunction(): THREE.BufferGeometry {
+  return mergeAndNormalize([
+    // Central spherical manifold hub
+    sphere(0.32, 12, 10, 0, 0.5, 0),
+    // X-axis cross pipe bore
+    cyl(0.19, 0.19, 0.94, 12, 0, 0.5, 0, 0, 0, Math.PI * 0.5),
+    // Z-axis cross pipe bore
+    cyl(0.19, 0.19, 0.94, 12, 0, 0.5, 0, Math.PI * 0.5, 0, 0),
+    // Subtle vertical hub collar pedestal & top cap
+    cyl(0.22, 0.24, 0.92, 10, 0, 0.5, 0),
+    // 4 horizontal flanged collar rings on +X, -X, +Z, -Z
+    cyl(0.27, 0.27, 0.08, 12, 0.45, 0.5, 0, 0, 0, Math.PI * 0.5),
+    cyl(0.27, 0.27, 0.08, 12, -0.45, 0.5, 0, 0, 0, Math.PI * 0.5),
+    cyl(0.27, 0.27, 0.08, 12, 0, 0.5, 0.45, Math.PI * 0.5, 0, 0),
+    cyl(0.27, 0.27, 0.08, 12, 0, 0.5, -0.45, Math.PI * 0.5, 0, 0),
+    // Top & bottom hub flange rings
+    cyl(0.28, 0.28, 0.07, 12, 0, 0.96, 0),
+    cyl(0.28, 0.28, 0.07, 12, 0, 0.04, 0),
+  ]);
+}
+
+function buildPipePumpValve(): THREE.BufferGeometry {
+  return mergeAndNormalize([
+    // Lower mounting saddle foot
+    box(0.54, 0.14, 0.56, 0, 0.07, 0),
+    // Main inline cylindrical pump / valve barrel along Z
+    cyl(0.25, 0.25, 0.94, 14, 0, 0.44, 0, Math.PI * 0.5, 0, 0),
+    // Bulged central impeller / valve actuator chamber
+    cyl(0.34, 0.34, 0.40, 14, 0, 0.44, 0, Math.PI * 0.5, 0, 0),
+    // Front and rear pipe flange collars
+    cyl(0.31, 0.31, 0.08, 14, 0, 0.44, 0.45, Math.PI * 0.5, 0, 0),
+    cyl(0.31, 0.31, 0.08, 14, 0, 0.44, -0.45, Math.PI * 0.5, 0, 0),
+    // Top valve stem and pressure gauge / handwheel ring
+    cyl(0.08, 0.10, 0.26, 10, 0, 0.78, 0),
+    torus(0.22, 0.045, 8, 18, 0, 0.94, 0, Math.PI * 0.5, 0, 0),
+    // Side pressure manifold ribs
+    box(0.76, 0.12, 0.18, 0, 0.44, 0),
+  ]);
+}
+
+function buildPassthroughHole(): THREE.BufferGeometry {
+  return mergeAndNormalize([
+    // Sleek outer octagonal bulkhead collar plate
+    cyl(0.49, 0.49, 0.22, 8, 0, 0.5, 0, 0, Math.PI / 8, 0),
+    // Upper and lower gasket bevel rings
+    torus(0.41, 0.055, 8, 18, 0, 0.65, 0, Math.PI * 0.5, 0, 0),
+    torus(0.41, 0.055, 8, 18, 0, 0.35, 0, Math.PI * 0.5, 0, 0),
+    // Recessed inner pass-through sleeve
+    cyl(0.30, 0.30, 0.92, 14, 0, 0.5, 0),
+    // End retention lip collars
+    cyl(0.36, 0.34, 0.08, 14, 0, 0.96, 0),
+    cyl(0.34, 0.36, 0.08, 14, 0, 0.04, 0),
+    // 4 perimeter bolt lugs
+    box(0.14, 0.30, 0.14, 0.38, 0.5, 0),
+    box(0.14, 0.30, 0.14, -0.38, 0.5, 0),
+    box(0.14, 0.30, 0.14, 0, 0.5, 0.38),
+    box(0.14, 0.30, 0.14, 0, 0.5, -0.38),
+  ]);
+}
+
 function buildDefaultBlock(): THREE.BufferGeometry {
   return mergeAndNormalize([
     // Bottom chamfer step
@@ -988,6 +1081,12 @@ export function buildArchetypeGeometry(archetype: ArchetypeKey): THREE.BufferGeo
       return buildFreightPlatform();
     case 'sink':
       return buildSink();
+    case 'pipe_junction':
+      return buildPipeJunction();
+    case 'pipe_pump_valve':
+      return buildPipePumpValve();
+    case 'passthrough_hole':
+      return buildPassthroughHole();
     case 'default':
     default:
       return buildDefaultBlock();

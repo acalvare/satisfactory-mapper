@@ -28,9 +28,17 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from app.analysis.resources import (
+    PURITY_MULTIPLIERS,
+    _extractor_base_rate,
+    _lookup_node_entry,
+    _normalize_purity,
+    load_resource_node_lookup,
+)
 from app.infra.catalog import GameCatalog
 from app.parser.domain_extract import (
     BeltData,
+    ConduitConnectorData,
     FactoryBuildingData,
     FactoryConnectionData,
     InventoryItemData,
@@ -40,22 +48,13 @@ from app.parser.domain_extract import (
     PipeNetworkData,
     PowerCircuitData,
     PowerInfoData,
+    ResourceNodeData,
     SplinePointData,
     TrainData,
     TrainPlatformData,
     TrainStationData,
-    extract_belts,
-    extract_factory_buildings,
-    extract_factory_connections,
-    extract_lifts,
-    extract_pipe_connections,
-    extract_pipe_networks,
-    extract_pipes,
+    extract_factory_domain,
     extract_power_circuits,
-    extract_power_info,
-    extract_train_platforms,
-    extract_train_stations,
-    extract_trains,
     short_class_name,
     unreal_cm_to_m,
     unreal_to_map_2d,
@@ -64,9 +63,11 @@ from app.parser.save_model import SaveWorld
 from app.schemas import (
     FactoryAlertRef,
     FactoryDetail,
+    FactoryExtractorDetail,
     FactoryHealthStatus,
     FactorySummary,
     FactoryTerminalStation,
+    HealthStatus,
     InventoryEntry,
     ItemRate,
     MachineDetail,
@@ -124,6 +125,29 @@ _RESOURCE_NAME_HINTS: list[tuple[str, str]] = [
     ("water", "Desc_Water_C"),
 ]
 
+_RAW_SOLID_RESOURCES: frozenset[str] = frozenset(
+    {
+        "Desc_OreIron_C",
+        "Desc_OreCopper_C",
+        "Desc_Stone_C",
+        "Desc_Coal_C",
+        "Desc_OreGold_C",
+        "Desc_RawQuartz_C",
+        "Desc_Sulfur_C",
+        "Desc_OreBauxite_C",
+        "Desc_OreUranium_C",
+        "Desc_SAM_C",
+    }
+)
+
+_RAW_FLUID_RESOURCES: frozenset[str] = frozenset(
+    {
+        "Desc_Water_C",
+        "Desc_LiquidOil_C",
+        "Desc_NitrogenGas_C",
+    }
+)
+
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _STATION_PREFIX_RE = re.compile(r"^(?:->|<-|\s)+")
 _STATION_PARENS_RE = re.compile(r"\([^)]*\)")
@@ -159,6 +183,9 @@ class ExtractedWorldCache:
     trains: list[TrainData]
     power_info_by_id: dict[str, PowerInfoData]
     power_info_by_outer: dict[str, PowerInfoData]
+    connectors: list[ConduitConnectorData] = field(default_factory=list)
+    connectors_by_id: dict[str, ConduitConnectorData] = field(default_factory=dict)
+    resource_nodes: list[ResourceNodeData] = field(default_factory=list)
 
 
 @dataclass
@@ -180,6 +207,7 @@ class FactoryAnalysisResult:
     station_override_active_ids: set[str] = field(default_factory=set)
     station_terminals: dict[str, FactoryTerminalStation] = field(default_factory=dict)
     platform_traced_items: dict[str, tuple[str, str]] = field(default_factory=dict)
+    factory_extractors: dict[str, list[FactoryExtractorDetail]] = field(default_factory=dict)
 
     def get_factory(self, factory_id: str) -> FactoryDetail | None:
         for fac in self.all_factories or self.factories:
@@ -1481,6 +1509,362 @@ def _rollup_factory_health(
     return health, inferred_flags, avg_eff, active_count
 
 
+def _resolve_resource_node_lookup() -> dict[str, dict[str, str]]:
+    """Return active runtime resource_node_lookup if initialized, else default file lookup."""
+    try:
+        import app.runtime as _rt_mod
+
+        rt = getattr(_rt_mod, "_RUNTIME_SINGLETON", None)
+        if rt is not None and isinstance(getattr(rt, "resource_node_lookup", None), dict):
+            return rt.resource_node_lookup
+    except Exception:
+        pass
+    return load_resource_node_lookup()
+
+
+def _discover_factory_extractors(
+    world: SaveWorld,
+    extracted: ExtractedWorldCache,
+    catalog: GameCatalog,
+    valid_factory_keys: list[str],
+    key_to_members: dict[str, set[str]],
+    factory_centroids: dict[str, tuple[float, float, float]],
+    belt_item_map: dict[str, str],
+    directed_out: dict[str, list[tuple[str, str]]],
+    pipe_net_fluid_by_actor: dict[str, str],
+    unpowered_ids: set[str],
+) -> dict[str, list[FactoryExtractorDetail]]:
+    """Post-clustering downstream walk from every extractor across the full uncut graph.
+
+    Keeps existing 2D clustering cuts 100% intact while attaching both dedicated
+    and shared extractors (miners, oil extractors, water extractors, fracking
+    extractors) onto every factory cluster they feed.
+    """
+    core_machine_to_factory: dict[str, str] = {}
+    for fkey in valid_factory_keys:
+        for aid in key_to_members.get(fkey, ()):
+            b = extracted.buildings_by_id.get(aid)
+            if b is not None and b.category in ("production", "generator"):
+                core_machine_to_factory[aid] = fkey
+
+    if not core_machine_to_factory:
+        return {}
+
+    fc_by_id = {c.component_id: c for c in extracted.factory_connections}
+    pc_by_id = {c.component_id: c for c in extracted.pipe_connections}
+
+    belt_out_adj: dict[str, set[str]] = defaultdict(set)
+    for src, targets in directed_out.items():
+        for dst, _ in targets:
+            belt_out_adj[src].add(dst)
+    for fc in extracted.factory_connections:
+        if not fc.connected_component:
+            continue
+        other = fc_by_id.get(fc.connected_component)
+        if other is None:
+            continue
+        u, v = fc.outer_path, other.outer_path
+        if not u or not v or u == v:
+            continue
+        ru, _ = _port_role(fc.component_id)
+        rv, _ = _port_role(other.component_id)
+        if ru == "any" and rv == "any":
+            belt_out_adj[u].add(v)
+            belt_out_adj[v].add(u)
+
+    pipe_adj: dict[str, set[str]] = defaultdict(set)
+    for pc in extracted.pipe_connections:
+        if not pc.connected_component:
+            continue
+        other = pc_by_id.get(pc.connected_component)
+        if other and pc.outer_path and other.outer_path and pc.outer_path != other.outer_path:
+            pipe_adj[pc.outer_path].add(other.outer_path)
+            pipe_adj[other.outer_path].add(pc.outer_path)
+
+    # Link floor/wall passthrough connectors to their snapped lifts/pipes
+    for lf in extracted.lifts:
+        for pt in lf.snapped_passthroughs:
+            belt_out_adj[lf.actor_id].add(pt)
+            belt_out_adj[pt].add(lf.actor_id)
+    for pp in extracted.pipes:
+        for pt in pp.snapped_passthroughs:
+            pipe_adj[pp.actor_id].add(pt)
+            pipe_adj[pt].add(pp.actor_id)
+    for conn in extracted.connectors:
+        for ref in (conn.bottom_snapped_connection, conn.top_snapped_connection):
+            if not ref:
+                continue
+            outer = ref.rsplit(".", 1)[0] if "." in ref else ref
+            if outer in extracted.pipes_by_id:
+                pipe_adj[conn.actor_id].add(outer)
+                pipe_adj[outer].add(conn.actor_id)
+            elif outer in extracted.lifts_by_id or outer in extracted.belts_by_id:
+                belt_out_adj[conn.actor_id].add(outer)
+                belt_out_adj[outer].add(conn.actor_id)
+
+    connector_ids = set(extracted.connectors_by_id.keys())
+    resource_lookup = _resolve_resource_node_lookup()
+    nodes_by_id: dict[str, ResourceNodeData] = {}
+    for rn in extracted.resource_nodes:
+        nodes_by_id[rn.actor_id] = rn
+        short_rn = short_class_name(rn.actor_id)
+        if short_rn and short_rn not in nodes_by_id:
+            nodes_by_id[short_rn] = rn
+
+    def _find_resource_node(ext: FactoryBuildingData) -> ResourceNodeData | None:
+        if ext.extractable_resource:
+            rn = nodes_by_id.get(ext.extractable_resource) or nodes_by_id.get(
+                short_class_name(ext.extractable_resource)
+            )
+            if rn is not None:
+                return rn
+        if ext.short_class == "Build_WaterPump_C":
+            return None
+        ex_m = unreal_cm_to_m(ext.pos_cm)
+        best: ResourceNodeData | None = None
+        best_d = 15.0
+        for rn in extracted.resource_nodes:
+            d = math.dist(ex_m, unreal_cm_to_m(rn.pos_cm))
+            if d < best_d:
+                best_d = d
+                best = rn
+        return best
+
+    factory_extractors: dict[str, list[FactoryExtractorDetail]] = defaultdict(list)
+
+    extractors = [
+        b
+        for b in extracted.buildings
+        if b.category == "extractor" and b.short_class != "Build_FrackingSmasher_C"
+    ]
+
+    for ext in extractors:
+        ex_pos_m = unreal_cm_to_m(ext.pos_cm)
+        is_fluid_ext = ext.short_class in (
+            "Build_OilPump_C",
+            "Build_WaterPump_C",
+            "Build_FrackingExtractor_C",
+        )
+        # Walk downstream across the full uncut belt/pipe graph:
+        # up to 25 conduit segment hops (zero-cost fittings/junctions/pumps/valves/holes),
+        # capped at 65 total actor hops and 500m Euclidean distance from extractor.
+        q: deque[tuple[str, int, int]] = deque([(ext.actor_id, 0, 0)])
+        seen: set[str] = {ext.actor_id}
+        fed_factories: set[str] = set()
+        reached_machines: list[str] = []
+
+        while q:
+            cur, seg_hops, total_steps = q.popleft()
+            if seg_hops >= 30 or total_steps >= 65:
+                continue
+            neighbors = pipe_adj.get(cur, set()) if is_fluid_ext else (
+                belt_out_adj.get(cur, set()) | pipe_adj.get(cur, set())
+            )
+            for nb in neighbors:
+                if nb in seen:
+                    continue
+                seen.add(nb)
+                if nb in core_machine_to_factory:
+                    fed_factories.add(core_machine_to_factory[nb])
+                    reached_machines.append(nb)
+                    continue
+                if nb in extracted.platforms_by_id or nb in extracted.stations_by_id:
+                    continue
+                b_nb = extracted.buildings_by_id.get(nb)
+                if b_nb is not None and b_nb.category in ("extractor", "sink"):
+                    continue
+                sp = world.get_span(nb)
+                if sp is not None and sp.pos is not None:
+                    if math.dist(ex_pos_m, unreal_cm_to_m(sp.pos)) > 500.0:
+                        continue
+                hop_inc = 0 if nb in connector_ids else 1
+                q.append((nb, seg_hops + hop_inc, total_steps + 1))
+
+        if not fed_factories:
+            continue
+
+        # Resolve resource class, purity, and rate
+        rn = _find_resource_node(ext)
+        l_entry = None
+        if ext.extractable_resource:
+            l_entry = _lookup_node_entry(resource_lookup, ext.extractable_resource)
+        if l_entry is None and rn is not None:
+            l_entry = _lookup_node_entry(resource_lookup, rn.actor_id)
+
+        res_class: str | None = None
+        if l_entry and l_entry.get("resource_class"):
+            raw_rc = l_entry["resource_class"]
+            try:
+                res_class = catalog.resolve_item(raw_rc)
+            except ValueError:
+                res_class = short_class_name(raw_rc)
+        if not res_class and rn is not None and rn.resource_class_override:
+            res_class = short_class_name(rn.resource_class_override)
+        if not res_class and ext.output_inventory:
+            res_class = ext.output_inventory[0].item_short_class
+        if not res_class and ext.actor_id in pipe_net_fluid_by_actor:
+            res_class = pipe_net_fluid_by_actor[ext.actor_id]
+        if not res_class and ext.short_class in _EXTRACTOR_DEFAULT_ITEM:
+            res_class = _EXTRACTOR_DEFAULT_ITEM[ext.short_class]
+
+        # Check traced items on directly adjacent conduits (up to 3 hops)
+        if not res_class:
+            tr_q: deque[tuple[str, int]] = deque([(ext.actor_id, 0)])
+            tr_seen: set[str] = {ext.actor_id}
+            while tr_q and not res_class:
+                c_node, d_hop = tr_q.popleft()
+                if d_hop >= 3:
+                    continue
+                for nb in belt_out_adj.get(c_node, set()) | pipe_adj.get(c_node, set()):
+                    if nb in tr_seen:
+                        continue
+                    tr_seen.add(nb)
+                    traced = belt_item_map.get(nb) or pipe_net_fluid_by_actor.get(nb)
+                    if traced:
+                        res_class = traced
+                        break
+                    tr_q.append((nb, d_hop + 1))
+
+        # Check downstream reached machines' recipe raw resource ingredients
+        if not res_class and reached_machines:
+            raw_pool = _RAW_FLUID_RESOURCES if is_fluid_ext else _RAW_SOLID_RESOURCES
+            ing_votes: Counter[str] = Counter()
+            for mid in reached_machines:
+                mb = extracted.buildings_by_id.get(mid)
+                if mb is None:
+                    continue
+                if mb.category == "production" and mb.recipe_class:
+                    rec = _lookup_recipe(catalog, mb.recipe_class)
+                    if rec:
+                        for ing in rec.get("ingredients", []):
+                            ic = short_class_name(str(ing.get("item_class", "")))
+                            if ic in raw_pool:
+                                ing_votes[ic] += 1
+                elif mb.category == "generator" and mb.current_fuel_class:
+                    fc_short = short_class_name(mb.current_fuel_class)
+                    if fc_short in raw_pool:
+                        ing_votes[fc_short] += 1
+            if ing_votes:
+                res_class = ing_votes.most_common(1)[0][0]
+
+        if not res_class:
+            res_class = _infer_extractor_item(ext, pipe_net_fluid_by_actor)
+
+        if res_class:
+            res_short, res_name, _, _, _, _ = _lookup_item_meta(catalog, res_class)
+        else:
+            res_short = None
+            res_name = "Unknown"
+
+        # Purity and rate_inferred
+        if ext.short_class == "Build_WaterPump_C":
+            purity = "normal"
+            rate_inferred = False
+        else:
+            raw_purity = (l_entry.get("purity") if l_entry else None) or (
+                rn.purity_override if rn is not None else None
+            )
+            norm_p = _normalize_purity(raw_purity)
+            if norm_p == "unmapped":
+                purity = "unknown"
+                rate_inferred = True
+            else:
+                purity = norm_p
+                rate_inferred = False
+
+        clock_ratio = max(0.0, float(ext.current_potential))
+        clock_pct = round(clock_ratio * 100.0, 2)
+        live_eff = _compute_efficiency_5m(ext)
+
+        base_rate, is_fl = _extractor_base_rate(ext.short_class, catalog)
+        purity_mult = PURITY_MULTIPLIERS.get(purity, 1.0)
+        rate_cap = 600.0 if is_fl else 1200.0
+        if ext.is_production_paused or base_rate <= 0.0:
+            rate_per_min = 0.0
+        else:
+            rate_per_min = round(min(rate_cap, base_rate * purity_mult * clock_ratio), 2)
+
+        # Power MW
+        pinfo = (
+            extracted.power_info_by_id.get(ext.power_info) if ext.power_info else None
+        ) or extracted.power_info_by_outer.get(ext.actor_id)
+        if pinfo is not None and pinfo.target_consumption > 0.0:
+            power_mw = round(pinfo.target_consumption, 3)
+        elif ext.is_production_paused or ext.short_class == "Build_FrackingExtractor_C":
+            power_mw = 0.0
+        else:
+            try:
+                power_mw = round(
+                    catalog.compute_machine_power_mw(
+                        ext.short_class,
+                        clock_ratio=clock_ratio,
+                    ),
+                    3,
+                )
+            except Exception:
+                power_mw = 0.0
+
+        # Health status
+        max_out_fill = 0.0
+        for inv in ext.output_inventory:
+            _, _, _, _, _, stack_size = _lookup_item_meta(catalog, inv.item_short_class)
+            cap = (stack_size / 1000.0) if inv.is_fluid else float(stack_size)
+            if cap > 0:
+                max_out_fill = max(max_out_fill, min(100.0, (inv.quantity / cap) * 100.0))
+
+        ext_health: HealthStatus
+        if ext.is_production_paused:
+            ext_health = "standby"
+        elif ext.actor_id in unpowered_ids:
+            ext_health = "unpowered"
+        elif ext.is_producing and live_eff >= 95.0:
+            ext_health = "healthy"
+        elif max_out_fill >= 90.0:
+            ext_health = "back_pressured"
+        elif ext.is_producing or live_eff > 0.0:
+            ext_health = "degraded"
+        else:
+            ext_health = "idle"
+
+        bldg_name = _lookup_building_name(catalog, ext.short_class)
+        shared_count = len(fed_factories)
+        pos_vec = Vec3M(
+            x=round(ex_pos_m[0], 2),
+            y=round(ex_pos_m[1], 2),
+            z=round(ex_pos_m[2], 2),
+        )
+
+        for fid in sorted(fed_factories):
+            centroid = factory_centroids.get(fid, (0.0, 0.0, 0.0))
+            dist_m = round(math.dist(ex_pos_m, centroid), 1)
+            factory_extractors[fid].append(
+                FactoryExtractorDetail(
+                    actor_id=ext.actor_id,
+                    building_class=ext.short_class,
+                    building_name=bldg_name,
+                    resource_class=res_short,
+                    resource_name=res_name,
+                    purity=purity,
+                    clock_pct=clock_pct,
+                    live_efficiency=live_eff,
+                    health_status=ext_health,
+                    power_mw=power_mw,
+                    rate_per_min=rate_per_min,
+                    rate_inferred=rate_inferred,
+                    shared_factory_count=shared_count,
+                    distance_m=dist_m,
+                    pos_m=pos_vec,
+                )
+            )
+
+    for fid in factory_extractors:
+        factory_extractors[fid].sort(
+            key=lambda e: (e.resource_name.lower(), e.distance_m, e.actor_id)
+        )
+
+    return dict(factory_extractors)
+
+
 # ---------------------------------------------------------------------------
 # Public Entry Point
 # ---------------------------------------------------------------------------
@@ -1500,18 +1884,21 @@ def analyze_factories(
     overrides_map = overrides or {}
     station_overrides_map = _resolve_station_overrides(station_overrides)
 
-    # 1. Extract domain entities once
-    buildings = extract_factory_buildings(world, include_inventories=True)
-    belts = extract_belts(world)
-    lifts = extract_lifts(world)
-    pipes = extract_pipes(world)
-    pipe_networks = extract_pipe_networks(world)
-    fconns = extract_factory_connections(world)
-    pconns = extract_pipe_connections(world)
-    platforms = extract_train_platforms(world, include_inventories=True)
-    stations = extract_train_stations(world, platforms=platforms)
-    trains = extract_trains(world, include_inventories=False)
-    power_infos = extract_power_info(world)
+    # 1. Extract domain entities once (including intermediate conduit connectors/passthroughs)
+    domain = extract_factory_domain(world, include_inventories=True)
+    buildings = domain.buildings
+    belts = domain.belts
+    lifts = domain.lifts
+    pipes = domain.pipes
+    pipe_networks = domain.pipe_networks
+    connectors = domain.connectors
+    fconns = domain.factory_connections
+    pconns = domain.pipe_connections
+    platforms = domain.platforms
+    stations = domain.stations
+    trains = domain.trains
+    power_infos = domain.power_info
+    resource_nodes = domain.resource_nodes
 
     extracted = ExtractedWorldCache(
         buildings=buildings,
@@ -1532,6 +1919,9 @@ def analyze_factories(
         trains=trains,
         power_info_by_id={pi.component_id: pi for pi in power_infos},
         power_info_by_outer={pi.outer_path: pi for pi in power_infos if pi.outer_path},
+        connectors=connectors,
+        connectors_by_id={c.actor_id: c for c in connectors},
+        resource_nodes=resource_nodes,
     )
 
     # 2. Infer unpowered machines
@@ -2086,6 +2476,20 @@ def analyze_factories(
             visiting_trains=visiting,
         )
 
+    # 9b. Post-clustering extractor discovery (keeps 2D clustering cuts 100% intact)
+    factory_extractors = _discover_factory_extractors(
+        world,
+        extracted,
+        catalog,
+        valid_factory_keys,
+        key_to_members,
+        factory_centroids,
+        belt_item_map,
+        directed_out,
+        pipe_net_fluid_by_actor,
+        unpowered_ids,
+    )
+
     # 10. Build FactoryDetail, net boundary flows, polygons, and reverse lookup maps
     all_factory_details: list[FactoryDetail] = []
     machine_to_factory: dict[str, str] = {}
@@ -2417,6 +2821,7 @@ def analyze_factories(
             recipe_summary=recipe_summary,
             alerts=alerts,
             attached_stations=attached_terminals,
+            extractors=factory_extractors.get(fkey, []),
         )
         all_factory_details.append(detail)
 
@@ -2467,6 +2872,7 @@ def analyze_factories(
         station_override_active_ids=station_override_active_ids,
         station_terminals=station_terminals,
         platform_traced_items=platform_traced_items,
+        factory_extractors=factory_extractors,
     )
 
 

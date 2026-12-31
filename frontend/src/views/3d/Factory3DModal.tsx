@@ -22,6 +22,7 @@ import {
   RefreshCw,
   RotateCcw,
   Sparkles,
+  Tag,
   X,
 } from 'lucide-react';
 import {
@@ -644,6 +645,12 @@ export function Factory3DModal() {
   const closeFactory3D = useAppStore((s) => s.closeFactory3D);
   const colorMode3D = useAppStore((s) => s.colorMode3D);
   const setColorMode3D = useAppStore((s) => s.setColorMode3D);
+  const labelMode3D = useAppStore((s) => s.labelMode3D);
+  const setLabelMode3D = useAppStore((s) => s.setLabelMode3D);
+  const hoveredTrainId3D = useAppStore((s) => s.hoveredTrainId3D);
+  const setHoveredTrainId3D = useAppStore((s) => s.setHoveredTrainId3D);
+  const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
+  const setActiveView = useAppStore((s) => s.setActiveView);
   const floorRange3D = useAppStore((s) => s.floorRange3D);
   const setFloorRange3D = useAppStore((s) => s.setFloorRange3D);
   const highlightedItemClass = useAppStore((s) => s.highlightedItemClass);
@@ -927,6 +934,50 @@ export function Factory3DModal() {
         <div className="flex flex-wrap items-center gap-2">
           {inspectMode === '3d' && (
             <>
+              {/* Progressive-Disclosure Labels Mode Toggle */}
+              <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
+                <span className="flex items-center gap-1 px-1.5 text-[10px] text-slate-400">
+                  <Tag className="h-3 w-3 text-sky-400" />
+                  Labels:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setLabelMode3D('stations_rows')}
+                  className={`rounded px-2 py-1 transition ${
+                    labelMode3D === 'stations_rows'
+                      ? 'bg-sky-500/20 text-sky-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Show station signboards, bay callouts, and recipe bank summaries"
+                >
+                  Stations + Rows
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLabelMode3D('problems_only')}
+                  className={`rounded px-2 py-1 transition ${
+                    labelMode3D === 'problems_only'
+                      ? 'bg-rose-500/20 text-rose-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Show badges only on starving, back-pressured, or unpowered machines"
+                >
+                  Problems Only
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLabelMode3D('off')}
+                  className={`rounded px-2 py-1 transition ${
+                    labelMode3D === 'off'
+                      ? 'bg-slate-600/30 text-slate-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title="Hide 3D floating labels (keeps WebGL accents, bay arrows, and fill bars)"
+                >
+                  Off
+                </button>
+              </div>
+
               {/* Color Mode Toggle */}
               <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
                 <button
@@ -1178,11 +1229,22 @@ export function Factory3DModal() {
                       visibleLifts={visibleLifts}
                       visibleFloors={visibleFloors}
                       colorMode={colorMode3D}
+                      labelMode={labelMode3D}
+                      floorRange={floorRange3D}
+                      elevationBounds={elevationBounds}
                       showFlowAnimation={showFlowAnimation}
                       showFloorSlabs={showFloorSlabs3D}
                       highlightSets={highlightSets}
                       selectedEntity={selectedEntity3D}
                       onSelectEntity={setSelectedEntity3D}
+                      hoveredTrainId={hoveredTrainId3D}
+                      onHoverTrain={setHoveredTrainId3D}
+                      onSelectTrain={(trainId) => {
+                        setHoveredTrainId3D(null);
+                        setSelectedTrainId(trainId);
+                        closeFactory3D();
+                        setActiveView('trains');
+                      }}
                       cameraPreset={cameraPreset3D}
                       cameraPresetNonce={cameraPresetNonce}
                       onContextLost={() =>

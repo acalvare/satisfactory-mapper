@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -10,13 +10,18 @@ import {
   MiniMap,
   Position,
   ReactFlow,
+  applyNodeChanges,
   getBezierPath,
   type Edge,
   type EdgeProps,
   type EdgeTypes,
   type Node,
+  type NodeChange,
   type NodeProps,
   type NodeTypes,
+  type OnNodeDrag,
+  type OnNodesChange,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
@@ -29,6 +34,7 @@ import {
   MapPin,
   Pickaxe,
   RefreshCw,
+  RotateCcw,
   Search,
   TrainFront,
   X,
@@ -130,7 +136,7 @@ function MacroFactoryNode({ data }: NodeProps<MacroFlowNode>) {
 
   return (
     <div
-      className={`w-[258px] rounded-md border bg-[#0d1420] shadow-xl transition-opacity ${
+      className={`w-[258px] cursor-grab rounded-md border bg-[#0d1420] shadow-xl transition-opacity active:cursor-grabbing ${
         selected ? 'border-amber-400 ring-2 ring-amber-400/35' : kindAccent
       } ${dimmed ? 'opacity-20' : 'opacity-100'}`}
     >
@@ -486,6 +492,18 @@ export function MacroLogisticsView() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
 
+  const manualPositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+  const prevLayoutKeyRef = useRef<string>('');
+  const [hasManualPositions, setHasManualPositions] = useState(false);
+  const [nodesState, setNodesState] = useState<{ key: string; nodes: MacroFlowNode[] }>({
+    key: '',
+    nodes: [],
+  });
+  const [rfInstance, setRfInstance] = useState<ReactFlowInstance<
+    MacroFlowNode,
+    MacroFlowEdge
+  > | null>(null);
+
   useEffect(() => {
     const ctrl = new AbortController();
     setLoading(true);
@@ -584,6 +602,11 @@ export function MacroLogisticsView() {
     [],
   );
 
+  const basePositions = useMemo(
+    () => computeMacroPositions(graph?.nodes ?? [], graph?.edges ?? [], layoutMode),
+    [graph, layoutMode],
+  );
+
   const { flowNodes, flowEdges, stats } = useMemo(() => {
     const rawNodes = graph?.nodes ?? [];
     const rawEdges = graph?.edges ?? [];
@@ -633,10 +656,9 @@ export function MacroLogisticsView() {
     }
 
     const filterActive = hasEdgeFilters || q.length > 0;
-    const positions = computeMacroPositions(rawNodes, rawEdges, layoutMode);
 
     const nodesOut: MacroFlowNode[] = rawNodes.map((n) => {
-      const pos = positions.get(n.id) ?? { x: 0, y: 0 };
+      const pos = basePositions.get(n.id) ?? { x: 0, y: 0 };
       const fac = factoriesById.get(n.id);
       return {
         id: n.id,
@@ -704,11 +726,11 @@ export function MacroLogisticsView() {
     };
   }, [
     graph,
+    basePositions,
     macroSearchQuery,
     macroItemFilter,
     macroTransportFilter,
     macroShowBottlenecksOnly,
-    layoutMode,
     factoriesById,
     selectedNodeId,
     selectedEdgeId,
@@ -717,6 +739,75 @@ export function MacroLogisticsView() {
     openFactory3D,
     handleEdgeClick,
   ]);
+
+  const layoutKey = `${layoutMode}-${graph?.snapshot_id ?? 0}-${hideLegacy ? 'h' : 's'}`;
+
+  useEffect(() => {
+    const layoutChanged = prevLayoutKeyRef.current !== layoutKey;
+    if (layoutChanged) {
+      prevLayoutKeyRef.current = layoutKey;
+      manualPositionsRef.current.clear();
+      setHasManualPositions(false);
+    }
+
+    setNodesState((prev) => {
+      const prevById = layoutChanged
+        ? new Map<string, MacroFlowNode>()
+        : new Map(prev.nodes.map((pn) => [pn.id, pn]));
+      const mergedNodes = flowNodes.map((cn) => {
+        const existing = prevById.get(cn.id);
+        const manualPos = manualPositionsRef.current.get(cn.id);
+        return {
+          ...(existing ?? {}),
+          ...cn,
+          position: manualPos ?? cn.position,
+        };
+      });
+      return { key: layoutKey, nodes: mergedNodes };
+    });
+  }, [flowNodes, layoutKey]);
+
+  const handleNodesChange: OnNodesChange<MacroFlowNode> = useCallback(
+    (changes: NodeChange<MacroFlowNode>[]) => {
+      let moved = false;
+      for (const ch of changes) {
+        if (ch.type === 'position' && ch.position) {
+          manualPositionsRef.current.set(ch.id, { x: ch.position.x, y: ch.position.y });
+          moved = true;
+        }
+      }
+      if (moved) {
+        setHasManualPositions(true);
+      }
+      setNodesState((prev) => ({
+        ...prev,
+        nodes: applyNodeChanges(changes, prev.nodes),
+      }));
+    },
+    [],
+  );
+
+  const handleNodeDragStop: OnNodeDrag<MacroFlowNode> = useCallback((_, node) => {
+    manualPositionsRef.current.set(node.id, { x: node.position.x, y: node.position.y });
+    setHasManualPositions(true);
+  }, []);
+
+  const handleResetLayout = useCallback(() => {
+    manualPositionsRef.current.clear();
+    setHasManualPositions(false);
+    setNodesState((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => ({
+        ...n,
+        position: basePositions.get(n.id) ?? n.position,
+      })),
+    }));
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        rfInstance?.fitView({ padding: 0.18, duration: 250 });
+      });
+    });
+  }, [basePositions, rfInstance]);
 
   const selectedNode = useMemo(() => {
     if (!selectedNodeId || !graph) return null;
@@ -885,6 +976,20 @@ export function MacroLogisticsView() {
 
           <button
             type="button"
+            onClick={handleResetLayout}
+            className={`inline-flex items-center gap-1 rounded border px-2 py-1 font-mono text-[11px] transition ${
+              hasManualPositions
+                ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+                : 'border-[#1e2a3d] bg-[#0e141f] text-slate-300 hover:border-sky-500/50 hover:text-sky-200'
+            }`}
+            title="Clear dragged positions and re-center graph"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Reset Layout
+          </button>
+
+          <button
+            type="button"
             onClick={() => setReloadNonce((n) => n + 1)}
             className="rounded border border-[#1e2a3d] bg-[#0e141f] p-1.5 text-slate-400 hover:border-slate-600 hover:text-slate-200"
             title="Refresh macro graph"
@@ -970,42 +1075,49 @@ export function MacroLogisticsView() {
           </div>
         ) : (
           <div className="relative min-w-0 flex-1">
-            <ReactFlow
-              key={`${layoutMode}-${graph?.snapshot_id ?? 0}-${hideLegacy ? 'h' : 's'}`}
-              nodes={flowNodes}
-              edges={flowEdges}
-              nodeTypes={nodeTypes}
-              edgeTypes={edgeTypes}
-              onNodeClick={(_, node) => {
-                setSelectedEdgeId(null);
-                setSelectedNodeId((prev) => (prev === node.id ? null : node.id));
-              }}
-              onEdgeClick={(_, edge) => {
-                const payload = edge.data?.edge;
-                if (payload) handleEdgeClick(payload);
-              }}
-              onPaneClick={() => {
-                setSelectedNodeId(null);
-                setSelectedEdgeId(null);
-              }}
-              fitView
-              fitViewOptions={{ padding: 0.18 }}
-              minZoom={0.18}
-              maxZoom={2.2}
-              proOptions={{ hideAttribution: true }}
-              colorMode="dark"
-            >
-              <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="#1d2b42" />
-              <Controls className="!border-[#1e2a3d] !bg-[#0e141f] !text-slate-200" />
-              <MiniMap
-                className="!border-[#1e2a3d] !bg-[#0b1019]"
-                maskColor="rgba(7, 11, 17, 0.72)"
-                nodeColor={(n) => {
-                  const d = n.data as MacroNodeData | undefined;
-                  return getHealthStyle(d?.node.health_status).hex;
+            {nodesState.nodes.length > 0 && (
+              <ReactFlow
+                key={nodesState.key}
+                nodes={nodesState.nodes}
+                edges={flowEdges}
+                nodeTypes={nodeTypes}
+                edgeTypes={edgeTypes}
+                onInit={setRfInstance}
+                onNodesChange={handleNodesChange}
+                onNodeDragStop={handleNodeDragStop}
+                onNodeClick={(_, node) => {
+                  setSelectedEdgeId(null);
+                  setSelectedNodeId((prev) => (prev === node.id ? null : node.id));
                 }}
-              />
-            </ReactFlow>
+                onEdgeClick={(_, edge) => {
+                  const payload = edge.data?.edge;
+                  if (payload) handleEdgeClick(payload);
+                }}
+                onPaneClick={() => {
+                  setSelectedNodeId(null);
+                  setSelectedEdgeId(null);
+                }}
+                nodesDraggable
+                nodesConnectable={false}
+                fitView
+                fitViewOptions={{ padding: 0.18 }}
+                minZoom={0.18}
+                maxZoom={2.2}
+                proOptions={{ hideAttribution: true }}
+                colorMode="dark"
+              >
+                <Background variant={BackgroundVariant.Dots} gap={24} size={1} color="#1d2b42" />
+                <Controls className="!border-[#1e2a3d] !bg-[#0e141f] !text-slate-200" />
+                <MiniMap
+                  className="!border-[#1e2a3d] !bg-[#0b1019]"
+                  maskColor="rgba(7, 11, 17, 0.72)"
+                  nodeColor={(n) => {
+                    const d = n.data as MacroNodeData | undefined;
+                    return getHealthStyle(d?.node.health_status).hex;
+                  }}
+                />
+              </ReactFlow>
+            )}
 
             {/* Bottom-Left Utilization Legend */}
             <div className="cad-panel pointer-events-none absolute bottom-4 left-4 z-10 rounded-lg px-3 py-2 font-mono text-[10px] shadow-xl">

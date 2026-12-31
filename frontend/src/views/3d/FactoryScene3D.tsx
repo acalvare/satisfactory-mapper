@@ -9,9 +9,11 @@ import {
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
 import { Grid, Html, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
+import type { components } from '../../types/api';
 import type {
   CameraPreset3D,
   ColorMode3D,
+  LabelMode3D,
   Selected3DEntity,
 } from '../../store/slices/view3dSlice';
 import {
@@ -23,6 +25,7 @@ import {
   type BuildingInstance3D,
   type CubicHermitePathCurve,
   type FactoryLayout3D,
+  type FloorElevationBounds,
   type FloorLevel3D,
   type FlowPulseState,
   type ItemPathHighlightSets,
@@ -36,6 +39,84 @@ import {
   type ArchetypeKey,
 } from './buildingGeometries';
 
+// Overlay types aligned with generated OpenAPI schemas in src/types/api.ts.
+export type MachinePortIO3D = components['schemas']['MachinePortIO3D'];
+
+export type BuildingInstance3DWithOverlays = BuildingInstance3D;
+
+export interface StationVisitingTrain3D {
+  train_id: string;
+  train_name: string;
+  is_docked?: boolean;
+  consist_slots?:
+    | Array<string | number | { vehicle_kind?: string; slot_index?: number }>
+    | number;
+}
+
+export interface StationBayOverlay3D {
+  platform_id: string;
+  bay_index: number;
+  kind: 'freight' | 'fluid' | string;
+  mode: 'LOAD' | 'UNLOAD' | string;
+  item_class?: string | null;
+  item_name?: string | null;
+  item_color?: string | null;
+  fill_pct?: number | null;
+  live_rate_per_min?: number | null;
+  max_rate_per_min?: number | null;
+  pos_m: [number, number, number];
+  quat: [number, number, number, number];
+  connected_spline_ids?: string[];
+}
+
+export interface StationOverlay3D {
+  station_id: string;
+  raw_name: string;
+  concise_label: string;
+  physical_direction: 'IN' | 'OUT' | 'MIXED' | string;
+  direction_mismatch?: boolean;
+  pos_m: [number, number, number];
+  quat: [number, number, number, number];
+  total_live_rate_per_min: number;
+  docked_train_id?: string | null;
+  visiting_trains?: StationVisitingTrain3D[];
+  bays?: StationBayOverlay3D[];
+}
+
+export interface RecipeBank3D {
+  bank_id: string;
+  floor_index: number;
+  building_name: string;
+  recipe_name: string;
+  machine_count: number;
+  avg_efficiency: number;
+  health_status: string;
+  pos_m: [number, number, number];
+  input_summary?: string | null;
+  output_summary?: string | null;
+  output_item_class?: string | null;
+  output_item_color?: string | null;
+}
+
+export interface BoundaryCap3D {
+  cap_id: string;
+  pos_m: [number, number, number];
+  direction: [number, number, number];
+  flow_role: 'source' | 'sink';
+  kind: 'belt' | 'pipe';
+  item_class?: string | null;
+  item_name?: string | null;
+  item_color?: string | null;
+  label: string;
+  detail?: string | null;
+}
+
+type FactoryLayout3DWithOverlays = FactoryLayout3D & {
+  stations_3d?: StationOverlay3D[];
+  recipe_banks?: RecipeBank3D[];
+  boundary_caps?: BoundaryCap3D[];
+};
+
 export interface FactoryScene3DProps {
   layout: FactoryLayout3D;
   visibleBuildings: BuildingInstance3D[];
@@ -43,14 +124,40 @@ export interface FactoryScene3DProps {
   visibleLifts: LiftFlow3D[];
   visibleFloors: FloorLevel3D[];
   colorMode: ColorMode3D;
+  labelMode?: LabelMode3D;
+  floorRange?: [number, number] | null;
+  elevationBounds?: FloorElevationBounds | null;
   showFlowAnimation: boolean;
   showFloorSlabs: boolean;
   highlightSets: ItemPathHighlightSets | null;
   selectedEntity: Selected3DEntity | null;
   onSelectEntity: (entity: Selected3DEntity | null) => void;
+  hoveredTrainId?: string | null;
+  onHoverTrain?: (trainId: string | null) => void;
+  onSelectTrain?: (trainId: string) => void;
   cameraPreset: CameraPreset3D;
   cameraPresetNonce: number;
   onContextLost?: () => void;
+}
+
+const EMPTY_STRING_SET = new Set<string>();
+
+function safeQuat(q?: [number, number, number, number] | null): THREE.Quaternion {
+  if (!q || q.length < 4) return new THREE.Quaternion();
+  const quat = new THREE.Quaternion(
+    Number.isFinite(q[0]) ? q[0] : 0,
+    Number.isFinite(q[1]) ? q[1] : 0,
+    Number.isFinite(q[2]) ? q[2] : 0,
+    Number.isFinite(q[3]) ? q[3] : 1,
+  );
+  return quat.lengthSq() < 0.0001 ? new THREE.Quaternion() : quat.normalize();
+}
+
+function formatCompactRate(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '0';
+  if (Math.abs(value) >= 100) return Math.round(value).toString();
+  if (Math.abs(value) >= 10) return value.toFixed(1).replace(/\.0$/, '');
+  return value.toFixed(1).replace(/\.0$/, '');
 }
 
 interface SceneBoundsInfo {
@@ -89,6 +196,7 @@ function InstancedBuildingGroup({
   dimmed,
   selectedActorId,
   onSelect,
+  onHoverActor,
 }: {
   archetype: ArchetypeKey;
   buildings: BuildingInstance3D[];
@@ -96,6 +204,7 @@ function InstancedBuildingGroup({
   dimmed: boolean;
   selectedActorId: string | null;
   onSelect: (actorId: string) => void;
+  onHoverActor?: (actorId: string | null) => void;
 }) {
   const meshRef = useRef<THREE.InstancedMesh | null>(null);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
@@ -178,14 +287,16 @@ function InstancedBuildingGroup({
 
   const handlePointerOver = (evt: ThreeEvent<PointerEvent>) => {
     evt.stopPropagation();
-    if (evt.instanceId !== undefined) {
+    if (evt.instanceId !== undefined && buildings[evt.instanceId]) {
       setHoveredIdx(evt.instanceId);
+      onHoverActor?.(buildings[evt.instanceId].actor_id);
       document.body.style.cursor = 'pointer';
     }
   };
 
   const handlePointerOut = () => {
     setHoveredIdx(null);
+    onHoverActor?.(null);
     document.body.style.cursor = 'auto';
   };
 
@@ -317,6 +428,7 @@ interface PreparedSpline {
   flowState: FlowPulseState;
   dimmed: boolean;
   selected: boolean;
+  trainHighlighted: boolean;
 }
 
 function SplineTubeItem({
@@ -326,14 +438,15 @@ function SplineTubeItem({
   prepared: PreparedSpline;
   onSelect: (actorId: string) => void;
 }) {
-  const { spline, curve, dimmed, selected } = prepared;
+  const { spline, curve, dimmed, selected, trainHighlighted } = prepared;
   const radius = spline.kind === 'pipe' ? 0.38 : 0.52;
+  const effectiveRadius = trainHighlighted ? radius * 1.28 : radius;
   const tubularSegments = Math.max(10, Math.min(48, Math.round(prepared.length * 1.4)));
   const radialSegments = spline.kind === 'pipe' ? 10 : 6;
 
   const geometry = useMemo(
-    () => new THREE.TubeGeometry(curve, tubularSegments, radius, radialSegments, false),
-    [curve, tubularSegments, radius, radialSegments],
+    () => new THREE.TubeGeometry(curve, tubularSegments, effectiveRadius, radialSegments, false),
+    [curve, tubularSegments, effectiveRadius, radialSegments],
   );
 
   useEffect(() => {
@@ -344,9 +457,10 @@ function SplineTubeItem({
 
   const color = useMemo(() => {
     if (selected) return '#38bdf8';
+    if (trainHighlighted) return spline.traced_color || '#38bdf8';
     if (dimmed) return '#1e293b';
     return spline.traced_color || '#64748b';
-  }, [selected, dimmed, spline.traced_color]);
+  }, [selected, trainHighlighted, dimmed, spline.traced_color]);
 
   return (
     <mesh
@@ -365,12 +479,12 @@ function SplineTubeItem({
     >
       <meshStandardMaterial
         color={color}
-        emissive={selected ? '#0ea5e9' : dimmed ? '#000000' : color}
-        emissiveIntensity={selected ? 0.45 : dimmed ? 0 : 0.16}
+        emissive={selected ? '#0ea5e9' : trainHighlighted ? color : dimmed ? '#000000' : color}
+        emissiveIntensity={selected ? 0.45 : trainHighlighted ? 0.58 : dimmed ? 0 : 0.16}
         roughness={0.4}
         metalness={0.35}
         transparent={dimmed}
-        opacity={dimmed ? 0.15 : 0.88}
+        opacity={dimmed ? 0.15 : 0.9}
         depthWrite={!dimmed}
       />
     </mesh>
@@ -770,6 +884,1027 @@ function CameraController({
   );
 }
 
+function OutputItemAccentCaps({
+  buildings,
+  highlightSets,
+}: {
+  buildings: BuildingInstance3DWithOverlays[];
+  highlightSets: ItemPathHighlightSets | null;
+}) {
+  const meshRef = useRef<THREE.InstancedMesh | null>(null);
+
+  const accented = useMemo(() => {
+    return buildings.filter((b) => {
+      const hex = b.output_item_color;
+      return typeof hex === 'string' && hex.trim().length > 0;
+    });
+  }, [buildings]);
+
+  const geometry = useMemo(() => new THREE.BoxGeometry(1, 1, 1), []);
+
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+    };
+  }, [geometry]);
+
+  useLayoutEffect(() => {
+    const mesh = meshRef.current;
+    if (!mesh || accented.length === 0) return;
+
+    const dummy = new THREE.Object3D();
+    const color = new THREE.Color();
+    const dimColor = new THREE.Color('#1a2538');
+
+    for (let i = 0; i < accented.length; i += 1) {
+      const b = accented[i];
+      const sx = Math.max(1.0, b.size_m[0] || 4);
+      const sy = Math.max(1.0, b.size_m[1] || 4);
+      const sz = Math.max(1.0, b.size_m[2] || 4);
+      const capW = Math.min(Math.max(1.4, sx * 0.54), 5.2);
+      const capD = Math.min(Math.max(1.4, sz * 0.54), 5.2);
+      const capH = Math.min(Math.max(0.28, sy * 0.045), 0.52);
+
+      dummy.position.set(
+        b.pos_m[0],
+        b.pos_m[1] + sy * 0.96 + capH * 0.5 + 0.08,
+        b.pos_m[2],
+      );
+      dummy.quaternion.copy(safeQuat(b.quat));
+      dummy.scale.set(capW, capH, capD);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+
+      const isDimmed =
+        highlightSets !== null && !highlightSets.buildingIds.has(b.actor_id);
+      color.set(b.output_item_color || '#38bdf8');
+      if (isDimmed) {
+        color.lerp(dimColor, 0.78);
+      }
+      mesh.setColorAt(i, color);
+    }
+
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) {
+      mesh.instanceColor.needsUpdate = true;
+    }
+    mesh.computeBoundingSphere();
+  }, [accented, highlightSets]);
+
+  if (accented.length === 0) return null;
+
+  return (
+    <instancedMesh
+      key={`output-accent-caps-${accented.length}`}
+      ref={meshRef}
+      args={[geometry, undefined, accented.length]}
+    >
+      <meshStandardMaterial
+        color="#ffffff"
+        roughness={0.28}
+        metalness={0.14}
+        toneMapped={false}
+      />
+    </instancedMesh>
+  );
+}
+
+function resolveConsistKinds(
+  train: StationVisitingTrain3D | null | undefined,
+  bayCount: number,
+): Array<'locomotive' | 'wagon'> {
+  const slots = train?.consist_slots;
+  if (Array.isArray(slots) && slots.length > 0) {
+    return slots.map((entry, idx) => {
+      if (typeof entry === 'string') {
+        return entry.toLowerCase().includes('loco') ? 'locomotive' : 'wagon';
+      }
+      if (typeof entry === 'object' && entry !== null) {
+        const kind = (entry.vehicle_kind || '').toLowerCase();
+        if (kind.includes('loco')) return 'locomotive';
+        return 'wagon';
+      }
+      return idx === 0 ? 'locomotive' : 'wagon';
+    });
+  }
+  if (typeof slots === 'number' && slots > 0) {
+    const count = Math.min(12, Math.max(1, Math.round(slots)));
+    return Array.from({ length: count }, (_, idx) =>
+      idx === 0 ? 'locomotive' : 'wagon',
+    );
+  }
+  const wagonCount = Math.max(1, Math.min(8, bayCount));
+  return ['locomotive', ...Array.from({ length: wagonCount }, () => 'wagon' as const)];
+}
+
+function StationGhostConsist({
+  station,
+  train,
+  emphasized,
+}: {
+  station: StationOverlay3D;
+  train: StationVisitingTrain3D | null;
+  emphasized: boolean;
+}) {
+  const stationQuat = useMemo(() => safeQuat(station.quat), [station.quat]);
+  const sortedBays = useMemo(
+    () => [...(station.bays ?? [])].sort((a, b) => a.bay_index - b.bay_index),
+    [station.bays],
+  );
+
+  const carTransforms = useMemo(() => {
+    const kinds = resolveConsistKinds(train, sortedBays.length);
+    const stationPos = new THREE.Vector3(...station.pos_m);
+
+    // Derive step vector from station head toward Bay 1 (16m per platform)
+    let stepVec: THREE.Vector3;
+    if (sortedBays.length > 0) {
+      const bay0Pos = new THREE.Vector3(...sortedBays[0].pos_m);
+      const diff = bay0Pos.clone().sub(stationPos);
+      if (diff.lengthSq() > 1) {
+        stepVec = diff.normalize().multiplyScalar(16);
+      } else {
+        stepVec = new THREE.Vector3(16, 0, 0).applyQuaternion(stationQuat);
+      }
+    } else {
+      stepVec = new THREE.Vector3(16, 0, 0).applyQuaternion(stationQuat);
+    }
+
+    const railLocalOffset = new THREE.Vector3(0, 7.1, 8.16);
+    const results: Array<{
+      key: string;
+      kind: 'locomotive' | 'wagon';
+      position: [number, number, number];
+      quaternion: THREE.Quaternion;
+    }> = [];
+
+    for (let idx = 0; idx < kinds.length; idx += 1) {
+      const kind = kinds[idx];
+      let basePos: THREE.Vector3;
+      let q: THREE.Quaternion;
+
+      if (idx === 0) {
+        basePos = stationPos.clone();
+        q = stationQuat.clone();
+      } else {
+        const matchedBay =
+          sortedBays.find((b) => b.bay_index === idx) ?? sortedBays[idx - 1];
+        if (matchedBay) {
+          basePos = new THREE.Vector3(...matchedBay.pos_m);
+          q = safeQuat(matchedBay.quat);
+        } else {
+          basePos = stationPos.clone().addScaledVector(stepVec, idx);
+          q = stationQuat.clone();
+        }
+      }
+
+      const worldOffset = railLocalOffset.clone().applyQuaternion(q);
+      basePos.add(worldOffset);
+
+      results.push({
+        key: `${station.station_id}-ghost-${idx}`,
+        kind,
+        position: [basePos.x, basePos.y, basePos.z],
+        quaternion: q,
+      });
+    }
+
+    return results;
+  }, [station.station_id, station.pos_m, stationQuat, sortedBays, train]);
+
+  const locoEdges = useMemo(() => {
+    const b = new THREE.BoxGeometry(14.4, 4.6, 4.8);
+    const e = new THREE.EdgesGeometry(b);
+    b.dispose();
+    return e;
+  }, []);
+
+  const wagonEdges = useMemo(() => {
+    const b = new THREE.BoxGeometry(14.2, 4.1, 4.5);
+    const e = new THREE.EdgesGeometry(b);
+    b.dispose();
+    return e;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      locoEdges.dispose();
+      wagonEdges.dispose();
+    };
+  }, [locoEdges, wagonEdges]);
+
+  const bodyColor = emphasized ? '#38bdf8' : '#7dd3fc';
+  const accentColor = emphasized ? '#f59e0b' : '#38bdf8';
+  const opacity = emphasized ? 0.36 : 0.20;
+  const edgeOpacity = emphasized ? 0.85 : 0.45;
+
+  return (
+    <group>
+      {carTransforms.map((car) => (
+        <group
+          key={car.key}
+          position={car.position}
+          quaternion={car.quaternion}
+        >
+          {car.kind === 'locomotive' ? (
+            <>
+              <mesh>
+                <boxGeometry args={[14.4, 4.6, 4.8]} />
+                <meshStandardMaterial
+                  color={accentColor}
+                  emissive={accentColor}
+                  emissiveIntensity={emphasized ? 0.55 : 0.3}
+                  transparent
+                  opacity={opacity}
+                  depthWrite={false}
+                />
+              </mesh>
+              <mesh position={[-5.2, 1.4, 0]}>
+                <boxGeometry args={[3.4, 2.0, 4.2]} />
+                <meshStandardMaterial
+                  color="#f8fafc"
+                  emissive={bodyColor}
+                  emissiveIntensity={0.45}
+                  transparent
+                  opacity={opacity + 0.1}
+                  depthWrite={false}
+                />
+              </mesh>
+              <lineSegments geometry={locoEdges}>
+                <lineBasicMaterial
+                  color={accentColor}
+                  transparent
+                  opacity={edgeOpacity}
+                />
+              </lineSegments>
+            </>
+          ) : (
+            <>
+              <mesh>
+                <boxGeometry args={[14.2, 4.1, 4.5]} />
+                <meshStandardMaterial
+                  color={bodyColor}
+                  emissive={bodyColor}
+                  emissiveIntensity={emphasized ? 0.48 : 0.22}
+                  transparent
+                  opacity={opacity}
+                  depthWrite={false}
+                />
+              </mesh>
+              <lineSegments geometry={wagonEdges}>
+                <lineBasicMaterial
+                  color={bodyColor}
+                  transparent
+                  opacity={edgeOpacity}
+                />
+              </lineSegments>
+            </>
+          )}
+        </group>
+      ))}
+    </group>
+  );
+}
+
+function StationBayVisual({
+  bay,
+  labelMode,
+  highlighted,
+}: {
+  bay: StationBayOverlay3D;
+  labelMode: LabelMode3D;
+  highlighted: boolean;
+}) {
+  const quat = useMemo(() => safeQuat(bay.quat), [bay.quat]);
+  const isUnload = bay.mode.toUpperCase() === 'UNLOAD';
+  const modeColor = isUnload ? '#38bdf8' : '#10b981';
+  const fillPct = Math.max(0, Math.min(100, Number(bay.fill_pct ?? 0)));
+  const fillFrac = fillPct / 100;
+  const barColor =
+    fillPct >= 97
+      ? '#f59e0b'
+      : bay.item_color || modeColor;
+  const barMaxWidth = 11.4;
+  const filledWidth = Math.max(0.18, barMaxWidth * fillFrac);
+
+  const highlightRingGeo = useMemo(() => {
+    const plane = new THREE.BoxGeometry(16.6, 0.8, 34.6);
+    const edges = new THREE.EdgesGeometry(plane);
+    plane.dispose();
+    return edges;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      highlightRingGeo.dispose();
+    };
+  }, [highlightRingGeo]);
+
+  // Arrow points into factory (-Z) for UNLOAD, toward track (+Z) for LOAD
+  const arrowRotX = isUnload ? -Math.PI * 0.5 : Math.PI * 0.5;
+  const coneZ = isUnload ? -4.2 : 4.2;
+  const shaftZ = isUnload ? 0.6 : -0.6;
+
+  return (
+    <group position={bay.pos_m} quaternion={quat}>
+      {/* Pure WebGL 3D directional arrow/chevron above platform gantry */}
+      <group position={[0, 21.4, -0.5]}>
+        <mesh position={[0, 0, shaftZ]}>
+          <boxGeometry args={[2.0, 0.65, 5.4]} />
+          <meshStandardMaterial
+            color={modeColor}
+            emissive={modeColor}
+            emissiveIntensity={highlighted ? 0.95 : 0.5}
+            roughness={0.25}
+            toneMapped={false}
+          />
+        </mesh>
+        <mesh position={[0, 0, coneZ]} rotation={[arrowRotX, 0, 0]}>
+          <coneGeometry args={[2.6, 4.4, 4]} />
+          <meshStandardMaterial
+            color={modeColor}
+            emissive={modeColor}
+            emissiveIntensity={highlighted ? 1.0 : 0.55}
+            roughness={0.25}
+            toneMapped={false}
+          />
+        </mesh>
+      </group>
+
+      {/* Pure WebGL 3D live buffer fill bar (0..100%) atop rear buffer wing */}
+      <group position={[0, 20.8, -11.4]}>
+        <mesh>
+          <boxGeometry args={[barMaxWidth + 0.8, 1.15, 1.9]} />
+          <meshStandardMaterial
+            color="#0c1320"
+            roughness={0.7}
+            metalness={0.2}
+          />
+        </mesh>
+        {fillPct > 0.2 && (
+          <mesh
+            position={[-barMaxWidth * 0.5 + filledWidth * 0.5, 0.16, 0]}
+          >
+            <boxGeometry args={[filledWidth, 0.98, 1.48]} />
+            <meshStandardMaterial
+              color={barColor}
+              emissive={barColor}
+              emissiveIntensity={highlighted ? 0.72 : 0.42}
+              roughness={0.25}
+              toneMapped={false}
+            />
+          </mesh>
+        )}
+      </group>
+
+      {/* Hovered visiting-train bay highlight frame */}
+      {highlighted && (
+        <lineSegments position={[0, 2.0, 0]} geometry={highlightRingGeo}>
+          <lineBasicMaterial color="#38bdf8" />
+        </lineSegments>
+      )}
+
+      {/* Compact floating bay item + throughput callout in stations_rows mode */}
+      {labelMode === 'stations_rows' && (
+        <Html
+          position={[0, 24.6, -9.8]}
+          distanceFactor={92}
+          center
+          style={{ pointerEvents: 'none' }}
+        >
+          <div
+            className={`whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[10px] shadow-lg backdrop-blur-sm ${
+              highlighted
+                ? 'border-sky-400 bg-[#071324]/95 text-sky-100'
+                : 'border-[#253650] bg-[#080d16]/88 text-slate-200'
+            }`}
+          >
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`rounded px-1 text-[9px] font-semibold ${
+                  isUnload
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : 'bg-emerald-500/20 text-emerald-300'
+                }`}
+              >
+                B{bay.bay_index} {isUnload ? 'UNLOAD' : 'LOAD'}
+              </span>
+              {bay.item_color && (
+                <span
+                  className="inline-block h-2 w-2 shrink-0 rounded-full"
+                  style={{ backgroundColor: bay.item_color }}
+                />
+              )}
+              <span className="max-w-[110px] truncate font-medium text-slate-100">
+                {bay.item_name || 'Empty'}
+              </span>
+            </div>
+            <div className="mt-0.5 flex items-center justify-between gap-2 text-[9px] text-slate-400">
+              <span>
+                {formatCompactRate(bay.live_rate_per_min)}
+                {bay.kind === 'fluid' ? ' m3/m' : '/m'}
+              </span>
+              <span className={fillPct >= 95 ? 'text-amber-300' : 'text-slate-300'}>
+                {Math.round(fillPct)}% buf
+              </span>
+            </div>
+          </div>
+        </Html>
+      )}
+    </group>
+  );
+}
+
+function StationsOverlayLayer({
+  stations,
+  labelMode,
+  elevationBounds,
+  hoveredTrainId,
+  highlightedBayIds,
+  onHoverTrain,
+  onSelectTrain,
+}: {
+  stations: StationOverlay3D[];
+  labelMode: LabelMode3D;
+  elevationBounds: FloorElevationBounds | null;
+  hoveredTrainId: string | null;
+  highlightedBayIds: Set<string>;
+  onHoverTrain?: (trainId: string | null) => void;
+  onSelectTrain?: (trainId: string) => void;
+}) {
+  const visibleStations = useMemo(() => {
+    if (!elevationBounds) return stations;
+    return stations.filter((st) => {
+      const y = st.pos_m[1];
+      if (y >= elevationBounds.minY - 2 && y <= elevationBounds.maxY + 20) {
+        return true;
+      }
+      return (st.bays ?? []).some(
+        (b) =>
+          b.pos_m[1] >= elevationBounds.minY - 2 &&
+          b.pos_m[1] <= elevationBounds.maxY + 20,
+      );
+    });
+  }, [stations, elevationBounds]);
+
+  if (visibleStations.length === 0) return null;
+
+  return (
+    <group>
+      {visibleStations.map((station) => {
+        const visiting = station.visiting_trains ?? [];
+        const hoveredVisitingTrain = hoveredTrainId
+          ? visiting.find((t) => t.train_id === hoveredTrainId) ?? null
+          : null;
+        const dockedVisitingTrain = station.docked_train_id
+          ? visiting.find((t) => t.train_id === station.docked_train_id) ??
+            visiting.find((t) => t.is_docked) ??
+            null
+          : visiting.find((t) => t.is_docked) ?? null;
+        const showGhost = Boolean(hoveredVisitingTrain) || Boolean(station.docked_train_id) || Boolean(dockedVisitingTrain);
+        const dirUpper = (station.physical_direction || 'IDLE').toUpperCase();
+        const dirBadgeClass =
+          dirUpper === 'IN' || dirUpper === 'UNLOAD'
+            ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
+            : dirUpper === 'OUT' || dirUpper === 'LOAD'
+              ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+              : dirUpper === 'MIXED'
+                ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
+                : 'border-slate-500/50 bg-slate-700/30 text-slate-300';
+
+        return (
+          <group key={station.station_id}>
+            {/* Ghost consist when hovered train visits OR a train is docked */}
+            {showGhost && (
+              <StationGhostConsist
+                station={station}
+                train={hoveredVisitingTrain ?? dockedVisitingTrain}
+                emphasized={Boolean(hoveredVisitingTrain)}
+              />
+            )}
+
+            {/* Per-bay 3D directional arrows, live fill bars, and optional bay callouts */}
+            {(station.bays ?? []).map((bay) => (
+              <StationBayVisual
+                key={bay.platform_id}
+                bay={bay}
+                labelMode={labelMode}
+                highlighted={highlightedBayIds.has(bay.platform_id)}
+              />
+            ))}
+
+            {/* Floating station gantry signboard (visible when labelMode !== 'off') */}
+            {labelMode !== 'off' && (
+              <Html
+                position={[
+                  station.pos_m[0],
+                  station.pos_m[1] + 23.0,
+                  station.pos_m[2],
+                ]}
+                distanceFactor={98}
+                center
+              >
+                <div
+                  className={`min-w-[168px] max-w-[260px] rounded-md border px-2.5 py-1.5 font-mono text-[10px] shadow-xl backdrop-blur-md transition ${
+                    hoveredVisitingTrain
+                      ? 'border-sky-400 bg-[#071324]/95'
+                      : 'border-[#2a3d5a] bg-[#080d16]/92'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span
+                        className={`shrink-0 rounded border px-1 py-0.5 text-[9px] font-bold leading-none ${dirBadgeClass}`}
+                      >
+                        {dirUpper}
+                      </span>
+                      {station.direction_mismatch && (
+                        <span
+                          className="shrink-0 rounded border border-amber-400/60 bg-amber-500/20 px-1 py-0.5 text-[9px] font-bold leading-none text-amber-200"
+                          title="Station name direction disagrees with physical bay load/unload mode"
+                        >
+                          !
+                        </span>
+                      )}
+                      <span
+                        className="truncate text-[11px] font-semibold text-slate-100"
+                        title={station.raw_name}
+                      >
+                        {station.concise_label || station.raw_name}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-[10px] font-semibold text-emerald-300">
+                      {formatCompactRate(station.total_live_rate_per_min)}/m
+                    </span>
+                  </div>
+
+                  {visiting.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1">
+                      {visiting.map((vt) => {
+                        const isHovered = hoveredTrainId === vt.train_id;
+                        const isDocked =
+                          Boolean(vt.is_docked) ||
+                          station.docked_train_id === vt.train_id;
+                        return (
+                          <button
+                            key={vt.train_id}
+                            type="button"
+                            onMouseEnter={() => onHoverTrain?.(vt.train_id)}
+                            onMouseLeave={() => onHoverTrain?.(null)}
+                            onClick={(evt) => {
+                              evt.stopPropagation();
+                              onSelectTrain?.(vt.train_id);
+                            }}
+                            className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] transition ${
+                              isHovered
+                                ? 'border-sky-300 bg-sky-500/30 text-white'
+                                : 'border-[#253650] bg-[#0e1726] text-slate-200 hover:border-sky-400/70 hover:text-sky-100'
+                            }`}
+                            title={`Inspect train ${vt.train_name} in Trains view`}
+                          >
+                            {isDocked && (
+                              <span
+                                className="inline-block h-1.5 w-1.5 rounded-full bg-emerald-400"
+                                title="Docked at save"
+                              />
+                            )}
+                            <span className="max-w-[110px] truncate">
+                              {vt.train_name}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </Html>
+            )}
+          </group>
+        );
+      })}
+    </group>
+  );
+}
+
+function RecipeBanksLayer({
+  banks,
+  floors,
+  floorRange,
+}: {
+  banks: RecipeBank3D[];
+  floors: FloorLevel3D[];
+  floorRange: [number, number] | null;
+}) {
+  const floorZByIndex = useMemo(() => {
+    const map = new Map<number, number>();
+    for (const fl of floors) {
+      map.set(fl.level_index, fl.z_m);
+    }
+    return map;
+  }, [floors]);
+
+  const visibleBanks = useMemo(() => {
+    if (!floorRange) return banks;
+    return banks.filter(
+      (b) => b.floor_index >= floorRange[0] && b.floor_index <= floorRange[1],
+    );
+  }, [banks, floorRange]);
+
+  if (visibleBanks.length === 0) return null;
+
+  return (
+    <group>
+      {visibleBanks.map((bank) => {
+        const floorZ = floorZByIndex.get(bank.floor_index);
+        const yLift =
+          floorZ !== undefined && bank.pos_m[1] - floorZ < 4.5 ? 10.5 : 4.2;
+        const eff = Math.round(bank.avg_efficiency ?? 0);
+        const healthHex = getHealth3DHex(bank.health_status);
+        const ioLine =
+          bank.input_summary && bank.output_summary
+            ? `${bank.input_summary} -> ${bank.output_summary}`
+            : bank.output_summary || bank.input_summary || null;
+
+        return (
+          <Html
+            key={bank.bank_id}
+            position={[bank.pos_m[0], bank.pos_m[1] + yLift, bank.pos_m[2]]}
+            distanceFactor={96}
+            center
+            style={{ pointerEvents: 'none' }}
+          >
+            <div className="whitespace-nowrap rounded border border-[#243652] bg-[#080d16]/90 px-2 py-1 font-mono text-[10px] shadow-lg backdrop-blur-sm">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-sm"
+                  style={{
+                    backgroundColor: bank.output_item_color || healthHex,
+                  }}
+                />
+                <span className="font-semibold text-slate-100">
+                  {bank.machine_count}x {bank.building_name}: {bank.recipe_name}
+                </span>
+                <span
+                  className="ml-1 rounded px-1 py-0.5 text-[9px] font-semibold"
+                  style={{
+                    color: healthHex,
+                    backgroundColor: `${healthHex}22`,
+                  }}
+                >
+                  {eff}%
+                </span>
+              </div>
+              {ioLine && (
+                <div className="mt-0.5 text-[9px] text-slate-300">
+                  {ioLine}
+                </div>
+              )}
+            </div>
+          </Html>
+        );
+      })}
+    </group>
+  );
+}
+
+function describeMachineProblem(b: BuildingInstance3DWithOverlays): {
+  tag: string;
+  detail: string;
+  toneClass: string;
+} {
+  if (b.health_status === 'unpowered') {
+    return {
+      tag: 'UNPOWERED',
+      detail: b.recipe_name || b.building_name,
+      toneClass: 'border-slate-400/70 bg-slate-900/95 text-slate-200',
+    };
+  }
+  if (b.health_status === 'starving') {
+    const starvingInput =
+      (b.inputs_io ?? []).find((io) => io.status === 'starving') ??
+      (b.inputs_io ?? [])[0];
+    return {
+      tag: 'STARVING',
+      detail: starvingInput
+        ? `Low ${starvingInput.item_name}`
+        : b.recipe_name || b.building_name,
+      toneClass: 'border-rose-500/80 bg-rose-950/92 text-rose-100',
+    };
+  }
+  const fullOutput =
+    (b.outputs_io ?? []).find((io) => io.status === 'full') ??
+    (b.outputs_io ?? [])[0];
+  return {
+    tag: 'BACKED UP',
+    detail: fullOutput
+      ? `Full ${fullOutput.item_name}`
+      : b.recipe_name || b.building_name,
+    toneClass: 'border-amber-500/80 bg-amber-950/92 text-amber-100',
+  };
+}
+
+function ProblemBadgesLayer({
+  buildings,
+}: {
+  buildings: BuildingInstance3DWithOverlays[];
+}) {
+  const problemBuildings = useMemo(() => {
+    const priority: Record<string, number> = {
+      starving: 0,
+      back_pressured: 1,
+      unpowered: 2,
+    };
+    return buildings
+      .filter(
+        (b) =>
+          b.health_status === 'starving' ||
+          b.health_status === 'back_pressured' ||
+          b.health_status === 'unpowered',
+      )
+      .sort(
+        (a, b) =>
+          (priority[a.health_status] ?? 9) - (priority[b.health_status] ?? 9),
+      )
+      .slice(0, 120);
+  }, [buildings]);
+
+  if (problemBuildings.length === 0) return null;
+
+  return (
+    <group>
+      {problemBuildings.map((b) => {
+        const sy = Math.max(1.0, b.size_m[1] || 4);
+        const info = describeMachineProblem(b);
+        return (
+          <Html
+            key={`prob-${b.actor_id}`}
+            position={[b.pos_m[0], b.pos_m[1] + sy + 1.8, b.pos_m[2]]}
+            distanceFactor={86}
+            center
+            style={{ pointerEvents: 'none' }}
+          >
+            <div
+              className={`whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[9px] shadow-lg backdrop-blur-sm ${info.toneClass}`}
+            >
+              <span className="font-bold">{info.tag}</span>
+              <span className="mx-1 opacity-60">:</span>
+              <span>{info.detail}</span>
+            </div>
+          </Html>
+        );
+      })}
+    </group>
+  );
+}
+
+function MachinePortIOPills({
+  building,
+}: {
+  building: BuildingInstance3DWithOverlays;
+}) {
+  const inputs = building.inputs_io ?? [];
+  const outputs = building.outputs_io ?? [];
+  if (inputs.length === 0 && outputs.length === 0) return null;
+
+  const sy = Math.max(1.0, building.size_m[1] || 4);
+
+  const renderPortRow = (port: MachinePortIO3D, direction: 'IN' | 'OUT', idx: number) => {
+    const unit = port.is_fluid ? 'm3/m' : '/m';
+    const isStarving = direction === 'IN' && port.status === 'starving';
+    const isFull = direction === 'OUT' && port.status === 'full';
+    const fillPct =
+      port.fill_pct !== null && port.fill_pct !== undefined
+        ? Math.max(0, Math.min(100, port.fill_pct))
+        : null;
+
+    const pillClass = isStarving
+      ? 'border-rose-500/85 bg-rose-950/92 text-rose-100'
+      : isFull
+        ? 'border-amber-400/85 bg-amber-950/92 text-amber-100'
+        : 'border-[#253652] bg-[#080d16]/94 text-slate-200';
+
+    const barColor = isStarving
+      ? '#f43f5e'
+      : isFull
+        ? '#f59e0b'
+        : port.item_color || (direction === 'IN' ? '#38bdf8' : '#10b981');
+
+    return (
+      <div
+        key={`${direction}-${port.item_class ?? port.item_name}-${idx}`}
+        className={`rounded border px-2 py-1 font-mono text-[10px] shadow-md ${pillClass}`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span
+              className={`rounded px-1 text-[8px] font-bold ${
+                direction === 'IN'
+                  ? isStarving
+                    ? 'bg-rose-500/30 text-rose-200'
+                    : 'bg-sky-500/20 text-sky-300'
+                  : isFull
+                    ? 'bg-amber-500/30 text-amber-200'
+                    : 'bg-emerald-500/20 text-emerald-300'
+              }`}
+            >
+              {direction}
+            </span>
+            {port.item_color && (
+              <span
+                className="inline-block h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: port.item_color }}
+              />
+            )}
+            <span className="max-w-[115px] truncate font-medium">
+              {port.item_name}
+            </span>
+          </div>
+          <span className="shrink-0 text-[9px] tabular-nums">
+            {formatCompactRate(port.live_per_min)}/{formatCompactRate(port.max_per_min)}
+            {unit}
+          </span>
+        </div>
+        {fillPct !== null && (
+          <div className="mt-1 flex items-center gap-1.5">
+            <div className="h-1 flex-1 overflow-hidden rounded-full bg-slate-800/90">
+              <div
+                className="h-full rounded-full"
+                style={{ width: `${fillPct}%`, backgroundColor: barColor }}
+              />
+            </div>
+            <span className="w-7 text-right text-[8px] opacity-80">
+              {Math.round(fillPct)}%
+            </span>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <Html
+      position={[building.pos_m[0], building.pos_m[1] + sy + 2.6, building.pos_m[2]]}
+      distanceFactor={84}
+      center
+      style={{ pointerEvents: 'none' }}
+    >
+      <div className="flex flex-col gap-1 rounded-md border border-sky-500/40 bg-[#060b14]/90 p-1.5 shadow-2xl backdrop-blur-md">
+        <div className="flex items-center justify-between gap-2 px-1 font-mono text-[9px] text-slate-300">
+          <span className="max-w-[180px] truncate font-semibold text-slate-100">
+            {building.building_name}
+            {building.recipe_name ? `: ${building.recipe_name}` : ''}
+          </span>
+          <span className="shrink-0 text-emerald-300">
+            {Math.round(building.efficiency_5m)}%
+          </span>
+        </div>
+        <div className="flex items-start gap-1.5">
+          {inputs.length > 0 && (
+            <div className="flex min-w-[155px] flex-col gap-1">
+              {inputs.map((p, idx) => renderPortRow(p, 'IN', idx))}
+            </div>
+          )}
+          {outputs.length > 0 && (
+            <div className="flex min-w-[155px] flex-col gap-1">
+              {outputs.map((p, idx) => renderPortRow(p, 'OUT', idx))}
+            </div>
+          )}
+        </div>
+      </div>
+    </Html>
+  );
+}
+
+function BoundaryCapItem({
+  cap,
+  showLabel,
+}: {
+  cap: BoundaryCap3D;
+  showLabel: boolean;
+}) {
+  const color =
+    cap.item_color || (cap.flow_role === 'source' ? '#10b981' : '#f59e0b');
+  const isSource = cap.flow_role === 'source';
+
+  const quat = useMemo(() => {
+    const dir = new THREE.Vector3(
+      cap.direction?.[0] ?? 0,
+      cap.direction?.[1] ?? 1,
+      cap.direction?.[2] ?? 0,
+    );
+    if (dir.lengthSq() < 0.0001) {
+      dir.set(0, 1, 0);
+    } else {
+      dir.normalize();
+    }
+    const q = new THREE.Quaternion();
+    q.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+    return q;
+  }, [cap.direction]);
+
+  return (
+    <group position={cap.pos_m}>
+      {/* Sleek glowing WebGL end-cap collar and directional chevron */}
+      <group quaternion={quat}>
+        <mesh rotation={[Math.PI * 0.5, 0, 0]}>
+          <torusGeometry args={[1.05, 0.22, 10, 22]} />
+          <meshStandardMaterial
+            color={color}
+            emissive={color}
+            emissiveIntensity={0.8}
+            roughness={0.25}
+            toneMapped={false}
+          />
+        </mesh>
+        <mesh position={[0, 1.0, 0]}>
+          <coneGeometry args={[0.85, 1.9, 6]} />
+          <meshStandardMaterial
+            color={color}
+            emissive={color}
+            emissiveIntensity={0.9}
+            roughness={0.2}
+            toneMapped={false}
+          />
+        </mesh>
+        <mesh>
+          <cylinderGeometry args={[0.68, 0.68, 0.24, 14]} />
+          <meshStandardMaterial
+            color="#0b1220"
+            emissive={color}
+            emissiveIntensity={0.35}
+            roughness={0.4}
+          />
+        </mesh>
+      </group>
+
+      {/* Compact floating boundary source/sink label */}
+      {showLabel && (
+        <Html
+          position={[0, 3.0, 0]}
+          distanceFactor={88}
+          center
+          style={{ pointerEvents: 'none' }}
+        >
+          <div className="whitespace-nowrap rounded border border-[#2a3f5f] bg-[#080d16]/92 px-2 py-0.5 font-mono text-[10px] shadow-lg backdrop-blur-sm">
+            <div className="flex items-center gap-1.5">
+              <span
+                className={`rounded px-1 text-[8px] font-bold ${
+                  isSource
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'bg-amber-500/20 text-amber-300'
+                }`}
+              >
+                {isSource ? 'SRC' : 'SINK'}
+              </span>
+              <span
+                className="inline-block h-2 w-2 shrink-0 rounded-full"
+                style={{ backgroundColor: color }}
+              />
+              <span className="font-semibold text-slate-100">{cap.label}</span>
+            </div>
+            {cap.detail && (
+              <div className="mt-0.5 text-[9px] text-slate-400">{cap.detail}</div>
+            )}
+          </div>
+        </Html>
+      )}
+    </group>
+  );
+}
+
+function BoundaryCapsLayer({
+  caps,
+  labelMode,
+  elevationBounds,
+}: {
+  caps: BoundaryCap3D[];
+  labelMode: LabelMode3D;
+  elevationBounds: FloorElevationBounds | null;
+}) {
+  const visibleCaps = useMemo(() => {
+    if (!elevationBounds) return caps;
+    return caps.filter(
+      (c) =>
+        c.pos_m[1] >= elevationBounds.minY - 2 &&
+        c.pos_m[1] <= elevationBounds.maxY + 4,
+    );
+  }, [caps, elevationBounds]);
+
+  if (visibleCaps.length === 0) return null;
+
+  return (
+    <group>
+      {visibleCaps.map((cap) => (
+        <BoundaryCapItem
+          key={cap.cap_id}
+          cap={cap}
+          showLabel={labelMode !== 'off'}
+        />
+      ))}
+    </group>
+  );
+}
+
 function SceneContents({
   layout,
   visibleBuildings,
@@ -777,15 +1912,50 @@ function SceneContents({
   visibleLifts,
   visibleFloors,
   colorMode,
+  labelMode = 'stations_rows',
+  floorRange = null,
+  elevationBounds = null,
   showFlowAnimation,
   showFloorSlabs,
   highlightSets,
   selectedEntity,
   onSelectEntity,
+  hoveredTrainId = null,
+  onHoverTrain,
+  onSelectTrain,
   cameraPreset,
   cameraPresetNonce,
 }: FactoryScene3DProps) {
+  const extLayout = layout as FactoryLayout3DWithOverlays;
+  const extVisibleBuildings = visibleBuildings as BuildingInstance3DWithOverlays[];
   const bounds = useMemo(() => computeSceneBounds(layout), [layout]);
+  const [hoveredBuildingActorId, setHoveredBuildingActorId] = useState<string | null>(null);
+
+  useEffect(() => {
+    setHoveredBuildingActorId(null);
+  }, [layout.factory_id, visibleBuildings]);
+
+  // Compute hovered visiting train highlight sets (connected bays & splines)
+  const hoveredTrainHighlight = useMemo(() => {
+    if (!hoveredTrainId) return null;
+    const stations = extLayout.stations_3d ?? [];
+    const bayIds = new Set<string>();
+    const splineIds = new Set<string>();
+    for (const st of stations) {
+      const visits =
+        st.docked_train_id === hoveredTrainId ||
+        (st.visiting_trains ?? []).some((vt) => vt.train_id === hoveredTrainId);
+      if (!visits) continue;
+      for (const bay of st.bays ?? []) {
+        bayIds.add(bay.platform_id);
+        for (const sid of bay.connected_spline_ids ?? []) {
+          splineIds.add(sid);
+        }
+      }
+    }
+    if (bayIds.size === 0 && splineIds.size === 0) return null;
+    return { bayIds, splineIds };
+  }, [hoveredTrainId, extLayout.stations_3d]);
 
   // Partition buildings into procedural archetypes x (lit vs dimmed) for GPU instancing
   const buildingBuckets = useMemo(() => {
@@ -816,8 +1986,18 @@ function SceneContents({
 
   const selectedBuilding = useMemo(() => {
     if (!selectedEntity || selectedEntity.kind !== 'building') return null;
-    return visibleBuildings.find((b) => b.actor_id === selectedEntity.actorId) ?? null;
-  }, [selectedEntity, visibleBuildings]);
+    return extVisibleBuildings.find((b) => b.actor_id === selectedEntity.actorId) ?? null;
+  }, [selectedEntity, extVisibleBuildings]);
+
+  const inspectedIOBuilding = useMemo(() => {
+    if (hoveredBuildingActorId) {
+      const hovered = extVisibleBuildings.find(
+        (b) => b.actor_id === hoveredBuildingActorId,
+      );
+      if (hovered) return hovered;
+    }
+    return selectedBuilding;
+  }, [hoveredBuildingActorId, extVisibleBuildings, selectedBuilding]);
 
   const preparedSplines = useMemo<PreparedSpline[]>(() => {
     const result: PreparedSpline[] = [];
@@ -842,8 +2022,15 @@ function SceneContents({
         endpoints,
         visibleBuildings,
       );
+      const trainHighlighted = Boolean(
+        hoveredTrainHighlight?.splineIds.has(spline.actor_id),
+      );
       const dimmed =
-        highlightSets !== null && !highlightSets.splineIds.has(spline.actor_id);
+        highlightSets !== null
+          ? !highlightSets.splineIds.has(spline.actor_id) && !trainHighlighted
+          : hoveredTrainHighlight !== null &&
+            hoveredTrainHighlight.splineIds.size > 0 &&
+            !trainHighlighted;
       const selected =
         selectedEntity?.kind === 'spline' && selectedEntity.actorId === spline.actor_id;
 
@@ -854,10 +2041,17 @@ function SceneContents({
         flowState,
         dimmed,
         selected,
+        trainHighlighted,
       });
     }
     return result;
-  }, [visibleSplines, visibleBuildings, highlightSets, selectedEntity]);
+  }, [
+    visibleSplines,
+    visibleBuildings,
+    highlightSets,
+    hoveredTrainHighlight,
+    selectedEntity,
+  ]);
 
   const preparedLifts = useMemo<PreparedLift[]>(() => {
     const result: PreparedLift[] = [];
@@ -950,6 +2144,7 @@ function SceneContents({
                 dimmed={false}
                 selectedActorId={selectedBuildingActorId}
                 onSelect={(actorId) => onSelectEntity({ kind: 'building', actorId })}
+                onHoverActor={setHoveredBuildingActorId}
               />
             )}
             {bucket.dim.length > 0 && (
@@ -960,17 +2155,61 @@ function SceneContents({
                 dimmed
                 selectedActorId={selectedBuildingActorId}
                 onSelect={(actorId) => onSelectEntity({ kind: 'building', actorId })}
+                onHoverActor={setHoveredBuildingActorId}
               />
             )}
           </group>
         );
       })}
 
+      {/* Zero-cost WebGL output-item color accent caps atop production machines */}
+      <OutputItemAccentCaps
+        buildings={extVisibleBuildings}
+        highlightSets={highlightSets}
+      />
+
       {/* Subtle inferred wireframe cap on unpowered buildings */}
       {colorMode === 'health' && <UnpoweredInferredRings buildings={visibleBuildings} />}
 
       {/* Selection wireframe highlight */}
       {selectedBuilding && <SelectedBuildingOutline building={selectedBuilding} />}
+
+      {/* 3D Station signboards, per-bay arrows, live buffer bars & ghost consists */}
+      {(extLayout.stations_3d?.length ?? 0) > 0 && (
+        <StationsOverlayLayer
+          stations={extLayout.stations_3d ?? []}
+          labelMode={labelMode}
+          elevationBounds={elevationBounds}
+          hoveredTrainId={hoveredTrainId}
+          highlightedBayIds={hoveredTrainHighlight?.bayIds ?? EMPTY_STRING_SET}
+          onHoverTrain={onHoverTrain}
+          onSelectTrain={onSelectTrain}
+        />
+      )}
+
+      {/* External boundary caps (WebGL collars + floating source/sink labels) */}
+      {(extLayout.boundary_caps?.length ?? 0) > 0 && (
+        <BoundaryCapsLayer
+          caps={extLayout.boundary_caps ?? []}
+          labelMode={labelMode}
+          elevationBounds={elevationBounds}
+        />
+      )}
+
+      {/* Progressive-disclosure 3D labels: recipe bank banners OR unhealthy machine badges */}
+      {labelMode === 'stations_rows' && (extLayout.recipe_banks?.length ?? 0) > 0 && (
+        <RecipeBanksLayer
+          banks={extLayout.recipe_banks ?? []}
+          floors={visibleFloors}
+          floorRange={floorRange}
+        />
+      )}
+      {labelMode === 'problems_only' && (
+        <ProblemBadgesLayer buildings={extVisibleBuildings} />
+      )}
+
+      {/* Hover / click port-level I/O rate & buffer-fill pills */}
+      {inspectedIOBuilding && <MachinePortIOPills building={inspectedIOBuilding} />}
 
       {/* Cubic Hermite belt & pipe tubes */}
       {preparedSplines.map((ps) => (

@@ -89,6 +89,10 @@ def _get_factory_analysis(rt: Any, *, hide_legacy: bool) -> FactoryAnalysisResul
             factory_polygons_m=cached.factory_polygons_m,
             unpowered_machine_ids=cached.unpowered_machine_ids,
             extracted=cached.extracted,
+            station_override_active_ids=cached.station_override_active_ids,
+            station_terminals=cached.station_terminals,
+            platform_traced_items=cached.platform_traced_items,
+            factory_extractors=cached.factory_extractors,
         )
 
     db = getattr(rt, "db", None)
@@ -142,6 +146,10 @@ def _get_factory_analysis(rt: Any, *, hide_legacy: bool) -> FactoryAnalysisResul
         factory_polygons_m=analysis.factory_polygons_m,
         unpowered_machine_ids=analysis.unpowered_machine_ids,
         extracted=analysis.extracted,
+        station_override_active_ids=analysis.station_override_active_ids,
+        station_terminals=analysis.station_terminals,
+        platform_traced_items=analysis.platform_traced_items,
+        factory_extractors=analysis.factory_extractors,
     )
 
 
@@ -257,6 +265,13 @@ async def get_factory_layout3d(factory_id: str) -> FactoryLayout3D:
 
     specs = getattr(rt, "building_specs_3d", None) or load_building_specs_3d()
     snap_id, _save_hash = _snapshot_meta(rt)
+    trains_res = None
+    get_trains_fn = getattr(rt, "get_trains", None)
+    if callable(get_trains_fn):
+        try:
+            trains_res = get_trains_fn()
+        except Exception:
+            trains_res = None
     return build_factory_layout3d(
         rt.world,
         rt.catalog,
@@ -264,6 +279,7 @@ async def get_factory_layout3d(factory_id: str) -> FactoryLayout3D:
         factory_id,
         analysis,
         snapshot_id=snap_id,
+        trains_res=trains_res,
     )
 
 

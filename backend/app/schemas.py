@@ -87,6 +87,19 @@ FactoryHealthStatus = Literal[
     "unpowered",
 ]
 
+HealthStatus = Literal[
+    "healthy",
+    "starving",
+    "back_pressured",
+    "degraded",
+    "warning",
+    "critical",
+    "idle",
+    "standby",
+    "no_recipe",
+    "unpowered",
+]
+
 AlertSeverity = Literal["critical", "warning", "info"]
 
 DockingDefinition = Literal["TDD_LoadUnloadOnce", "TDD_FullyLoadUnload"]
@@ -484,6 +497,24 @@ class FactoryAlertRef(BaseModel):
     inferred: bool = False
 
 
+class FactoryExtractorDetail(BaseModel):
+    actor_id: str
+    building_class: str
+    building_name: str
+    resource_class: str | None = None
+    resource_name: str = "Unknown"
+    purity: str = "unknown"
+    clock_pct: float = 100.0
+    live_efficiency: float = 0.0
+    health_status: HealthStatus = "healthy"
+    power_mw: float = 0.0
+    rate_per_min: float = 0.0
+    rate_inferred: bool = False
+    shared_factory_count: int = 1
+    distance_m: float = 0.0
+    pos_m: Vec3M
+
+
 class FactoryDetail(FactorySummary):
     notes: str | None = None
     merged_into_key: str | None = None
@@ -491,6 +522,7 @@ class FactoryDetail(FactorySummary):
     recipe_summary: list[dict[str, Any]] = Field(default_factory=list)
     alerts: list[FactoryAlertRef] = Field(default_factory=list)
     attached_stations: list[FactoryTerminalStation] = Field(default_factory=list)
+    extractors: list[FactoryExtractorDetail] = Field(default_factory=list)
 
 
 class FactoryOverrideRequest(BaseModel):
@@ -519,6 +551,17 @@ class FloorLevel3D(BaseModel):
     label: str
 
 
+class MachinePortIO3D(BaseModel):
+    item_class: str
+    item_name: str
+    item_color: str
+    live_per_min: float
+    max_per_min: float
+    fill_pct: float
+    is_fluid: bool = False
+    status: Literal["ok", "starving", "full"] = "ok"
+
+
 class BuildingInstance3D(BaseModel):
     actor_id: str
     building_class: str
@@ -535,6 +578,10 @@ class BuildingInstance3D(BaseModel):
     somersloop_count: int = 0
     power_mw: float = 0.0
     efficiency_5m: float = 0.0
+    output_item_class: str | None = None
+    output_item_color: str | None = None
+    inputs_io: list[MachinePortIO3D] = Field(default_factory=list)
+    outputs_io: list[MachinePortIO3D] = Field(default_factory=list)
 
 
 class SplineControlPoint3D(BaseModel):
@@ -577,6 +624,71 @@ class ItemColorLegend(BaseModel):
     unit: Literal["items/min", "m3/min"] = "items/min"
 
 
+class StationBay3D(BaseModel):
+    platform_id: str
+    bay_index: int
+    kind: Literal["freight", "fluid", "empty"]
+    mode: Literal["load", "unload", "empty"]
+    item_class: str | None = None
+    item_name: str | None = None
+    item_color: str | None = None
+    fill_pct: float = 0.0
+    live_rate_per_min: float = 0.0
+    max_rate_per_min: float = 0.0
+    pos_m: list[float]
+    quat: list[float]
+    connected_spline_ids: list[str] = Field(default_factory=list)
+
+
+class StationVisitingTrain3D(BaseModel):
+    train_id: str
+    train_name: str
+    is_docked: bool = False
+    consist_slots: list[str] = Field(default_factory=list)
+
+
+class StationOverlay3D(BaseModel):
+    station_id: str
+    raw_name: str
+    concise_label: str
+    physical_direction: Literal["import", "export", "mixed", "empty"] = "empty"
+    direction_mismatch: bool = False
+    pos_m: list[float]
+    quat: list[float]
+    total_live_rate_per_min: float = 0.0
+    docked_train_id: str | None = None
+    visiting_trains: list[StationVisitingTrain3D] = Field(default_factory=list)
+    bays: list[StationBay3D] = Field(default_factory=list)
+
+
+class RecipeBank3D(BaseModel):
+    bank_id: str
+    floor_index: int
+    building_name: str
+    recipe_name: str
+    machine_count: int
+    avg_efficiency: float
+    health_status: HealthStatus
+    pos_m: list[float]
+    input_summary: str
+    output_summary: str
+    output_item_class: str | None = None
+    output_item_color: str | None = None
+
+
+class BoundaryCap3D(BaseModel):
+    cap_id: str
+    pos_m: list[float]
+    direction: list[float]
+    flow_role: Literal["source", "sink"]
+    kind: Literal["belt", "pipe"]
+    item_class: str | None = None
+    item_name: str | None = None
+    item_color: str = "#94a3b8"
+    label: str
+    detail: str = ""
+
+
 class FactoryLayout3D(BaseModel):
     snapshot_id: int
     factory_id: str
@@ -588,6 +700,9 @@ class FactoryLayout3D(BaseModel):
     splines: list[SplineFlow3D] = Field(default_factory=list)
     lifts: list[LiftFlow3D] = Field(default_factory=list)
     item_legend: list[ItemColorLegend] = Field(default_factory=list)
+    stations_3d: list[StationOverlay3D] = Field(default_factory=list)
+    recipe_banks: list[RecipeBank3D] = Field(default_factory=list)
+    boundary_caps: list[BoundaryCap3D] = Field(default_factory=list)
 
 
 class Flow2DNode(BaseModel):

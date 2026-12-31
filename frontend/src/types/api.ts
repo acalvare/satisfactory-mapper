@@ -890,6 +890,41 @@ export interface components {
              */
             file: string;
         };
+        /** BoundaryCap3D */
+        BoundaryCap3D: {
+            /** Cap Id */
+            cap_id: string;
+            /** Pos M */
+            pos_m: number[];
+            /** Direction */
+            direction: number[];
+            /**
+             * Flow Role
+             * @enum {string}
+             */
+            flow_role: "source" | "sink";
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "belt" | "pipe";
+            /** Item Class */
+            item_class?: string | null;
+            /** Item Name */
+            item_name?: string | null;
+            /**
+             * Item Color
+             * @default #94a3b8
+             */
+            item_color: string;
+            /** Label */
+            label: string;
+            /**
+             * Detail
+             * @default
+             */
+            detail: string;
+        };
         /** Bounds2D */
         Bounds2D: {
             /** Min X */
@@ -980,6 +1015,14 @@ export interface components {
              * @default 0
              */
             efficiency_5m: number;
+            /** Output Item Class */
+            output_item_class?: string | null;
+            /** Output Item Color */
+            output_item_color?: string | null;
+            /** Inputs Io */
+            inputs_io?: components["schemas"]["MachinePortIO3D"][];
+            /** Outputs Io */
+            outputs_io?: components["schemas"]["MachinePortIO3D"][];
         };
         /** CarCapacityDetail */
         CarCapacityDetail: {
@@ -1250,6 +1293,71 @@ export interface components {
             alerts?: components["schemas"]["FactoryAlertRef"][];
             /** Attached Stations */
             attached_stations?: components["schemas"]["FactoryTerminalStation"][];
+            /** Extractors */
+            extractors?: components["schemas"]["FactoryExtractorDetail"][];
+        };
+        /** FactoryExtractorDetail */
+        FactoryExtractorDetail: {
+            /** Actor Id */
+            actor_id: string;
+            /** Building Class */
+            building_class: string;
+            /** Building Name */
+            building_name: string;
+            /** Resource Class */
+            resource_class?: string | null;
+            /**
+             * Resource Name
+             * @default Unknown
+             */
+            resource_name: string;
+            /**
+             * Purity
+             * @default unknown
+             */
+            purity: string;
+            /**
+             * Clock Pct
+             * @default 100
+             */
+            clock_pct: number;
+            /**
+             * Live Efficiency
+             * @default 0
+             */
+            live_efficiency: number;
+            /**
+             * Health Status
+             * @default healthy
+             * @enum {string}
+             */
+            health_status: "healthy" | "starving" | "back_pressured" | "degraded" | "warning" | "critical" | "idle" | "standby" | "no_recipe" | "unpowered";
+            /**
+             * Power Mw
+             * @default 0
+             */
+            power_mw: number;
+            /**
+             * Rate Per Min
+             * @default 0
+             */
+            rate_per_min: number;
+            /**
+             * Rate Inferred
+             * @default false
+             */
+            rate_inferred: boolean;
+            /**
+             * Shared Factory Count
+             * @default 1
+             */
+            shared_factory_count: number;
+            /**
+             * Distance M
+             * @default 0
+             */
+            distance_m: number;
+            pos_m: components["schemas"]["Vec3M"];
         };
         /** FactoryFlow2D */
         FactoryFlow2D: {
@@ -1284,6 +1392,12 @@ export interface components {
             lifts?: components["schemas"]["LiftFlow3D"][];
             /** Item Legend */
             item_legend?: components["schemas"]["ItemColorLegend"][];
+            /** Stations 3D */
+            stations_3d?: components["schemas"]["StationOverlay3D"][];
+            /** Recipe Banks */
+            recipe_banks?: components["schemas"]["RecipeBank3D"][];
+            /** Boundary Caps */
+            boundary_caps?: components["schemas"]["BoundaryCap3D"][];
         };
         /** FactoryListResponse */
         FactoryListResponse: {
@@ -1978,6 +2092,32 @@ export interface components {
             input_inventory?: components["schemas"]["InventoryEntry"][];
             /** Output Inventory */
             output_inventory?: components["schemas"]["InventoryEntry"][];
+        };
+        /** MachinePortIO3D */
+        MachinePortIO3D: {
+            /** Item Class */
+            item_class: string;
+            /** Item Name */
+            item_name: string;
+            /** Item Color */
+            item_color: string;
+            /** Live Per Min */
+            live_per_min: number;
+            /** Max Per Min */
+            max_per_min: number;
+            /** Fill Pct */
+            fill_pct: number;
+            /**
+             * Is Fluid
+             * @default false
+             */
+            is_fluid: boolean;
+            /**
+             * Status
+             * @default ok
+             * @enum {string}
+             */
+            status: "ok" | "starving" | "full";
         };
         /** MacroGraphEdge */
         MacroGraphEdge: {
@@ -3002,6 +3142,36 @@ export interface components {
             /** Train Id */
             train_id?: string | null;
         };
+        /** RecipeBank3D */
+        RecipeBank3D: {
+            /** Bank Id */
+            bank_id: string;
+            /** Floor Index */
+            floor_index: number;
+            /** Building Name */
+            building_name: string;
+            /** Recipe Name */
+            recipe_name: string;
+            /** Machine Count */
+            machine_count: number;
+            /** Avg Efficiency */
+            avg_efficiency: number;
+            /**
+             * Health Status
+             * @enum {string}
+             */
+            health_status: "healthy" | "starving" | "back_pressured" | "degraded" | "warning" | "critical" | "idle" | "standby" | "no_recipe" | "unpowered";
+            /** Pos M */
+            pos_m: number[];
+            /** Input Summary */
+            input_summary: string;
+            /** Output Summary */
+            output_summary: string;
+            /** Output Item Class */
+            output_item_class?: string | null;
+            /** Output Item Color */
+            output_item_color?: string | null;
+        };
         /** RescanResponse */
         RescanResponse: {
             /**
@@ -3441,6 +3611,50 @@ export interface components {
              */
             inferred: boolean;
         };
+        /** StationBay3D */
+        StationBay3D: {
+            /** Platform Id */
+            platform_id: string;
+            /** Bay Index */
+            bay_index: number;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "freight" | "fluid" | "empty";
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "load" | "unload" | "empty";
+            /** Item Class */
+            item_class?: string | null;
+            /** Item Name */
+            item_name?: string | null;
+            /** Item Color */
+            item_color?: string | null;
+            /**
+             * Fill Pct
+             * @default 0
+             */
+            fill_pct: number;
+            /**
+             * Live Rate Per Min
+             * @default 0
+             */
+            live_rate_per_min: number;
+            /**
+             * Max Rate Per Min
+             * @default 0
+             */
+            max_rate_per_min: number;
+            /** Pos M */
+            pos_m: number[];
+            /** Quat */
+            quat: number[];
+            /** Connected Spline Ids */
+            connected_spline_ids?: string[];
+        };
         /** StationBayChip */
         StationBayChip: {
             /** Bay Index */
@@ -3545,6 +3759,41 @@ export interface components {
             /** Stations */
             stations?: components["schemas"]["StationDetail"][];
         };
+        /** StationOverlay3D */
+        StationOverlay3D: {
+            /** Station Id */
+            station_id: string;
+            /** Raw Name */
+            raw_name: string;
+            /** Concise Label */
+            concise_label: string;
+            /**
+             * Physical Direction
+             * @default empty
+             * @enum {string}
+             */
+            physical_direction: "import" | "export" | "mixed" | "empty";
+            /**
+             * Direction Mismatch
+             * @default false
+             */
+            direction_mismatch: boolean;
+            /** Pos M */
+            pos_m: number[];
+            /** Quat */
+            quat: number[];
+            /**
+             * Total Live Rate Per Min
+             * @default 0
+             */
+            total_live_rate_per_min: number;
+            /** Docked Train Id */
+            docked_train_id?: string | null;
+            /** Visiting Trains */
+            visiting_trains?: components["schemas"]["StationVisitingTrain3D"][];
+            /** Bays */
+            bays?: components["schemas"]["StationBay3D"][];
+        };
         /** StationOverrideRequest */
         StationOverrideRequest: {
             /** Factory Id */
@@ -3569,6 +3818,20 @@ export interface components {
             train_id: string;
             /** Train Name */
             train_name: string;
+        };
+        /** StationVisitingTrain3D */
+        StationVisitingTrain3D: {
+            /** Train Id */
+            train_id: string;
+            /** Train Name */
+            train_name: string;
+            /**
+             * Is Docked
+             * @default false
+             */
+            is_docked: boolean;
+            /** Consist Slots */
+            consist_slots?: string[];
         };
         /** StopBayAlignment */
         StopBayAlignment: {

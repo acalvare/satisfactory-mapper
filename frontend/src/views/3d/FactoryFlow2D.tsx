@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -10,13 +10,18 @@ import {
   MiniMap,
   Position,
   ReactFlow,
+  applyNodeChanges,
   getBezierPath,
   type Edge,
   type EdgeProps,
   type EdgeTypes,
   type Node,
+  type NodeChange,
   type NodeProps,
   type NodeTypes,
+  type OnNodeDrag,
+  type OnNodesChange,
+  type ReactFlowInstance,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import {
@@ -24,7 +29,11 @@ import {
   Box,
   Cpu,
   Download,
+  Droplets,
+  Pickaxe,
   RefreshCw,
+  RotateCcw,
+  Share2,
   TrainFront,
   Trash2,
   Upload,
@@ -48,10 +57,44 @@ import {
 type Flow2DNodeSchema = components['schemas']['Flow2DNode'];
 type Flow2DEdgeSchema = components['schemas']['Flow2DEdge'];
 
+interface FactoryExtractorDetailLocal {
+  actor_id: string;
+  building_class: string;
+  building_name: string;
+  resource_class?: string | null;
+  resource_name: string;
+  purity: string;
+  clock_pct: number;
+  live_efficiency: number;
+  health_status: string;
+  power_mw: number;
+  rate_per_min: number;
+  rate_inferred: boolean;
+  shared_factory_count: number;
+  distance_m: number;
+  pos_m: { x: number; y: number; z: number };
+}
+
+type FactoryDetailWithExtractors = FactoryDetail & {
+  extractors?: FactoryExtractorDetailLocal[];
+};
+
+type Flow2DNodeExtended = Flow2DNodeSchema & {
+  rate_inferred?: boolean;
+  inferred?: boolean;
+  purity?: string;
+  shared_factory_count?: number;
+};
+
 interface FlowNodeData extends Record<string, unknown> {
-  node: Flow2DNodeSchema;
+  node: Flow2DNodeExtended;
   clockSumPct: number | null;
   somersloopSum: number;
+  isExtractor: boolean;
+  isFluidExtractor: boolean;
+  rateUnit: 'items/min' | 'm3/min';
+  rateInferred: boolean;
+  sharedFactoryCount: number;
   dimmed: boolean;
   selected: boolean;
 }
@@ -63,6 +106,55 @@ interface FlowEdgeData extends Record<string, unknown> {
 
 type FlowCanvasNode = Node<FlowNodeData, 'flowStage'>;
 type FlowCanvasEdge = Edge<FlowEdgeData, 'flowRate'>;
+
+const EXTRACTOR_META = {
+  label: 'Raw Extraction',
+  border: 'border-teal-500/50',
+  headerBg: 'bg-teal-500/15',
+  accent: 'text-teal-300',
+};
+
+function isExtractorFlowNode(node: Flow2DNodeSchema): boolean {
+  if ((node.kind as string) === 'extractor') return true;
+  if (node.id.startsWith('ext-')) return true;
+  const text = `${node.label} ${node.building_name ?? ''}`;
+  return /local extraction|oil extractor|water extractor|resource well|fracking|miner|oil pump|water pump/i.test(
+    text,
+  );
+}
+
+function isFluidExtractorNode(node: Flow2DNodeSchema, outgoingUnit?: 'items/min' | 'm3/min'): boolean {
+  if (outgoingUnit === 'm3/min') return true;
+  const text = `${node.id} ${node.label} ${node.building_name ?? ''}`;
+  return /water|crude oil|liquid ?oil|nitrogen|fluid|pump|oil extractor|resource well/i.test(text);
+}
+
+function matchExtractorsForNode(
+  node: Flow2DNodeSchema,
+  extractors: FactoryExtractorDetailLocal[],
+): FactoryExtractorDetailLocal[] {
+  if (extractors.length === 0) return [];
+  const labelLow = node.label.toLowerCase();
+  const idLow = node.id.toLowerCase();
+  const bldgLow = (node.building_name ?? '').toLowerCase();
+
+  const byResource = extractors.filter((ext) => {
+    const resName = ext.resource_name.toLowerCase();
+    const resClass = (ext.resource_class ?? '').toLowerCase();
+    const resSlug = resClass.replace(/^desc_/, '').replace(/_c$/, '');
+    return (
+      (resName.length > 0 && labelLow.includes(resName)) ||
+      (resSlug.length > 0 && idLow.includes(resSlug))
+    );
+  });
+  if (byResource.length > 0) return byResource;
+
+  if (bldgLow) {
+    const byBldg = extractors.filter((ext) => ext.building_name.toLowerCase() === bldgLow);
+    if (byBldg.length > 0) return byBldg;
+  }
+  return [];
+}
 
 const KIND_META: Record<
   Flow2DNodeSchema['kind'],
@@ -124,14 +216,25 @@ function KindIcon({ kind, className }: { kind: Flow2DNodeSchema['kind']; classNa
 }
 
 function FlowStageNode({ data }: NodeProps<FlowCanvasNode>) {
-  const { node, clockSumPct, somersloopSum, dimmed, selected } = data;
-  const meta = KIND_META[node.kind] ?? KIND_META.recipe_stage;
+  const {
+    node,
+    clockSumPct,
+    somersloopSum,
+    isExtractor,
+    isFluidExtractor,
+    rateUnit,
+    rateInferred,
+    sharedFactoryCount,
+    dimmed,
+    selected,
+  } = data;
+  const meta = isExtractor ? EXTRACTOR_META : (KIND_META[node.kind] ?? KIND_META.recipe_stage);
   const health = getHealthStyle(node.health_status);
   const effPct = Math.max(0, Math.min(100, node.avg_efficiency));
 
   return (
     <div
-      className={`w-[252px] rounded-md border bg-[#0d1420] shadow-xl transition-opacity ${
+      className={`w-[258px] cursor-grab rounded-md border bg-[#0d1420] shadow-xl transition-opacity active:cursor-grabbing ${
         selected ? 'border-sky-400 ring-2 ring-sky-400/35' : meta.border
       } ${dimmed ? 'opacity-25' : 'opacity-100'}`}
     >
@@ -150,10 +253,23 @@ function FlowStageNode({ data }: NodeProps<FlowCanvasNode>) {
         className={`flex items-center justify-between gap-2 border-b border-[#1e2a3d] px-3 py-1.5 ${meta.headerBg}`}
       >
         <div className="flex min-w-0 items-center gap-1.5">
-          <KindIcon kind={node.kind} className={`h-3.5 w-3.5 shrink-0 ${meta.accent}`} />
+          {isExtractor ? (
+            isFluidExtractor ? (
+              <Droplets className={`h-3.5 w-3.5 shrink-0 ${meta.accent}`} />
+            ) : (
+              <Pickaxe className={`h-3.5 w-3.5 shrink-0 ${meta.accent}`} />
+            )
+          ) : (
+            <KindIcon kind={node.kind} className={`h-3.5 w-3.5 shrink-0 ${meta.accent}`} />
+          )}
           <span className={`truncate font-mono text-[10px] uppercase tracking-wider ${meta.accent}`}>
             {meta.label}
           </span>
+          {isExtractor && (
+            <span className="shrink-0 rounded border border-teal-400/40 bg-teal-500/20 px-1 py-0 font-mono text-[9px] font-semibold uppercase text-teal-200">
+              {isFluidExtractor ? 'Pump' : 'Drill'}
+            </span>
+          )}
         </div>
         <HealthBadge status={node.health_status} compact />
       </div>
@@ -195,11 +311,18 @@ function FlowStageNode({ data }: NodeProps<FlowCanvasNode>) {
         </div>
 
         <div className="space-y-1">
-          <div className="flex items-center justify-between font-mono text-[10px]">
-            <span className="text-slate-500">Live / Theoretical</span>
+          <div className="flex items-center justify-between gap-1 font-mono text-[10px]">
+            <span className="text-slate-500">
+              {isExtractor ? 'Extract Rate' : 'Live / Theoretical'}
+            </span>
             <span className="cad-num text-slate-200">
-              <span className="text-emerald-300">{formatNumber(node.live_rate_per_min, 1)}</span>
-              <span className="text-slate-500"> / {formatNumber(node.theoretical_rate_per_min, 1)}</span>
+              <span className={isExtractor ? 'text-teal-300' : 'text-emerald-300'}>
+                {formatRate(node.live_rate_per_min, rateUnit)}
+              </span>
+              <span className="text-slate-500">
+                {' '}
+                / {formatNumber(node.theoretical_rate_per_min, 1)}
+              </span>
             </span>
           </div>
           <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
@@ -213,9 +336,25 @@ function FlowStageNode({ data }: NodeProps<FlowCanvasNode>) {
           </div>
         </div>
 
-        {somersloopSum > 0 && (
-          <div className="font-mono text-[10px] text-purple-300">
-            Somersloops: {somersloopSum}
+        {(rateInferred || sharedFactoryCount > 1 || somersloopSum > 0) && (
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            {rateInferred && (
+              <InferredBadge
+                label="rate inferred"
+                title="Extraction rate inferred because resource node purity is unmapped."
+              />
+            )}
+            {sharedFactoryCount > 1 && (
+              <span className="inline-flex items-center gap-1 rounded border border-purple-500/40 bg-purple-500/15 px-1.5 py-0.5 font-mono text-[9px] text-purple-200">
+                <Share2 className="h-2.5 w-2.5" />
+                Shared ({sharedFactoryCount})
+              </span>
+            )}
+            {somersloopSum > 0 && (
+              <span className="font-mono text-[10px] text-purple-300">
+                Sloops: {somersloopSum}
+              </span>
+            )}
           </div>
         )}
       </div>
@@ -328,7 +467,11 @@ function layoutFlowNodes(
   for (const n of rawNodes) {
     const inDeg = incoming.get(n.id)?.length ?? 0;
     const outDeg = outgoing.get(n.id)?.length ?? 0;
-    if (n.kind === 'input' || (n.kind === 'station' && inDeg === 0 && outDeg > 0)) {
+    if (
+      n.kind === 'input' ||
+      isExtractorFlowNode(n) ||
+      (n.kind === 'station' && inDeg === 0 && outDeg > 0)
+    ) {
       rank.set(n.id, 0);
     }
   }
@@ -361,7 +504,7 @@ function layoutFlowNodes(
     if (!rank.has(n.id)) {
       if (n.kind === 'output' || n.kind === 'sink') {
         rank.set(n.id, sinkCol);
-      } else if (n.kind === 'input') {
+      } else if (n.kind === 'input' || isExtractorFlowNode(n)) {
         rank.set(n.id, 0);
       } else {
         rank.set(n.id, 1);
@@ -391,8 +534,15 @@ function layoutFlowNodes(
     const col = colKeys[cIdx];
     const items = columns.get(col)!;
 
-    // Barycenter sort by predecessor Y when available
-    if (cIdx > 0) {
+    // Column 0: group extractors cleanly above other external inputs; later columns use barycenter sort
+    if (cIdx === 0) {
+      items.sort((a, b) => {
+        const ae = isExtractorFlowNode(a) ? 0 : 1;
+        const be = isExtractorFlowNode(b) ? 0 : 1;
+        if (ae !== be) return ae - be;
+        return a.label.localeCompare(b.label);
+      });
+    } else {
       items.sort((a, b) => {
         const avgY = (id: string) => {
           const preds = incoming.get(id) ?? [];
@@ -432,12 +582,26 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
+  const manualPositionsRef = useRef<Map<string, { x: number; y: number }>>(new Map());
+  const prevLayoutKeyRef = useRef<string>('');
+  const [hasManualPositions, setHasManualPositions] = useState(false);
+  const [nodesState, setNodesState] = useState<{ key: string; nodes: FlowCanvasNode[] }>({
+    key: '',
+    nodes: [],
+  });
+  const [rfInstance, setRfInstance] = useState<ReactFlowInstance<
+    FlowCanvasNode,
+    FlowCanvasEdge
+  > | null>(null);
+
   useEffect(() => {
     const ctrl = new AbortController();
     setLoading(true);
     setError(null);
     setSelectedNodeId(null);
     setSelectedItemClass(null);
+    manualPositionsRef.current.clear();
+    setHasManualPositions(false);
 
     api
       .getFactoryFlow2D(factoryId, ctrl.signal)
@@ -452,6 +616,11 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
 
     return () => ctrl.abort();
   }, [factoryId, reloadNonce]);
+
+  const factoryExtractors = useMemo<FactoryExtractorDetailLocal[]>(() => {
+    const ext = (factoryDetail as FactoryDetailWithExtractors | null)?.extractors;
+    return Array.isArray(ext) ? ext : [];
+  }, [factoryDetail]);
 
   // Compute clock sums & somersloop sums per recipe label from FactoryDetail machines
   const recipeStatsMap = useMemo(() => {
@@ -480,10 +649,21 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
     return Array.from(byClass.values()).sort((a, b) => a.name.localeCompare(b.name));
   }, [flow]);
 
-  const { nodes, edges } = useMemo(() => {
-    const rawNodes = flow?.nodes ?? [];
+  const basePositions = useMemo(
+    () => layoutFlowNodes(flow?.nodes ?? [], flow?.edges ?? []),
+    [flow],
+  );
+
+  const { computedNodes, edges, nodeMetaById } = useMemo(() => {
+    const rawNodes = (flow?.nodes ?? []) as Flow2DNodeExtended[];
     const rawEdges = flow?.edges ?? [];
-    const positions = layoutFlowNodes(rawNodes, rawEdges);
+
+    const outgoingUnitByNode = new Map<string, 'items/min' | 'm3/min'>();
+    for (const e of rawEdges) {
+      if (!outgoingUnitByNode.has(e.source)) {
+        outgoingUnitByNode.set(e.source, e.unit);
+      }
+    }
 
     const activeNodeIds = new Set<string>();
     if (selectedItemClass) {
@@ -495,17 +675,62 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
       }
     }
 
+    const metaMap = new Map<
+      string,
+      {
+        isExtractor: boolean;
+        isFluidExtractor: boolean;
+        rateUnit: 'items/min' | 'm3/min';
+        rateInferred: boolean;
+        sharedFactoryCount: number;
+      }
+    >();
+
     const flowNodes: FlowCanvasNode[] = rawNodes.map((n) => {
-      const pos = positions.get(n.id) ?? { x: 0, y: 0 };
+      const pos = basePositions.get(n.id) ?? { x: 0, y: 0 };
       const stats = recipeStatsMap.get(n.label.toLowerCase());
+      const isExtractor = isExtractorFlowNode(n);
+      const outUnit = outgoingUnitByNode.get(n.id);
+      const isFluidExtractor = isExtractor && isFluidExtractorNode(n, outUnit);
+      const rateUnit: 'items/min' | 'm3/min' =
+        outUnit ?? (isFluidExtractor ? 'm3/min' : 'items/min');
+      const matchedExtractors = isExtractor ? matchExtractorsForNode(n, factoryExtractors) : [];
+
+      const extClockSum =
+        matchedExtractors.length > 0
+          ? matchedExtractors.reduce((acc, ex) => acc + (ex.clock_pct || 100), 0)
+          : null;
+      const rateInferred = Boolean(
+        n.rate_inferred ||
+          n.inferred ||
+          matchedExtractors.some((ex) => ex.rate_inferred),
+      );
+      const sharedFactoryCount = Math.max(
+        n.shared_factory_count ?? 1,
+        ...matchedExtractors.map((ex) => ex.shared_factory_count || 1),
+      );
+
+      metaMap.set(n.id, {
+        isExtractor,
+        isFluidExtractor,
+        rateUnit,
+        rateInferred,
+        sharedFactoryCount,
+      });
+
       return {
         id: n.id,
         type: 'flowStage',
         position: pos,
         data: {
           node: n,
-          clockSumPct: stats ? stats.clockSum : null,
+          clockSumPct: extClockSum ?? (stats ? stats.clockSum : null),
           somersloopSum: stats ? stats.somersloops : 0,
+          isExtractor,
+          isFluidExtractor,
+          rateUnit,
+          rateInferred,
+          sharedFactoryCount,
           dimmed: selectedItemClass !== null && !activeNodeIds.has(n.id),
           selected: selectedNodeId === n.id,
         },
@@ -533,13 +758,84 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
       };
     });
 
-    return { nodes: flowNodes, edges: flowEdges };
-  }, [flow, recipeStatsMap, selectedItemClass, selectedNodeId]);
+    return { computedNodes: flowNodes, edges: flowEdges, nodeMetaById: metaMap };
+  }, [flow, basePositions, recipeStatsMap, factoryExtractors, selectedItemClass, selectedNodeId]);
+
+  const layoutKey = `${factoryId}-${flow?.snapshot_id ?? 0}-${reloadNonce}`;
+
+  useEffect(() => {
+    const layoutChanged = prevLayoutKeyRef.current !== layoutKey;
+    if (layoutChanged) {
+      prevLayoutKeyRef.current = layoutKey;
+      manualPositionsRef.current.clear();
+      setHasManualPositions(false);
+    }
+
+    setNodesState((prev) => {
+      const prevById = layoutChanged
+        ? new Map<string, FlowCanvasNode>()
+        : new Map(prev.nodes.map((pn) => [pn.id, pn]));
+      const mergedNodes = computedNodes.map((cn) => {
+        const existing = prevById.get(cn.id);
+        const manualPos = manualPositionsRef.current.get(cn.id);
+        return {
+          ...(existing ?? {}),
+          ...cn,
+          position: manualPos ?? cn.position,
+        };
+      });
+      return { key: layoutKey, nodes: mergedNodes };
+    });
+  }, [computedNodes, layoutKey]);
+
+  const handleNodesChange: OnNodesChange<FlowCanvasNode> = useCallback(
+    (changes: NodeChange<FlowCanvasNode>[]) => {
+      let moved = false;
+      for (const ch of changes) {
+        if (ch.type === 'position' && ch.position) {
+          manualPositionsRef.current.set(ch.id, { x: ch.position.x, y: ch.position.y });
+          moved = true;
+        }
+      }
+      if (moved) {
+        setHasManualPositions(true);
+      }
+      setNodesState((prev) => ({
+        ...prev,
+        nodes: applyNodeChanges(changes, prev.nodes),
+      }));
+    },
+    [],
+  );
+
+  const handleNodeDragStop: OnNodeDrag<FlowCanvasNode> = useCallback((_, node) => {
+    manualPositionsRef.current.set(node.id, { x: node.position.x, y: node.position.y });
+    setHasManualPositions(true);
+  }, []);
+
+  const handleResetLayout = useCallback(() => {
+    manualPositionsRef.current.clear();
+    setHasManualPositions(false);
+    setNodesState((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => ({
+        ...n,
+        position: basePositions.get(n.id) ?? n.position,
+      })),
+    }));
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        rfInstance?.fitView({ padding: 0.2, duration: 250 });
+      });
+    });
+  }, [basePositions, rfInstance]);
 
   const selectedNode = useMemo(() => {
     if (!selectedNodeId || !flow) return null;
     return (flow.nodes ?? []).find((n) => n.id === selectedNodeId) ?? null;
   }, [selectedNodeId, flow]);
+
+  const selectedNodeMeta = selectedNode ? nodeMetaById.get(selectedNode.id) : undefined;
 
   const connectedEdges = useMemo(() => {
     if (!selectedNodeId || !flow) return { incoming: [], outgoing: [] };
@@ -596,83 +892,123 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
 
   return (
     <div className="relative flex h-full w-full flex-col bg-[#070b11]">
-      {/* Item filter bar */}
-      {uniqueItems.length > 0 && (
-        <div className="flex items-center gap-2 overflow-x-auto border-b border-[#1e2a3d] bg-[#0b1019] px-4 py-2">
-          <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-slate-400">
-            Trace Item:
-          </span>
-          <button
-            type="button"
-            onClick={() => setSelectedItemClass(null)}
-            className={`shrink-0 rounded border px-2 py-0.5 font-mono text-[11px] transition ${
-              selectedItemClass === null
-                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
-                : 'border-[#1e2a3d] bg-[#101724] text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            All ({uniqueItems.length})
-          </button>
-          {uniqueItems.map((item) => {
-            const active = selectedItemClass === item.itemClass;
-            return (
+      {/* Toolbar: Item filter chips + Reset Layout */}
+      <div className="flex items-center justify-between gap-3 border-b border-[#1e2a3d] bg-[#0b1019] px-4 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
+          {uniqueItems.length > 0 ? (
+            <>
+              <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                Trace Item:
+              </span>
               <button
-                key={item.itemClass}
                 type="button"
-                onClick={() =>
-                  setSelectedItemClass(active ? null : item.itemClass)
-                }
-                className={`flex shrink-0 items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] transition ${
-                  active
-                    ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
-                    : 'border-[#1e2a3d] bg-[#101724] text-slate-300 hover:border-slate-600'
+                onClick={() => setSelectedItemClass(null)}
+                className={`shrink-0 rounded border px-2 py-0.5 font-mono text-[11px] transition ${
+                  selectedItemClass === null
+                    ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                    : 'border-[#1e2a3d] bg-[#101724] text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: item.color }}
-                />
-                <span>{item.name}</span>
+                All ({uniqueItems.length})
               </button>
-            );
-          })}
+              {uniqueItems.map((item) => {
+                const active = selectedItemClass === item.itemClass;
+                return (
+                  <button
+                    key={item.itemClass}
+                    type="button"
+                    onClick={() =>
+                      setSelectedItemClass(active ? null : item.itemClass)
+                    }
+                    className={`flex shrink-0 items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] transition ${
+                      active
+                        ? 'border-amber-400/70 bg-amber-500/15 text-amber-200'
+                        : 'border-[#1e2a3d] bg-[#101724] text-slate-300 hover:border-slate-600'
+                    }`}
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: item.color }}
+                    />
+                    <span>{item.name}</span>
+                  </button>
+                );
+              })}
+            </>
+          ) : (
+            <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+              Logical Flow DAG (drag nodes to rearrange)
+            </span>
+          )}
         </div>
-      )}
+
+        <button
+          type="button"
+          onClick={handleResetLayout}
+          className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+            hasManualPositions
+              ? 'border-amber-500/50 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+              : 'border-[#1e2a3d] bg-[#101724] text-slate-300 hover:border-sky-500/50 hover:text-sky-200'
+          }`}
+          title="Reset dragged node positions and fit graph to view"
+        >
+          <RotateCcw className="h-3 w-3" />
+          Reset Layout
+        </button>
+      </div>
 
       <div className="relative flex-1">
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={nodeTypes}
-          edgeTypes={edgeTypes}
-          onNodeClick={handleNodeClick}
-          onPaneClick={() => setSelectedNodeId(null)}
-          fitView
-          fitViewOptions={{ padding: 0.2 }}
-          minZoom={0.25}
-          maxZoom={2}
-          proOptions={{ hideAttribution: true }}
-          colorMode="dark"
-        >
-          <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="#1e2d45" />
-          <Controls className="!border-[#1e2a3d] !bg-[#0e141f] !text-slate-200" />
-          <MiniMap
-            className="!border-[#1e2a3d] !bg-[#0b1019]"
-            maskColor="rgba(7, 11, 17, 0.72)"
-            nodeColor={(n) => {
-              const d = n.data as FlowNodeData | undefined;
-              return getHealthStyle(d?.node.health_status).hex;
-            }}
-          />
-        </ReactFlow>
+        {nodesState.nodes.length > 0 && (
+          <ReactFlow
+            key={nodesState.key}
+            nodes={nodesState.nodes}
+            edges={edges}
+            nodeTypes={nodeTypes}
+            edgeTypes={edgeTypes}
+            onInit={setRfInstance}
+            onNodesChange={handleNodesChange}
+            onNodeDragStop={handleNodeDragStop}
+            onNodeClick={handleNodeClick}
+            onPaneClick={() => setSelectedNodeId(null)}
+            nodesDraggable
+            nodesConnectable={false}
+            fitView
+            fitViewOptions={{ padding: 0.2 }}
+            minZoom={0.25}
+            maxZoom={2}
+            proOptions={{ hideAttribution: true }}
+            colorMode="dark"
+          >
+            <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="#1e2d45" />
+            <Controls className="!border-[#1e2a3d] !bg-[#0e141f] !text-slate-200" />
+            <MiniMap
+              className="!border-[#1e2a3d] !bg-[#0b1019]"
+              maskColor="rgba(7, 11, 17, 0.72)"
+              nodeColor={(n) => {
+                const d = n.data as FlowNodeData | undefined;
+                if (d?.isExtractor) return '#14b8a6';
+                return getHealthStyle(d?.node.health_status).hex;
+              }}
+            />
+          </ReactFlow>
+        )}
 
         {/* Selected Stage Inspector Card */}
         {selectedNode && (
           <div className="cad-panel absolute right-4 top-4 z-10 w-80 rounded-lg p-3.5 shadow-2xl">
             <div className="flex items-start justify-between gap-2 border-b border-[#1e2a3d] pb-2">
               <div className="min-w-0">
-                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                  {KIND_META[selectedNode.kind]?.label ?? selectedNode.kind}
+                <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  <span>
+                    {selectedNodeMeta?.isExtractor
+                      ? EXTRACTOR_META.label
+                      : (KIND_META[selectedNode.kind]?.label ?? selectedNode.kind)}
+                  </span>
+                  {selectedNodeMeta?.isExtractor && (
+                    <span className="rounded border border-teal-400/40 bg-teal-500/20 px-1 py-0 text-[9px] text-teal-200">
+                      {selectedNodeMeta.isFluidExtractor ? 'Pump' : 'Drill'}
+                    </span>
+                  )}
                 </div>
                 <div className="truncate text-sm font-semibold text-slate-100">
                   {selectedNode.label}
@@ -688,8 +1024,16 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
               </button>
             </div>
 
-            <div className="mt-2.5 flex items-center justify-between">
-              <HealthBadge status={selectedNode.health_status} compact />
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5">
+                <HealthBadge status={selectedNode.health_status} compact />
+                {selectedNodeMeta?.rateInferred && <InferredBadge label="rate inferred" />}
+                {(selectedNodeMeta?.sharedFactoryCount ?? 1) > 1 && (
+                  <span className="inline-flex items-center gap-1 rounded border border-purple-500/40 bg-purple-500/15 px-1.5 py-0.5 font-mono text-[9px] text-purple-200">
+                    Shared ({selectedNodeMeta?.sharedFactoryCount})
+                  </span>
+                )}
+              </div>
               <span className="font-mono text-[11px] text-slate-300">
                 {selectedNode.machine_count}x {selectedNode.building_name ?? 'Building'}
               </span>
@@ -709,7 +1053,7 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
               <div className="cad-surface rounded p-2">
                 <div className="text-[9px] uppercase text-slate-500">Live Rate</div>
                 <div className="cad-num text-amber-300">
-                  {formatNumber(selectedNode.live_rate_per_min, 1)}
+                  {formatRate(selectedNode.live_rate_per_min, selectedNodeMeta?.rateUnit)}
                 </div>
               </div>
             </div>
