@@ -125,7 +125,7 @@ function DualThumbFloorSlider({
   return (
     <div className="cad-panel w-64 rounded-lg p-3 shadow-xl">
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-300">
+        <div className="flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-wider text-slate-300">
           <Layers className="h-3.5 w-3.5 text-sky-400" />
           <span>Floor / Z-Slice</span>
         </div>
@@ -133,14 +133,14 @@ function DualThumbFloorSlider({
           <button
             type="button"
             onClick={() => onChange(null)}
-            className="font-mono text-[10px] text-amber-300 hover:text-amber-200"
+            className="font-mono text-[11px] text-amber-300 hover:text-amber-200"
           >
             All Floors
           </button>
         )}
       </div>
 
-      <div className="mt-1.5 flex items-center justify-between font-mono text-[11px] text-slate-200">
+      <div className="mt-1.5 flex items-center justify-between font-mono text-xs text-slate-200">
         <span className="truncate">{minFloorObj.label}</span>
         {currentMin !== currentMax && (
           <span className="px-1 text-slate-500">to</span>
@@ -210,7 +210,7 @@ function DualThumbFloorSlider({
               onClick={() =>
                 onChange(isSolo ? null : [fl.level_index, fl.level_index])
               }
-              className={`rounded border px-1.5 py-0.5 font-mono text-[10px] transition ${
+              className={`rounded border px-1.5 py-0.5 font-mono text-[11px] transition ${
                 isSolo
                   ? 'border-amber-400/70 bg-amber-500/20 text-amber-200'
                   : inRange
@@ -262,7 +262,7 @@ function InspectorSidePanel({
     <aside className="cad-panel flex h-full w-80 shrink-0 flex-col border-l border-[#1e2a3d] bg-[#0b1019]/95">
       <div className="flex items-center justify-between border-b border-[#1e2a3d] px-4 py-3">
         <div className="min-w-0">
-          <div className="font-mono text-[10px] uppercase tracking-wider text-sky-400">
+          <div className="font-mono text-[11px] uppercase tracking-wider text-sky-400">
             {building
               ? `${building.category.replace(/_/g, ' ')} / ${archetypeLabel}`
               : spline
@@ -306,12 +306,12 @@ function InspectorSidePanel({
             </div>
 
             <div className="cad-surface space-y-1.5 rounded p-3">
-              <div className="font-mono text-[10px] uppercase text-slate-400">Active Recipe</div>
+              <div className="font-mono text-[11px] uppercase text-slate-400">Active Recipe</div>
               <div className="text-sm font-medium text-slate-100">
                 {machineDetail?.recipe_name ?? building.recipe_name ?? 'No recipe configured'}
               </div>
               {machineDetail?.is_paused && (
-                <div className="font-mono text-[10px] text-amber-300">
+                <div className="font-mono text-[11px] text-amber-300">
                   Production paused (Standby)
                 </div>
               )}
@@ -319,26 +319,26 @@ function InspectorSidePanel({
 
             <div className="grid grid-cols-2 gap-2 font-mono">
               <div className="cad-surface rounded p-2.5">
-                <div className="text-[10px] uppercase text-slate-400">5-Min Efficiency</div>
+                <div className="text-[11px] uppercase text-slate-400">5-Min Efficiency</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-emerald-300">
                   {formatNumber(machineDetail?.efficiency_5m ?? building.efficiency_5m, 1)}%
                 </div>
               </div>
               <div className="cad-surface rounded p-2.5">
-                <div className="text-[10px] uppercase text-slate-400">Clock Speed</div>
+                <div className="text-[11px] uppercase text-slate-400">Clock Speed</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-amber-300">
                   {formatNumber(machineDetail?.clock_pct ?? building.clock_pct, 1)}%
                 </div>
               </div>
               <div className="cad-surface rounded p-2.5">
-                <div className="text-[10px] uppercase text-slate-400">Somersloop Boost</div>
+                <div className="text-[11px] uppercase text-slate-400">Somersloop Boost</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-purple-300">
                   {machineDetail?.somersloop_count ?? building.somersloop_count}x (
                   {formatNumber(machineDetail?.production_boost_pct ?? 100, 0)}%)
                 </div>
               </div>
               <div className="cad-surface rounded p-2.5">
-                <div className="flex items-center justify-between text-[10px] uppercase text-slate-400">
+                <div className="flex items-center justify-between text-[11px] uppercase text-slate-400">
                   <span>Power</span>
                   {machineDetail?.power_source === 'formula_inferred' && (
                     <InferredBadge label="est" />
@@ -353,7 +353,7 @@ function InspectorSidePanel({
             {/* Inventories */}
             <div className="space-y-3">
               <div>
-                <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] uppercase text-slate-400">
+                <div className="mb-1.5 flex items-center justify-between font-mono text-[11px] uppercase text-slate-400">
                   <span>Input Inventory</span>
                   <span>{machineDetail?.input_inventory?.length ?? 0} slot(s)</span>
                 </div>
@@ -405,7 +405,7 @@ function InspectorSidePanel({
               </div>
 
               <div>
-                <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] uppercase text-slate-400">
+                <div className="mb-1.5 flex items-center justify-between font-mono text-[11px] uppercase text-slate-400">
                   <span>Output Inventory</span>
                   <span>{machineDetail?.output_inventory?.length ?? 0} slot(s)</span>
                 </div>
@@ -457,7 +457,7 @@ function InspectorSidePanel({
               </div>
             </div>
 
-            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[10px] text-slate-400">
+            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[11px] text-slate-400">
               {archetypeLabel && (
                 <div className="flex justify-between gap-2">
                   <span>Archetype</span>
@@ -483,7 +483,7 @@ function InspectorSidePanel({
                   {Math.round(layout.origin_m.z + building.pos_m[1])}m)
                 </span>
               </div>
-              <div className="truncate pt-1 text-[9px] text-slate-500" title={building.actor_id}>
+              <div className="truncate pt-1 text-[11px] text-slate-500" title={building.actor_id}>
                 {building.actor_id}
               </div>
             </div>
@@ -500,7 +500,7 @@ function InspectorSidePanel({
             </div>
 
             <div className="cad-surface space-y-2 rounded p-3">
-              <div className="font-mono text-[10px] uppercase text-slate-400">
+              <div className="font-mono text-[11px] uppercase text-slate-400">
                 Traced Material
               </div>
               <div className="flex items-center gap-2">
@@ -534,21 +534,21 @@ function InspectorSidePanel({
 
             <div className="grid grid-cols-2 gap-2 font-mono">
               <div className="cad-surface rounded p-2.5">
-                <div className="text-[10px] uppercase text-slate-400">Max Capacity</div>
+                <div className="text-[11px] uppercase text-slate-400">Max Capacity</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-emerald-300">
                   {formatNumber(spline.max_rate, 0)}{' '}
                   {spline.kind === 'pipe' ? 'm3/min' : 'items/min'}
                 </div>
               </div>
               <div className="cad-surface rounded p-2.5">
-                <div className="text-[10px] uppercase text-slate-400">Spline Length</div>
+                <div className="text-[11px] uppercase text-slate-400">Spline Length</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-slate-200">
                   {formatNumber(estimateSplineLength(spline.control_points), 1)}m
                 </div>
               </div>
             </div>
 
-            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[10px] text-slate-400">
+            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[11px] text-slate-400">
               <div className="flex justify-between">
                 <span>Class</span>
                 <span className="truncate text-slate-200">{spline.building_class}</span>
@@ -557,7 +557,7 @@ function InspectorSidePanel({
                 <span>Control Points</span>
                 <span className="cad-num text-slate-200">{spline.control_points.length}</span>
               </div>
-              <div className="truncate pt-1 text-[9px] text-slate-500" title={spline.actor_id}>
+              <div className="truncate pt-1 text-[11px] text-slate-500" title={spline.actor_id}>
                 {spline.actor_id}
               </div>
             </div>
@@ -574,7 +574,7 @@ function InspectorSidePanel({
             </div>
 
             <div className="cad-surface space-y-2 rounded p-3">
-              <div className="font-mono text-[10px] uppercase text-slate-400">
+              <div className="font-mono text-[11px] uppercase text-slate-400">
                 Traced Material
               </div>
               <div className="flex items-center gap-2">
@@ -608,13 +608,13 @@ function InspectorSidePanel({
 
             <div className="grid grid-cols-2 gap-2 font-mono">
               <div className="cad-surface rounded p-2.5">
-                <div className="text-[10px] uppercase text-slate-400">Max Rate</div>
+                <div className="text-[11px] uppercase text-slate-400">Max Rate</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-emerald-300">
                   {formatNumber(lift.max_rate, 0)} items/min
                 </div>
               </div>
               <div className="cad-surface rounded p-2.5">
-                <div className="text-[10px] uppercase text-slate-400">Vertical Span</div>
+                <div className="text-[11px] uppercase text-slate-400">Vertical Span</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-slate-200">
                   <ArrowUpDown className="mr-1 inline h-3 w-3 text-sky-400" />
                   {formatNumber(Math.abs(lift.top_m[1] - lift.bottom_m[1]), 1)}m
@@ -622,12 +622,12 @@ function InspectorSidePanel({
               </div>
             </div>
 
-            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[10px] text-slate-400">
+            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[11px] text-slate-400">
               <div className="flex justify-between">
                 <span>Class</span>
                 <span className="truncate text-slate-200">{lift.building_class}</span>
               </div>
-              <div className="truncate pt-1 text-[9px] text-slate-500" title={lift.actor_id}>
+              <div className="truncate pt-1 text-[11px] text-slate-500" title={lift.actor_id}>
                 {lift.actor_id}
               </div>
             </div>
@@ -647,6 +647,8 @@ export function Factory3DModal() {
   const setColorMode3D = useAppStore((s) => s.setColorMode3D);
   const labelMode3D = useAppStore((s) => s.labelMode3D);
   const setLabelMode3D = useAppStore((s) => s.setLabelMode3D);
+  const labelScale3D = useAppStore((s) => s.labelScale3D);
+  const setLabelScale3D = useAppStore((s) => s.setLabelScale3D);
   const hoveredTrainId3D = useAppStore((s) => s.hoveredTrainId3D);
   const setHoveredTrainId3D = useAppStore((s) => s.setHoveredTrainId3D);
   const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
@@ -875,7 +877,7 @@ export function Factory3DModal() {
               </h2>
               {activeDetail && <HealthBadge status={activeDetail.health_status} compact />}
             </div>
-            <div className="flex flex-wrap items-center gap-x-3 font-mono text-[10px] text-slate-400">
+            <div className="flex flex-wrap items-center gap-x-3 font-mono text-[11px] text-slate-400">
               <span className="cad-num">
                 {visibleBuildings.length} / {activeLayout?.instances?.length ?? 0} buildings
               </span>
@@ -977,6 +979,34 @@ export function Factory3DModal() {
                   Off
                 </button>
               </div>
+
+              {/* 3D Floating Label Text Size Toggle */}
+              {labelMode3D !== 'off' && (
+                <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
+                  <span className="px-1.5 text-[11px] text-slate-400">Text:</span>
+                  {(
+                    [
+                      { key: 'sm', label: 'S', title: 'Small 3D labels' },
+                      { key: 'md', label: 'M', title: 'Medium 3D labels' },
+                      { key: 'lg', label: 'L', title: 'Large 3D labels' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      onClick={() => setLabelScale3D(opt.key)}
+                      className={`rounded px-2 py-1 transition ${
+                        labelScale3D === opt.key
+                          ? 'bg-sky-500/20 text-sky-200'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                      title={opt.title}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {/* Color Mode Toggle */}
               <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
@@ -1230,6 +1260,7 @@ export function Factory3DModal() {
                       visibleFloors={visibleFloors}
                       colorMode={colorMode3D}
                       labelMode={labelMode3D}
+                      labelScale={labelScale3D}
                       floorRange={floorRange3D}
                       elevationBounds={elevationBounds}
                       showFlowAnimation={showFlowAnimation}
@@ -1257,7 +1288,7 @@ export function Factory3DModal() {
 
                   {/* Top-Left HUD: Floor / Z-Slice dual-thumb range slider */}
                   {floors.length > 0 && (
-                    <div className="pointer-events-auto absolute left-4 top-4 z-10">
+                    <div className="pointer-events-auto absolute left-4 top-4 z-[45]">
                       <DualThumbFloorSlider
                         floors={floors}
                         range={floorRange3D}
@@ -1267,14 +1298,14 @@ export function Factory3DModal() {
                   )}
 
                   {/* Bottom-Left HUD: Color Legend */}
-                  <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-10 max-w-xs rounded-lg px-3 py-2.5 shadow-xl">
-                    <div className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[45] max-w-xs rounded-lg px-3 py-2.5 shadow-xl">
+                    <div className="mb-1.5 font-mono text-[11px] uppercase tracking-wider text-slate-400">
                       {colorMode3D === 'health'
                         ? 'Building Health Legend'
                         : 'Machine Category Legend'}
                     </div>
                     {colorMode3D === 'health' ? (
-                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[10px]">
+                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px]">
                         {Object.values(HEALTH_3D_COLORS).map((spec) => (
                           <div key={spec.key} className="flex items-center gap-1.5">
                             <span
@@ -1283,13 +1314,13 @@ export function Factory3DModal() {
                             />
                             <span className="truncate text-slate-200">{spec.label}</span>
                             {spec.inferred && (
-                              <span className="text-[9px] text-cyan-300">(inf)</span>
+                              <span className="text-[11px] text-cyan-300">(inf)</span>
                             )}
                           </div>
                         ))}
                       </div>
                     ) : (
-                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[10px]">
+                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px]">
                         {activeCategories.map((spec) => (
                           <div key={spec.key} className="flex items-center gap-1.5">
                             <span
@@ -1301,7 +1332,7 @@ export function Factory3DModal() {
                         ))}
                       </div>
                     )}
-                    <div className="mt-2 border-t border-[#1e2a3d] pt-1.5 font-mono text-[9px] text-slate-500">
+                    <div className="mt-2 border-t border-[#1e2a3d] pt-1.5 font-mono text-[11px] text-slate-400">
                       Left-drag orbit, right-drag pan, scroll zoom, click machine or belt to inspect.
                     </div>
                   </div>

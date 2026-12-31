@@ -4,9 +4,11 @@ export type FactoryInspectMode = '3d' | 'flow2d';
 export type ColorMode3D = 'health' | 'category';
 export type CameraPreset3D = 'isometric' | 'top' | 'reset';
 export type LabelMode3D = 'stations_rows' | 'problems_only' | 'off';
+export type LabelScale3D = 'sm' | 'md' | 'lg';
 export type MacroTransportFilter = 'all' | 'train' | 'belt' | 'pipe' | 'drone';
 
 const LABEL_MODE_3D_KEY = 'satisfactory_mapper_label_mode_3d';
+const LABEL_SCALE_3D_KEY = 'satisfactory_mapper_label_scale_3d';
 
 function loadLabelMode3D(): LabelMode3D {
   try {
@@ -23,6 +25,26 @@ function loadLabelMode3D(): LabelMode3D {
 function saveLabelMode3D(mode: LabelMode3D): void {
   try {
     window.localStorage.setItem(LABEL_MODE_3D_KEY, mode);
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
+
+function loadLabelScale3D(): LabelScale3D {
+  try {
+    const raw = window.localStorage.getItem(LABEL_SCALE_3D_KEY);
+    if (raw === 'sm' || raw === 'md' || raw === 'lg') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors in private mode
+  }
+  return 'md';
+}
+
+function saveLabelScale3D(scale: LabelScale3D): void {
+  try {
+    window.localStorage.setItem(LABEL_SCALE_3D_KEY, scale);
   } catch {
     // Ignore storage errors in private mode
   }
@@ -45,6 +67,7 @@ export interface View3DSlice {
   showFloorSlabs3D: boolean;
   colorMode3D: ColorMode3D;
   labelMode3D: LabelMode3D;
+  labelScale3D: LabelScale3D;
   hoveredTrainId3D: string | null;
   cameraPreset3D: CameraPreset3D;
   cameraPresetNonce: number;
@@ -68,6 +91,7 @@ export interface View3DSlice {
   setShowFloorSlabs3D: (enabled: boolean) => void;
   setColorMode3D: (mode: ColorMode3D) => void;
   setLabelMode3D: (mode: LabelMode3D) => void;
+  setLabelScale3D: (scale: LabelScale3D) => void;
   setHoveredTrainId3D: (trainId: string | null) => void;
   triggerCameraPreset3D: (preset: CameraPreset3D) => void;
   setMacroItemFilter: (itemClass: string | null) => void;
@@ -89,6 +113,7 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
   showFloorSlabs3D: true,
   colorMode3D: 'health',
   labelMode3D: loadLabelMode3D(),
+  labelScale3D: loadLabelScale3D(),
   hoveredTrainId3D: null,
   cameraPreset3D: 'isometric',
   cameraPresetNonce: 0,
@@ -153,6 +178,10 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
   setLabelMode3D: (labelMode3D) => {
     saveLabelMode3D(labelMode3D);
     set({ labelMode3D });
+  },
+  setLabelScale3D: (labelScale3D) => {
+    saveLabelScale3D(labelScale3D);
+    set({ labelScale3D });
   },
   setHoveredTrainId3D: (hoveredTrainId3D) => set({ hoveredTrainId3D }),
   triggerCameraPreset3D: (cameraPreset3D) =>

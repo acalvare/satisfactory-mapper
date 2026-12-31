@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type ComponentRef,
 } from 'react';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
@@ -14,6 +15,7 @@ import type {
   CameraPreset3D,
   ColorMode3D,
   LabelMode3D,
+  LabelScale3D,
   Selected3DEntity,
 } from '../../store/slices/view3dSlice';
 import {
@@ -125,6 +127,7 @@ export interface FactoryScene3DProps {
   visibleFloors: FloorLevel3D[];
   colorMode: ColorMode3D;
   labelMode?: LabelMode3D;
+  labelScale?: LabelScale3D;
   floorRange?: [number, number] | null;
   elevationBounds?: FloorElevationBounds | null;
   showFlowAnimation: boolean;
@@ -141,6 +144,24 @@ export interface FactoryScene3DProps {
 }
 
 const EMPTY_STRING_SET = new Set<string>();
+
+const LABEL_SCALE_FACTORS: Record<LabelScale3D, number> = {
+  sm: 0.88,
+  md: 1.0,
+  lg: 1.18,
+};
+
+function getLabelScaleStyle(
+  labelScale: LabelScale3D,
+  origin = 'center center',
+): CSSProperties | undefined {
+  const factor = LABEL_SCALE_FACTORS[labelScale] ?? 1.0;
+  if (factor === 1.0) return undefined;
+  return {
+    transform: `scale(${factor})`,
+    transformOrigin: origin,
+  };
+}
 
 function safeQuat(q?: [number, number, number, number] | null): THREE.Quaternion {
   if (!q || q.length < 4) return new THREE.Quaternion();
@@ -746,9 +767,13 @@ function FlowPulsesLayer({
 function FloorSlabsLayer({
   floors,
   bounds,
+  labelMode,
+  labelScale,
 }: {
   floors: FloorLevel3D[];
   bounds: SceneBoundsInfo;
+  labelMode: LabelMode3D;
+  labelScale: LabelScale3D;
 }) {
   const slabWidth = bounds.spanX + 16;
   const slabDepth = bounds.spanZ + 16;
@@ -788,15 +813,20 @@ function FloorSlabsLayer({
           <lineSegments rotation={[-Math.PI / 2, 0, 0]} geometry={borderGeo}>
             <lineBasicMaterial color="#2c4466" transparent opacity={0.65} />
           </lineSegments>
-          <Html
-            position={[-slabWidth * 0.5 + 2, 0.4, -slabDepth * 0.5 + 2]}
-            distanceFactor={90}
-            style={{ pointerEvents: 'none' }}
-          >
-            <div className="whitespace-nowrap rounded border border-sky-500/30 bg-[#080d16]/85 px-2 py-0.5 font-mono text-[10px] text-sky-300 shadow">
-              {floor.label} ({floor.machine_count})
-            </div>
-          </Html>
+          {labelMode !== 'off' && (
+            <Html
+              position={[-slabWidth * 0.5 + 2, 0.4, -slabDepth * 0.5 + 2]}
+              zIndexRange={[20, 0]}
+              style={{ pointerEvents: 'none' }}
+            >
+              <div
+                style={getLabelScaleStyle(labelScale, 'left top')}
+                className="whitespace-nowrap rounded border border-sky-500/40 bg-[#080d16]/92 px-2.5 py-1 font-mono text-xs font-medium text-sky-200 shadow-lg backdrop-blur-sm"
+              >
+                {floor.label} ({floor.machine_count})
+              </div>
+            </Html>
+          )}
         </group>
       ))}
     </group>
@@ -1169,10 +1199,12 @@ function StationGhostConsist({
 function StationBayVisual({
   bay,
   labelMode,
+  labelScale,
   highlighted,
 }: {
   bay: StationBayOverlay3D;
   labelMode: LabelMode3D;
+  labelScale: LabelScale3D;
   highlighted: boolean;
 }) {
   const quat = useMemo(() => safeQuat(bay.quat), [bay.quat]);
@@ -1268,20 +1300,21 @@ function StationBayVisual({
       {labelMode === 'stations_rows' && (
         <Html
           position={[0, 24.6, -9.8]}
-          distanceFactor={92}
           center
+          zIndexRange={[20, 0]}
           style={{ pointerEvents: 'none' }}
         >
           <div
-            className={`whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[10px] shadow-lg backdrop-blur-sm ${
+            style={getLabelScaleStyle(labelScale)}
+            className={`whitespace-nowrap rounded border px-2 py-1 font-mono text-xs shadow-lg backdrop-blur-sm ${
               highlighted
                 ? 'border-sky-400 bg-[#071324]/95 text-sky-100'
-                : 'border-[#253650] bg-[#080d16]/88 text-slate-200'
+                : 'border-[#253650] bg-[#080d16]/92 text-slate-200'
             }`}
           >
             <div className="flex items-center gap-1.5">
               <span
-                className={`rounded px-1 text-[9px] font-semibold ${
+                className={`rounded px-1.5 py-0.5 text-[11px] font-semibold leading-none ${
                   isUnload
                     ? 'bg-sky-500/20 text-sky-300'
                     : 'bg-emerald-500/20 text-emerald-300'
@@ -1291,15 +1324,15 @@ function StationBayVisual({
               </span>
               {bay.item_color && (
                 <span
-                  className="inline-block h-2 w-2 shrink-0 rounded-full"
+                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
                   style={{ backgroundColor: bay.item_color }}
                 />
               )}
-              <span className="max-w-[110px] truncate font-medium text-slate-100">
+              <span className="max-w-[140px] truncate font-medium text-slate-100">
                 {bay.item_name || 'Empty'}
               </span>
             </div>
-            <div className="mt-0.5 flex items-center justify-between gap-2 text-[9px] text-slate-400">
+            <div className="mt-0.5 flex items-center justify-between gap-2.5 text-[11px] text-slate-300">
               <span>
                 {formatCompactRate(bay.live_rate_per_min)}
                 {bay.kind === 'fluid' ? ' m3/m' : '/m'}
@@ -1318,6 +1351,7 @@ function StationBayVisual({
 function StationsOverlayLayer({
   stations,
   labelMode,
+  labelScale,
   elevationBounds,
   hoveredTrainId,
   highlightedBayIds,
@@ -1326,6 +1360,7 @@ function StationsOverlayLayer({
 }: {
   stations: StationOverlay3D[];
   labelMode: LabelMode3D;
+  labelScale: LabelScale3D;
   elevationBounds: FloorElevationBounds | null;
   hoveredTrainId: string | null;
   highlightedBayIds: Set<string>;
@@ -1389,6 +1424,7 @@ function StationsOverlayLayer({
                 key={bay.platform_id}
                 bay={bay}
                 labelMode={labelMode}
+                labelScale={labelScale}
                 highlighted={highlightedBayIds.has(bay.platform_id)}
               />
             ))}
@@ -1401,45 +1437,46 @@ function StationsOverlayLayer({
                   station.pos_m[1] + 23.0,
                   station.pos_m[2],
                 ]}
-                distanceFactor={98}
                 center
+                zIndexRange={[20, 0]}
               >
                 <div
-                  className={`min-w-[168px] max-w-[260px] rounded-md border px-2.5 py-1.5 font-mono text-[10px] shadow-xl backdrop-blur-md transition ${
+                  style={getLabelScaleStyle(labelScale)}
+                  className={`min-w-[200px] max-w-[300px] rounded-md border px-3 py-2 font-mono text-xs shadow-xl backdrop-blur-md transition ${
                     hoveredVisitingTrain
                       ? 'border-sky-400 bg-[#071324]/95'
                       : 'border-[#2a3d5a] bg-[#080d16]/92'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span
-                        className={`shrink-0 rounded border px-1 py-0.5 text-[9px] font-bold leading-none ${dirBadgeClass}`}
+                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] font-bold leading-none ${dirBadgeClass}`}
                       >
                         {dirUpper}
                       </span>
                       {station.direction_mismatch && (
                         <span
-                          className="shrink-0 rounded border border-amber-400/60 bg-amber-500/20 px-1 py-0.5 text-[9px] font-bold leading-none text-amber-200"
+                          className="shrink-0 rounded border border-amber-400/60 bg-amber-500/20 px-1.5 py-0.5 text-[11px] font-bold leading-none text-amber-200"
                           title="Station name direction disagrees with physical bay load/unload mode"
                         >
                           !
                         </span>
                       )}
                       <span
-                        className="truncate text-[11px] font-semibold text-slate-100"
+                        className="truncate text-[13px] font-semibold text-slate-100"
                         title={station.raw_name}
                       >
                         {station.concise_label || station.raw_name}
                       </span>
                     </div>
-                    <span className="shrink-0 text-[10px] font-semibold text-emerald-300">
+                    <span className="shrink-0 text-xs font-semibold text-emerald-300">
                       {formatCompactRate(station.total_live_rate_per_min)}/m
                     </span>
                   </div>
 
                   {visiting.length > 0 && (
-                    <div className="mt-1.5 flex flex-wrap gap-1">
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
                       {visiting.map((vt) => {
                         const isHovered = hoveredTrainId === vt.train_id;
                         const isDocked =
@@ -1455,7 +1492,7 @@ function StationsOverlayLayer({
                               evt.stopPropagation();
                               onSelectTrain?.(vt.train_id);
                             }}
-                            className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] transition ${
+                            className={`flex items-center gap-1.5 rounded border px-2 py-0.5 text-[11px] transition ${
                               isHovered
                                 ? 'border-sky-300 bg-sky-500/30 text-white'
                                 : 'border-[#253650] bg-[#0e1726] text-slate-200 hover:border-sky-400/70 hover:text-sky-100'
@@ -1468,7 +1505,7 @@ function StationsOverlayLayer({
                                 title="Docked at save"
                               />
                             )}
-                            <span className="max-w-[110px] truncate">
+                            <span className="max-w-[140px] truncate">
                               {vt.train_name}
                             </span>
                           </button>
@@ -1490,10 +1527,12 @@ function RecipeBanksLayer({
   banks,
   floors,
   floorRange,
+  labelScale,
 }: {
   banks: RecipeBank3D[];
   floors: FloorLevel3D[];
   floorRange: [number, number] | null;
+  labelScale: LabelScale3D;
 }) {
   const floorZByIndex = useMemo(() => {
     const map = new Map<number, number>();
@@ -1529,23 +1568,26 @@ function RecipeBanksLayer({
           <Html
             key={bank.bank_id}
             position={[bank.pos_m[0], bank.pos_m[1] + yLift, bank.pos_m[2]]}
-            distanceFactor={96}
             center
+            zIndexRange={[20, 0]}
             style={{ pointerEvents: 'none' }}
           >
-            <div className="whitespace-nowrap rounded border border-[#243652] bg-[#080d16]/90 px-2 py-1 font-mono text-[10px] shadow-lg backdrop-blur-sm">
-              <div className="flex items-center gap-1.5">
+            <div
+              style={getLabelScaleStyle(labelScale)}
+              className="whitespace-nowrap rounded border border-[#243652] bg-[#080d16]/92 px-2.5 py-1.5 font-mono text-xs shadow-lg backdrop-blur-sm"
+            >
+              <div className="flex items-center gap-2">
                 <span
                   className="inline-block h-2.5 w-2.5 shrink-0 rounded-sm"
                   style={{
                     backgroundColor: bank.output_item_color || healthHex,
                   }}
                 />
-                <span className="font-semibold text-slate-100">
+                <span className="text-[13px] font-semibold text-slate-100">
                   {bank.machine_count}x {bank.building_name}: {bank.recipe_name}
                 </span>
                 <span
-                  className="ml-1 rounded px-1 py-0.5 text-[9px] font-semibold"
+                  className="ml-1 rounded px-1.5 py-0.5 text-[11px] font-semibold"
                   style={{
                     color: healthHex,
                     backgroundColor: `${healthHex}22`,
@@ -1555,7 +1597,7 @@ function RecipeBanksLayer({
                 </span>
               </div>
               {ioLine && (
-                <div className="mt-0.5 text-[9px] text-slate-300">
+                <div className="mt-0.5 text-[11px] text-slate-300">
                   {ioLine}
                 </div>
               )}
@@ -1605,8 +1647,10 @@ function describeMachineProblem(b: BuildingInstance3DWithOverlays): {
 
 function ProblemBadgesLayer({
   buildings,
+  labelScale,
 }: {
   buildings: BuildingInstance3DWithOverlays[];
+  labelScale: LabelScale3D;
 }) {
   const problemBuildings = useMemo(() => {
     const priority: Record<string, number> = {
@@ -1621,11 +1665,15 @@ function ProblemBadgesLayer({
           b.health_status === 'back_pressured' ||
           b.health_status === 'unpowered',
       )
-      .sort(
-        (a, b) =>
-          (priority[a.health_status] ?? 9) - (priority[b.health_status] ?? 9),
-      )
-      .slice(0, 120);
+      .sort((a, b) => {
+        const pDiff =
+          (priority[a.health_status] ?? 9) - (priority[b.health_status] ?? 9);
+        if (pDiff !== 0) return pDiff;
+        const effDiff = (a.efficiency_5m ?? 0) - (b.efficiency_5m ?? 0);
+        if (effDiff !== 0) return effDiff;
+        return a.actor_id.localeCompare(b.actor_id);
+      })
+      .slice(0, 24);
   }, [buildings]);
 
   if (problemBuildings.length === 0) return null;
@@ -1639,15 +1687,16 @@ function ProblemBadgesLayer({
           <Html
             key={`prob-${b.actor_id}`}
             position={[b.pos_m[0], b.pos_m[1] + sy + 1.8, b.pos_m[2]]}
-            distanceFactor={86}
             center
+            zIndexRange={[20, 0]}
             style={{ pointerEvents: 'none' }}
           >
             <div
-              className={`whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[9px] shadow-lg backdrop-blur-sm ${info.toneClass}`}
+              style={getLabelScaleStyle(labelScale)}
+              className={`whitespace-nowrap rounded border px-2 py-0.5 font-mono text-[11px] shadow-lg backdrop-blur-sm ${info.toneClass}`}
             >
               <span className="font-bold">{info.tag}</span>
-              <span className="mx-1 opacity-60">:</span>
+              <span className="mx-1 opacity-70">:</span>
               <span>{info.detail}</span>
             </div>
           </Html>
@@ -1659,8 +1708,10 @@ function ProblemBadgesLayer({
 
 function MachinePortIOPills({
   building,
+  labelScale,
 }: {
   building: BuildingInstance3DWithOverlays;
+  labelScale: LabelScale3D;
 }) {
   const inputs = building.inputs_io ?? [];
   const outputs = building.outputs_io ?? [];
@@ -1692,12 +1743,12 @@ function MachinePortIOPills({
     return (
       <div
         key={`${direction}-${port.item_class ?? port.item_name}-${idx}`}
-        className={`rounded border px-2 py-1 font-mono text-[10px] shadow-md ${pillClass}`}
+        className={`rounded border px-2.5 py-1.5 font-mono text-xs shadow-md ${pillClass}`}
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2.5">
           <div className="flex min-w-0 items-center gap-1.5">
             <span
-              className={`rounded px-1 text-[8px] font-bold ${
+              className={`rounded px-1.5 py-0.5 text-[11px] font-bold leading-none ${
                 direction === 'IN'
                   ? isStarving
                     ? 'bg-rose-500/30 text-rose-200'
@@ -1711,28 +1762,28 @@ function MachinePortIOPills({
             </span>
             {port.item_color && (
               <span
-                className="inline-block h-2 w-2 shrink-0 rounded-full"
+                className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
                 style={{ backgroundColor: port.item_color }}
               />
             )}
-            <span className="max-w-[115px] truncate font-medium">
+            <span className="max-w-[150px] truncate font-medium">
               {port.item_name}
             </span>
           </div>
-          <span className="shrink-0 text-[9px] tabular-nums">
+          <span className="shrink-0 text-[11px] tabular-nums">
             {formatCompactRate(port.live_per_min)}/{formatCompactRate(port.max_per_min)}
             {unit}
           </span>
         </div>
         {fillPct !== null && (
           <div className="mt-1 flex items-center gap-1.5">
-            <div className="h-1 flex-1 overflow-hidden rounded-full bg-slate-800/90">
+            <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-800/90">
               <div
                 className="h-full rounded-full"
                 style={{ width: `${fillPct}%`, backgroundColor: barColor }}
               />
             </div>
-            <span className="w-7 text-right text-[8px] opacity-80">
+            <span className="w-8 text-right text-[11px] opacity-85">
               {Math.round(fillPct)}%
             </span>
           </div>
@@ -1744,28 +1795,31 @@ function MachinePortIOPills({
   return (
     <Html
       position={[building.pos_m[0], building.pos_m[1] + sy + 2.6, building.pos_m[2]]}
-      distanceFactor={84}
       center
+      zIndexRange={[40, 20]}
       style={{ pointerEvents: 'none' }}
     >
-      <div className="flex flex-col gap-1 rounded-md border border-sky-500/40 bg-[#060b14]/90 p-1.5 shadow-2xl backdrop-blur-md">
-        <div className="flex items-center justify-between gap-2 px-1 font-mono text-[9px] text-slate-300">
-          <span className="max-w-[180px] truncate font-semibold text-slate-100">
+      <div
+        style={getLabelScaleStyle(labelScale)}
+        className="flex flex-col gap-1.5 rounded-md border border-sky-500/45 bg-[#080d16]/92 p-2 shadow-2xl backdrop-blur-md"
+      >
+        <div className="flex items-center justify-between gap-2.5 px-1 font-mono text-xs text-slate-300">
+          <span className="max-w-[240px] truncate text-[13px] font-semibold text-slate-100">
             {building.building_name}
             {building.recipe_name ? `: ${building.recipe_name}` : ''}
           </span>
-          <span className="shrink-0 text-emerald-300">
+          <span className="shrink-0 font-semibold text-emerald-300">
             {Math.round(building.efficiency_5m)}%
           </span>
         </div>
-        <div className="flex items-start gap-1.5">
+        <div className="flex items-start gap-2">
           {inputs.length > 0 && (
-            <div className="flex min-w-[155px] flex-col gap-1">
+            <div className="flex min-w-[200px] flex-col gap-1.5">
               {inputs.map((p, idx) => renderPortRow(p, 'IN', idx))}
             </div>
           )}
           {outputs.length > 0 && (
-            <div className="flex min-w-[155px] flex-col gap-1">
+            <div className="flex min-w-[200px] flex-col gap-1.5">
               {outputs.map((p, idx) => renderPortRow(p, 'OUT', idx))}
             </div>
           )}
@@ -1778,9 +1832,11 @@ function MachinePortIOPills({
 function BoundaryCapItem({
   cap,
   showLabel,
+  labelScale,
 }: {
   cap: BoundaryCap3D;
   showLabel: boolean;
+  labelScale: LabelScale3D;
 }) {
   const color =
     cap.item_color || (cap.flow_role === 'source' ? '#10b981' : '#f59e0b');
@@ -1841,14 +1897,17 @@ function BoundaryCapItem({
       {showLabel && (
         <Html
           position={[0, 3.0, 0]}
-          distanceFactor={88}
           center
+          zIndexRange={[20, 0]}
           style={{ pointerEvents: 'none' }}
         >
-          <div className="whitespace-nowrap rounded border border-[#2a3f5f] bg-[#080d16]/92 px-2 py-0.5 font-mono text-[10px] shadow-lg backdrop-blur-sm">
+          <div
+            style={getLabelScaleStyle(labelScale)}
+            className="whitespace-nowrap rounded border border-[#2a3f5f] bg-[#080d16]/92 px-2.5 py-1 font-mono text-xs shadow-lg backdrop-blur-sm"
+          >
             <div className="flex items-center gap-1.5">
               <span
-                className={`rounded px-1 text-[8px] font-bold ${
+                className={`rounded px-1.5 py-0.5 text-[11px] font-bold leading-none ${
                   isSource
                     ? 'bg-emerald-500/20 text-emerald-300'
                     : 'bg-amber-500/20 text-amber-300'
@@ -1857,13 +1916,13 @@ function BoundaryCapItem({
                 {isSource ? 'SRC' : 'SINK'}
               </span>
               <span
-                className="inline-block h-2 w-2 shrink-0 rounded-full"
+                className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
                 style={{ backgroundColor: color }}
               />
               <span className="font-semibold text-slate-100">{cap.label}</span>
             </div>
             {cap.detail && (
-              <div className="mt-0.5 text-[9px] text-slate-400">{cap.detail}</div>
+              <div className="mt-0.5 text-[11px] text-slate-300">{cap.detail}</div>
             )}
           </div>
         </Html>
@@ -1875,10 +1934,12 @@ function BoundaryCapItem({
 function BoundaryCapsLayer({
   caps,
   labelMode,
+  labelScale,
   elevationBounds,
 }: {
   caps: BoundaryCap3D[];
   labelMode: LabelMode3D;
+  labelScale: LabelScale3D;
   elevationBounds: FloorElevationBounds | null;
 }) {
   const visibleCaps = useMemo(() => {
@@ -1899,6 +1960,7 @@ function BoundaryCapsLayer({
           key={cap.cap_id}
           cap={cap}
           showLabel={labelMode !== 'off'}
+          labelScale={labelScale}
         />
       ))}
     </group>
@@ -1913,6 +1975,7 @@ function SceneContents({
   visibleFloors,
   colorMode,
   labelMode = 'stations_rows',
+  labelScale = 'md',
   floorRange = null,
   elevationBounds = null,
   showFlowAnimation,
@@ -2127,7 +2190,12 @@ function SceneContents({
 
       {/* Translucent floor slabs */}
       {showFloorSlabs && visibleFloors.length > 0 && (
-        <FloorSlabsLayer floors={visibleFloors} bounds={bounds} />
+        <FloorSlabsLayer
+          floors={visibleFloors}
+          bounds={bounds}
+          labelMode={labelMode}
+          labelScale={labelScale}
+        />
       )}
 
       {/* GPU-instanced stylized buildings grouped by procedural archetype */}
@@ -2179,6 +2247,7 @@ function SceneContents({
         <StationsOverlayLayer
           stations={extLayout.stations_3d ?? []}
           labelMode={labelMode}
+          labelScale={labelScale}
           elevationBounds={elevationBounds}
           hoveredTrainId={hoveredTrainId}
           highlightedBayIds={hoveredTrainHighlight?.bayIds ?? EMPTY_STRING_SET}
@@ -2192,6 +2261,7 @@ function SceneContents({
         <BoundaryCapsLayer
           caps={extLayout.boundary_caps ?? []}
           labelMode={labelMode}
+          labelScale={labelScale}
           elevationBounds={elevationBounds}
         />
       )}
@@ -2202,14 +2272,23 @@ function SceneContents({
           banks={extLayout.recipe_banks ?? []}
           floors={visibleFloors}
           floorRange={floorRange}
+          labelScale={labelScale}
         />
       )}
       {labelMode === 'problems_only' && (
-        <ProblemBadgesLayer buildings={extVisibleBuildings} />
+        <ProblemBadgesLayer
+          buildings={extVisibleBuildings}
+          labelScale={labelScale}
+        />
       )}
 
       {/* Hover / click port-level I/O rate & buffer-fill pills */}
-      {inspectedIOBuilding && <MachinePortIOPills building={inspectedIOBuilding} />}
+      {inspectedIOBuilding && (
+        <MachinePortIOPills
+          building={inspectedIOBuilding}
+          labelScale={labelScale}
+        />
+      )}
 
       {/* Cubic Hermite belt & pipe tubes */}
       {preparedSplines.map((ps) => (
