@@ -1,7 +1,9 @@
 import {
   Component,
+  useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ErrorInfo,
   type ReactNode,
@@ -10,10 +12,17 @@ import {
   AlertTriangle,
   ArrowUpDown,
   Box,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
   Compass,
   Crosshair,
+  Droplets,
   Eye,
   EyeOff,
+  Focus,
+  Gauge,
   GitBranch,
   Layers,
   Palette,
@@ -23,7 +32,9 @@ import {
   RotateCcw,
   Sparkles,
   Tag,
+  Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   api,
@@ -40,6 +51,16 @@ import {
 } from '../../components/telemetry';
 import { FactoryFlow2D } from './FactoryFlow2D';
 import { FactoryScene3D } from './FactoryScene3D';
+import {
+  computeOverlayBounds,
+  extractFixOverlays,
+  getHopEfficiencyHex,
+  toTuple3,
+  type DiagnosticFixOverlay3D,
+  type DiagnosticFixStep3D,
+  type DiagnosticMachineHop3D,
+  type OverlayCameraTarget,
+} from './FixOverlay3D';
 import {
   classifyBuildingArchetype,
   getArchetypeLabel,
@@ -638,6 +659,353 @@ function InspectorSidePanel({
   );
 }
 
+function getOverlayKindMeta(kind: string): {
+  label: string;
+  badgeClass: string;
+  icon: 'droplets' | 'zap' | 'gauge';
+} {
+  switch (kind) {
+    case 'fluid_sloshing':
+      return {
+        label: 'Fluid Sloshing',
+        badgeClass: 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200',
+        icon: 'droplets',
+      };
+    case 'mk1_pipe_bottleneck':
+      return {
+        label: 'Mk.1 Pipe Bottleneck',
+        badgeClass: 'border-rose-400/50 bg-rose-500/15 text-rose-200',
+        icon: 'gauge',
+      };
+    case 'headlift_deficit':
+      return {
+        label: 'Headlift Deficit',
+        badgeClass: 'border-orange-400/50 bg-orange-500/15 text-orange-200',
+        icon: 'gauge',
+      };
+    case 'isolated_generators':
+      return {
+        label: 'Dead-Circuit Gens',
+        badgeClass: 'border-fuchsia-400/50 bg-fuchsia-500/15 text-fuchsia-200',
+        icon: 'zap',
+      };
+    default:
+      return {
+        label: kind.replace(/_/g, ' '),
+        badgeClass: 'border-amber-400/50 bg-amber-500/15 text-amber-200',
+        icon: 'gauge',
+      };
+  }
+}
+
+function OverlayKindIcon({
+  kind,
+  className = 'h-3.5 w-3.5',
+}: {
+  kind: string;
+  className?: string;
+}) {
+  const meta = getOverlayKindMeta(kind);
+  if (meta.icon === 'droplets') return <Droplets className={className} />;
+  if (meta.icon === 'zap') return <Zap className={className} />;
+  return <Gauge className={className} />;
+}
+
+function FixChecklistHUD({
+  overlay,
+  overlayIndex,
+  overlayCount,
+  collapsed,
+  activeStepNumber,
+  onToggleCollapse,
+  onSelectStep,
+  onSelectHop,
+  onFrameWholeFix,
+  onPrevOverlay,
+  onNextOverlay,
+  onExitFocus,
+}: {
+  overlay: DiagnosticFixOverlay3D;
+  overlayIndex: number;
+  overlayCount: number;
+  collapsed: boolean;
+  activeStepNumber: number | null;
+  onToggleCollapse: () => void;
+  onSelectStep: (step: DiagnosticFixStep3D) => void;
+  onSelectHop: (hop: DiagnosticMachineHop3D) => void;
+  onFrameWholeFix: () => void;
+  onPrevOverlay: () => void;
+  onNextOverlay: () => void;
+  onExitFocus: () => void;
+}) {
+  const kindMeta = getOverlayKindMeta(overlay.kind);
+  const sortedHops = useMemo(
+    () => [...(overlay.machine_hops ?? [])].sort((a, b) => a.hop_index - b.hop_index),
+    [overlay.machine_hops],
+  );
+  const severityTone =
+    overlay.severity === 'critical'
+      ? 'border-rose-500/55 bg-rose-500/20 text-rose-200'
+      : overlay.severity === 'warning'
+        ? 'border-amber-500/55 bg-amber-500/20 text-amber-200'
+        : 'border-sky-500/50 bg-sky-500/15 text-sky-200';
+
+  const fb = overlay.fuel_budget;
+
+  return (
+    <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[46] flex max-h-[68vh] w-[372px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg border border-amber-500/45 bg-[#080d16]/95 shadow-2xl backdrop-blur-md">
+      {/* Header */}
+      <div className="flex items-start justify-between gap-2 border-b border-[#1e2a3d] bg-[#0c1422] px-3 py-2.5">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider">
+            <span className={`rounded border px-1.5 py-0.5 font-bold ${severityTone}`}>
+              {overlay.severity}
+            </span>
+            <span
+              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-semibold ${kindMeta.badgeClass}`}
+            >
+              <OverlayKindIcon kind={overlay.kind} className="h-3 w-3" />
+              {kindMeta.label}
+            </span>
+            {overlayCount > 1 && (
+              <span className="text-slate-400">
+                {overlayIndex + 1}/{overlayCount}
+              </span>
+            )}
+          </div>
+          <h3 className="mt-1 text-xs font-semibold leading-snug text-slate-100">
+            {overlay.title}
+          </h3>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onToggleCollapse}
+            className="rounded border border-[#24344d] bg-[#101827] p-1 text-slate-300 hover:border-slate-500 hover:text-white"
+            title={collapsed ? 'Expand Fix Checklist' : 'Collapse Fix Checklist'}
+            aria-label={collapsed ? 'Expand Fix Checklist' : 'Collapse Fix Checklist'}
+          >
+            {collapsed ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={onExitFocus}
+            className="rounded border border-[#24344d] bg-[#101827] p-1 text-slate-300 hover:border-rose-400/70 hover:text-rose-200"
+            title="Exit Focus Mode"
+            aria-label="Exit Focus Mode"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <>
+          <div className="flex-1 space-y-3 overflow-y-auto px-3 py-2.5 text-xs">
+            {/* Summary & fluid stats */}
+            <div className="space-y-1.5">
+              <p className="leading-relaxed text-slate-300">{overlay.summary}</p>
+              {(overlay.pipe_network_id !== null &&
+                overlay.pipe_network_id !== undefined) ||
+              overlay.demand_m3_min ||
+              overlay.min_cut_cap_m3_min ? (
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                  {overlay.pipe_network_id !== null &&
+                    overlay.pipe_network_id !== undefined && (
+                      <span className="rounded border border-[#23334b] bg-[#0e1624] px-1.5 py-0.5 text-slate-300">
+                        Pipe Net #{overlay.pipe_network_id}
+                      </span>
+                    )}
+                  {overlay.fluid_item_name && (
+                    <span className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-cyan-200">
+                      {overlay.fluid_item_name}
+                    </span>
+                  )}
+                  {overlay.demand_m3_min !== null &&
+                    overlay.demand_m3_min !== undefined && (
+                      <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-amber-200">
+                        Demand {formatNumber(overlay.demand_m3_min, 0)} m3/m
+                      </span>
+                    )}
+                  {overlay.min_cut_cap_m3_min !== null &&
+                    overlay.min_cut_cap_m3_min !== undefined && (
+                      <span className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-rose-200">
+                        Cap {formatNumber(overlay.min_cut_cap_m3_min, 0)} m3/m
+                      </span>
+                    )}
+                </div>
+              ) : null}
+            </div>
+
+            {/* Mini Hop Heat Strip for Fluid Sloshing */}
+            {sortedHops.length > 0 && (
+              <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2">
+                <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  <span>Manifold Hop Heat (#{sortedHops[0].hop_index} to #{sortedHops[sortedHops.length - 1].hop_index})</span>
+                  <span>Click hop to focus</span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {sortedHops.map((hop) => {
+                    const hex = getHopEfficiencyHex(hop.efficiency_pct);
+                    return (
+                      <button
+                        key={`${hop.actor_id}-${hop.hop_index}`}
+                        type="button"
+                        onClick={() => onSelectHop(hop)}
+                        title={`Hop #${hop.hop_index}: ${Math.round(hop.efficiency_pct)}% eff, ${formatNumber(hop.fluid_buffer_m3, 1)} m3 buf (click to center camera)`}
+                        className="flex h-6 min-w-[26px] items-center justify-center rounded border border-black/40 px-1 font-mono text-[10px] font-bold text-slate-950 transition hover:scale-105 hover:ring-1 hover:ring-white"
+                        style={{ backgroundColor: hex }}
+                      >
+                        #{hop.hop_index}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-sm bg-emerald-500" />
+                    &gt;=95%
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-sm bg-yellow-500" />
+                    70-94%
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-sm bg-orange-500" />
+                    40-69%
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-sm bg-rose-500" />
+                    &lt;40%
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Fuel-Budget Split Pills for Dead-Circuit Generators */}
+            {fb && (
+              <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2.5">
+                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                  {fb.dismantle_count > 0 && (
+                    <span className="rounded border border-rose-400/70 bg-rose-500/20 px-2 py-0.5 font-bold text-rose-200">
+                      Dismantle {fb.dismantle_count}
+                    </span>
+                  )}
+                  {fb.wire_count > 0 && (
+                    <span className="rounded border border-emerald-400/70 bg-emerald-500/20 px-2 py-0.5 font-bold text-emerald-200">
+                      Wire {fb.wire_count}
+                    </span>
+                  )}
+                  <span className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-sky-200">
+                    Budget {fb.max_supported_gens}/{fb.total_built_gens} gens
+                  </span>
+                </div>
+                <div className="mt-1.5 font-mono text-[11px] text-slate-300">
+                  Burning{' '}
+                  <span className="font-semibold text-amber-300">
+                    {formatNumber(fb.wasted_fuel_per_min, 1)}/m {fb.fuel_item_name}
+                  </span>{' '}
+                  on dead circuits ({formatMw(fb.wasted_capacity_mw)} offline)
+                </div>
+              </div>
+            )}
+
+            {/* Numbered Clickable Fix Steps */}
+            {(overlay.steps?.length ?? 0) > 0 && (
+              <div className="space-y-1.5">
+                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  Fix Checklist (click step to focus camera)
+                </div>
+                {overlay.steps.map((step) => {
+                  const isActive = activeStepNumber === step.step_number;
+                  return (
+                    <button
+                      key={step.step_number}
+                      type="button"
+                      onClick={() => onSelectStep(step)}
+                      className={`group flex w-full items-start gap-2 rounded-md border p-2 text-left transition ${
+                        isActive
+                          ? 'border-sky-400/80 bg-sky-500/15'
+                          : 'border-[#1e2a3d] bg-[#0c1320] hover:border-amber-400/60 hover:bg-[#101a2c]'
+                      }`}
+                    >
+                      <span
+                        className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
+                          isActive
+                            ? 'bg-sky-400 text-slate-950'
+                            : 'bg-amber-500/20 text-amber-300 group-hover:bg-amber-400 group-hover:text-slate-950'
+                        }`}
+                      >
+                        {step.step_number}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-medium text-slate-100">
+                            {step.title}
+                          </span>
+                          <Focus className="h-3.5 w-3.5 shrink-0 text-slate-500 group-hover:text-amber-300" />
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-snug text-slate-400">
+                          {step.detail}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Footer Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] bg-[#0c1422] px-3 py-2 font-mono text-[11px]">
+            <button
+              type="button"
+              onClick={onFrameWholeFix}
+              className="inline-flex items-center gap-1.5 rounded border border-sky-500/45 bg-sky-500/15 px-2.5 py-1 text-sky-200 transition hover:bg-sky-500/25"
+            >
+              <Focus className="h-3.5 w-3.5" />
+              Frame Whole Fix
+            </button>
+            <div className="flex items-center gap-1.5">
+              {overlayCount > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={onPrevOverlay}
+                    className="rounded border border-[#24344d] bg-[#101827] px-2 py-1 text-slate-300 hover:border-slate-500 hover:text-white"
+                    title="Previous fix overlay"
+                  >
+                    Prev
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onNextOverlay}
+                    className="rounded border border-[#24344d] bg-[#101827] px-2 py-1 text-slate-300 hover:border-slate-500 hover:text-white"
+                    title="Next fix overlay"
+                  >
+                    Next
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={onExitFocus}
+                className="rounded border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 text-rose-200 transition hover:bg-rose-500/25"
+              >
+                Exit Focus Mode
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function Factory3DModal() {
   const factoryId = useAppStore((s) => s.inspect3DFactoryId);
   const inspectMode = useAppStore((s) => s.inspectMode);
@@ -666,6 +1034,41 @@ export function Factory3DModal() {
   const cameraPreset3D = useAppStore((s) => s.cameraPreset3D);
   const cameraPresetNonce = useAppStore((s) => s.cameraPresetNonce);
   const triggerCameraPreset3D = useAppStore((s) => s.triggerCameraPreset3D);
+
+  // Defensive integration with view3dSlice activeFixOverlayId / setActiveFixOverlayId
+  const storeActiveFixOverlayId = useAppStore(
+    (s) =>
+      (s as unknown as { activeFixOverlayId?: string | null })
+        .activeFixOverlayId ?? null,
+  );
+  const storeSetActiveFixOverlayId = useAppStore(
+    (s) =>
+      (s as unknown as {
+        setActiveFixOverlayId?: (id: string | null) => void;
+      }).setActiveFixOverlayId,
+  );
+  const [localFixOverlayId, setLocalFixOverlayId] = useState<string | null>(null);
+  const activeFixOverlayId = storeSetActiveFixOverlayId
+    ? storeActiveFixOverlayId
+    : localFixOverlayId;
+  const setActiveFixOverlayId = useCallback(
+    (id: string | null) => {
+      if (storeSetActiveFixOverlayId) {
+        storeSetActiveFixOverlayId(id);
+      } else {
+        setLocalFixOverlayId(id);
+      }
+    },
+    [storeSetActiveFixOverlayId],
+  );
+
+  const [fixMenuOpen, setFixMenuOpen] = useState(false);
+  const [checklistCollapsed, setChecklistCollapsed] = useState(false);
+  const [activeStepNumber, setActiveStepNumber] = useState<number | null>(null);
+  const [overlayCameraTarget, setOverlayCameraTarget] =
+    useState<OverlayCameraTarget | null>(null);
+  const cameraNonceRef = useRef(0);
+  const fixMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [layout, setLayout] = useState<FactoryLayout3D | null>(null);
   const [detail, setDetail] = useState<FactoryDetail | null>(null);
@@ -736,6 +1139,129 @@ export function Factory3DModal() {
 
   const activeLayout = layout && layout.factory_id === factoryId ? layout : null;
   const activeDetail = detail && detail.factory_id === factoryId ? detail : null;
+
+  const fixOverlays = useMemo(
+    () => extractFixOverlays(activeLayout),
+    [activeLayout],
+  );
+
+  const activeFixOverlayIndex = useMemo(() => {
+    if (!activeFixOverlayId || fixOverlays.length === 0) return -1;
+    const exact = fixOverlays.findIndex((o) => o.overlay_id === activeFixOverlayId);
+    if (exact >= 0) return exact;
+    if (activeFixOverlayId === '__first__') return 0;
+    return -1;
+  }, [activeFixOverlayId, fixOverlays]);
+
+  const activeFixOverlay =
+    activeFixOverlayIndex >= 0 ? fixOverlays[activeFixOverlayIndex] : null;
+
+  // Close Fix Overlays dropdown on outside click
+  useEffect(() => {
+    if (!fixMenuOpen) return;
+    const handlePointerDown = (evt: MouseEvent) => {
+      if (
+        fixMenuRef.current &&
+        evt.target instanceof Node &&
+        !fixMenuRef.current.contains(evt.target)
+      ) {
+        setFixMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    return () => window.removeEventListener('mousedown', handlePointerDown);
+  }, [fixMenuOpen]);
+
+  const frameOverlayWhole = useCallback(
+    (overlay: DiagnosticFixOverlay3D, layoutObj: FactoryLayout3D) => {
+      const box = computeOverlayBounds(
+        overlay,
+        layoutObj.instances ?? [],
+        layoutObj.splines ?? [],
+      );
+      if (!box) return;
+      cameraNonceRef.current += 1;
+      setOverlayCameraTarget({
+        pos: box.center,
+        radius: box.radius,
+        nonce: cameraNonceRef.current,
+      });
+    },
+    [],
+  );
+
+  // Auto-frame active overlay whenever it changes or layout finishes loading
+  useEffect(() => {
+    if (!activeFixOverlay || !activeLayout) {
+      setActiveStepNumber(null);
+      return;
+    }
+    setActiveStepNumber(null);
+    setChecklistCollapsed(false);
+    // Show all floors so problem pipes/beacons on any floor remain visible
+    setFloorRange3D(null);
+    frameOverlayWhole(activeFixOverlay, activeLayout);
+  }, [activeFixOverlay, activeLayout, frameOverlayWhole, setFloorRange3D]);
+
+  const handleSelectFixStep = useCallback(
+    (step: DiagnosticFixStep3D) => {
+      setActiveStepNumber(step.step_number);
+      let pt = toTuple3(step.focus_pos_local_m);
+      if (!pt && activeFixOverlay) {
+        const matchedBeacon = (activeFixOverlay.beacons ?? []).find(
+          (b) => b.step_number === step.step_number,
+        );
+        pt = toTuple3(matchedBeacon?.pos_local_m);
+      }
+      if (!pt) return;
+      cameraNonceRef.current += 1;
+      setOverlayCameraTarget({
+        pos: [pt[0], pt[1] + 2.0, pt[2]],
+        nonce: cameraNonceRef.current,
+      });
+    },
+    [activeFixOverlay],
+  );
+
+  const handleSelectFixHop = useCallback(
+    (hop: DiagnosticMachineHop3D) => {
+      const matchedBuilding = (activeLayout?.instances ?? []).find(
+        (b) => b.actor_id === hop.actor_id,
+      );
+      const pt = matchedBuilding
+        ? matchedBuilding.pos_m
+        : toTuple3(hop.pos_local_m);
+      if (!pt) return;
+      cameraNonceRef.current += 1;
+      setOverlayCameraTarget({
+        pos: [pt[0], pt[1] + 3.0, pt[2]],
+        nonce: cameraNonceRef.current,
+      });
+    },
+    [activeLayout],
+  );
+
+  const handlePrevFixOverlay = useCallback(() => {
+    if (fixOverlays.length <= 1) return;
+    const prevIdx =
+      activeFixOverlayIndex <= 0
+        ? fixOverlays.length - 1
+        : activeFixOverlayIndex - 1;
+    setActiveFixOverlayId(fixOverlays[prevIdx].overlay_id);
+  }, [fixOverlays, activeFixOverlayIndex, setActiveFixOverlayId]);
+
+  const handleNextFixOverlay = useCallback(() => {
+    if (fixOverlays.length <= 1) return;
+    const nextIdx = (activeFixOverlayIndex + 1) % fixOverlays.length;
+    setActiveFixOverlayId(fixOverlays[nextIdx].overlay_id);
+  }, [fixOverlays, activeFixOverlayIndex, setActiveFixOverlayId]);
+
+  const handleExitFixFocus = useCallback(() => {
+    setActiveFixOverlayId(null);
+    setActiveStepNumber(null);
+    setOverlayCameraTarget(null);
+    setFixMenuOpen(false);
+  }, [setActiveFixOverlayId]);
 
   const floors = useMemo(() => activeLayout?.floors ?? [], [activeLayout]);
 
@@ -936,6 +1462,131 @@ export function Factory3DModal() {
         <div className="flex flex-wrap items-center gap-2">
           {inspectMode === '3d' && (
             <>
+              {/* High-Visibility Diagnostic Fix Overlays Selector Pill */}
+              {fixOverlays.length > 0 && (
+                <div ref={fixMenuRef} className="relative flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setFixMenuOpen((v) => !v)}
+                    className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] font-semibold transition ${
+                      activeFixOverlay
+                        ? 'border-amber-400/80 bg-amber-500/25 text-amber-100 shadow-lg shadow-amber-500/15'
+                        : 'border-rose-400/75 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30'
+                    }`}
+                    title="Inspect guided 3D diagnostic fix overlays"
+                  >
+                    <Wrench className="h-3.5 w-3.5 shrink-0" />
+                    <span className="max-w-[180px] truncate">
+                      {activeFixOverlay
+                        ? activeFixOverlay.title
+                        : `Fix Overlays (${fixOverlays.length})`}
+                    </span>
+                    {activeFixOverlay && fixOverlays.length > 1 && (
+                      <span className="rounded bg-black/30 px-1 text-[10px] text-amber-200">
+                        {activeFixOverlayIndex + 1}/{fixOverlays.length}
+                      </span>
+                    )}
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-80" />
+                  </button>
+
+                  {activeFixOverlay && fixOverlays.length > 1 && (
+                    <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
+                      <button
+                        type="button"
+                        onClick={handlePrevFixOverlay}
+                        className="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-700/60 hover:text-white"
+                        title="Previous fix overlay"
+                        aria-label="Previous fix overlay"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleNextFixOverlay}
+                        className="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-700/60 hover:text-white"
+                        title="Next fix overlay"
+                        aria-label="Next fix overlay"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {activeFixOverlay && (
+                    <button
+                      type="button"
+                      onClick={handleExitFixFocus}
+                      className="rounded border border-rose-500/50 bg-rose-500/15 px-2 py-1 font-mono text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25"
+                      title="Exit diagnostic focus mode and return to normal 3D view"
+                    >
+                      Exit Focus
+                    </button>
+                  )}
+
+                  {fixMenuOpen && (
+                    <div className="cad-panel absolute right-0 top-full z-[60] mt-1.5 w-80 overflow-hidden rounded-lg border border-amber-500/40 bg-[#0a101b] shadow-2xl">
+                      <div className="flex items-center justify-between border-b border-[#1e2a3d] px-3 py-2 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                        <span>Guided 3D Fix Overlays ({fixOverlays.length})</span>
+                        {activeFixOverlay && (
+                          <button
+                            type="button"
+                            onClick={handleExitFixFocus}
+                            className="text-rose-300 hover:text-rose-200"
+                          >
+                            Exit Focus
+                          </button>
+                        )}
+                      </div>
+                      <div className="max-h-72 divide-y divide-[#172133] overflow-y-auto">
+                        {fixOverlays.map((ov) => {
+                          const isSelected = activeFixOverlay?.overlay_id === ov.overlay_id;
+                          const kindMeta = getOverlayKindMeta(ov.kind);
+                          return (
+                            <button
+                              key={ov.overlay_id}
+                              type="button"
+                              onClick={() => {
+                                setActiveFixOverlayId(ov.overlay_id);
+                                setFixMenuOpen(false);
+                              }}
+                              className={`flex w-full flex-col gap-1 px-3 py-2.5 text-left transition ${
+                                isSelected
+                                  ? 'bg-amber-500/15'
+                                  : 'hover:bg-[#111a2b]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2 font-mono text-[10px]">
+                                <span
+                                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-semibold ${kindMeta.badgeClass}`}
+                                >
+                                  <OverlayKindIcon kind={ov.kind} className="h-3 w-3" />
+                                  {kindMeta.label}
+                                </span>
+                                <span
+                                  className={`uppercase ${
+                                    ov.severity === 'critical'
+                                      ? 'font-bold text-rose-300'
+                                      : 'text-amber-300'
+                                  }`}
+                                >
+                                  {ov.severity}
+                                </span>
+                              </div>
+                              <div className="text-xs font-semibold text-slate-100">
+                                {ov.title}
+                              </div>
+                              <div className="line-clamp-2 text-[11px] text-slate-400">
+                                {ov.summary}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Progressive-Disclosure Labels Mode Toggle */}
               <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
                 <span className="flex items-center gap-1 px-1.5 text-[10px] text-slate-400">
@@ -981,7 +1632,7 @@ export function Factory3DModal() {
               </div>
 
               {/* 3D Floating Label Text Size Toggle */}
-              {labelMode3D !== 'off' && (
+              {(labelMode3D !== 'off' || activeFixOverlay !== null) && (
                 <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
                   <span className="px-1.5 text-[11px] text-slate-400">Text:</span>
                   {(
@@ -1281,6 +1932,8 @@ export function Factory3DModal() {
                       }}
                       cameraPreset={cameraPreset3D}
                       cameraPresetNonce={cameraPresetNonce}
+                      activeOverlay={activeFixOverlay}
+                      overlayCameraTarget={overlayCameraTarget}
                       onContextLost={() =>
                         setWebglFallbackReason(
                           'WebGL GPU context was lost. Switch to 2D Logical Flow or reload the page.',
@@ -1300,45 +1953,65 @@ export function Factory3DModal() {
                     </div>
                   )}
 
-                  {/* Bottom-Left HUD: Color Legend */}
-                  <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[45] max-w-xs rounded-lg px-3 py-2.5 shadow-xl">
-                    <div className="mb-1.5 font-mono text-[11px] uppercase tracking-wider text-slate-400">
-                      {colorMode3D === 'health'
-                        ? 'Building Health Legend'
-                        : 'Machine Category Legend'}
-                    </div>
-                    {colorMode3D === 'health' ? (
-                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px]">
-                        {Object.values(HEALTH_3D_COLORS).map((spec) => (
-                          <div key={spec.key} className="flex items-center gap-1.5">
-                            <span
-                              className="h-2.5 w-2.5 shrink-0 rounded-sm"
-                              style={{ backgroundColor: spec.hex }}
-                            />
-                            <span className="truncate text-slate-200">{spec.label}</span>
-                            {spec.inferred && (
-                              <span className="text-[11px] text-cyan-300">(inf)</span>
-                            )}
-                          </div>
-                        ))}
+                  {/* Bottom-Left HUD: Diagnostic Fix Checklist OR Standard Color Legend */}
+                  {activeFixOverlay && activeLayout ? (
+                    <FixChecklistHUD
+                      overlay={activeFixOverlay}
+                      overlayIndex={activeFixOverlayIndex}
+                      overlayCount={fixOverlays.length}
+                      collapsed={checklistCollapsed}
+                      activeStepNumber={activeStepNumber}
+                      onToggleCollapse={() => setChecklistCollapsed((v) => !v)}
+                      onSelectStep={handleSelectFixStep}
+                      onSelectHop={handleSelectFixHop}
+                      onFrameWholeFix={() => {
+                        setActiveStepNumber(null);
+                        frameOverlayWhole(activeFixOverlay, activeLayout);
+                      }}
+                      onPrevOverlay={handlePrevFixOverlay}
+                      onNextOverlay={handleNextFixOverlay}
+                      onExitFocus={handleExitFixFocus}
+                    />
+                  ) : (
+                    <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[45] max-w-xs rounded-lg px-3 py-2.5 shadow-xl">
+                      <div className="mb-1.5 font-mono text-[11px] uppercase tracking-wider text-slate-400">
+                        {colorMode3D === 'health'
+                          ? 'Building Health Legend'
+                          : 'Machine Category Legend'}
                       </div>
-                    ) : (
-                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px]">
-                        {activeCategories.map((spec) => (
-                          <div key={spec.key} className="flex items-center gap-1.5">
-                            <span
-                              className="h-2.5 w-2.5 shrink-0 rounded-sm"
-                              style={{ backgroundColor: spec.hex }}
-                            />
-                            <span className="truncate text-slate-200">{spec.label}</span>
-                          </div>
-                        ))}
+                      {colorMode3D === 'health' ? (
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px]">
+                          {Object.values(HEALTH_3D_COLORS).map((spec) => (
+                            <div key={spec.key} className="flex items-center gap-1.5">
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                                style={{ backgroundColor: spec.hex }}
+                              />
+                              <span className="truncate text-slate-200">{spec.label}</span>
+                              {spec.inferred && (
+                                <span className="text-[11px] text-cyan-300">(inf)</span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px]">
+                          {activeCategories.map((spec) => (
+                            <div key={spec.key} className="flex items-center gap-1.5">
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-sm"
+                                style={{ backgroundColor: spec.hex }}
+                              />
+                              <span className="truncate text-slate-200">{spec.label}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="mt-2 border-t border-[#1e2a3d] pt-1.5 font-mono text-[11px] text-slate-400">
+                        Left-drag orbit, right-drag pan, scroll zoom, click machine or belt to inspect.
                       </div>
-                    )}
-                    <div className="mt-2 border-t border-[#1e2a3d] pt-1.5 font-mono text-[11px] text-slate-400">
-                      Left-drag orbit, right-drag pan, scroll zoom, click machine or belt to inspect.
                     </div>
-                  </div>
+                  )}
                 </>
               )}
             </div>

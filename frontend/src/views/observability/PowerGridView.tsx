@@ -22,7 +22,25 @@ import {
   type Schemas,
 } from '../../api/client';
 
-type PowerCircuitDetail = Schemas['PowerCircuitDetail'];
+type PowerCircuitDetail = Schemas['PowerCircuitDetail'] & {
+  is_isolated_dead?: boolean;
+  wasting_fuel_gens?: number;
+  wasted_fuel_per_min?: number;
+  wasted_capacity_mw?: number;
+};
+
+type CircuitFilterMode = 'all' | 'active' | 'dead';
+
+function isCircuitDead(circuit: PowerCircuitDetail): boolean {
+  return Boolean(circuit.is_isolated_dead);
+}
+
+function isCircuitWastingFuel(circuit: PowerCircuitDetail): boolean {
+  return (
+    isCircuitDead(circuit) &&
+    ((circuit.wasting_fuel_gens ?? 0) > 0 || circuit.capacity_mw > 0)
+  );
+}
 import { useAppStore } from '../../store';
 import {
   InferredBadge,
@@ -119,6 +137,8 @@ export function PowerGridView() {
   const [error, setError] = useState<string | null>(null);
   const [unpoweredMachines, setUnpoweredMachines] = useState<UnpoweredMachineItem[]>([]);
   const [factoryCoords, setFactoryCoords] = useState<Record<string, { x: number; y: number }>>({});
+  const [circuitFilterMode, setCircuitFilterMode] = useState<CircuitFilterMode>('all');
+  const [filterUserTouched, setFilterUserTouched] = useState(false);
 
   const fetchPower = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
@@ -227,20 +247,64 @@ export function PowerGridView() {
   }, [fetchPower, dataVersion]);
 
   const sortedCircuits = useMemo(() => {
-    const list = data?.circuits ?? [];
+    const list = (data?.circuits ?? []) as PowerCircuitDetail[];
     return [...list].sort((a, b) => b.capacity_mw - a.capacity_mw || a.circuit_id - b.circuit_id);
   }, [data]);
 
-  const mainCircuitId = sortedCircuits[0]?.circuit_id ?? null;
+  const deadCircuits = useMemo(
+    () => sortedCircuits.filter((c) => isCircuitDead(c)),
+    [sortedCircuits],
+  );
+
+  const wastingDeadCircuits = useMemo(
+    () => deadCircuits.filter((c) => isCircuitWastingFuel(c)),
+    [deadCircuits],
+  );
+
+  useEffect(() => {
+    if (filterUserTouched || !data) return;
+    if (wastingDeadCircuits.length > 0) {
+      setCircuitFilterMode('all');
+    } else if (deadCircuits.length > 0) {
+      setCircuitFilterMode('active');
+    } else {
+      setCircuitFilterMode('all');
+    }
+  }, [data, deadCircuits.length, wastingDeadCircuits.length, filterUserTouched]);
+
+  useEffect(() => {
+    if (selectedCircuitId === null) return;
+    const target = sortedCircuits.find((c) => c.circuit_id === selectedCircuitId);
+    if (target && isCircuitDead(target) && circuitFilterMode === 'active') {
+      setCircuitFilterMode('all');
+    }
+  }, [selectedCircuitId, sortedCircuits, circuitFilterMode]);
+
+  const visibleCircuits = useMemo(() => {
+    if (circuitFilterMode === 'active') {
+      return sortedCircuits.filter((c) => !isCircuitDead(c));
+    }
+    if (circuitFilterMode === 'dead') {
+      return deadCircuits;
+    }
+    return sortedCircuits;
+  }, [sortedCircuits, deadCircuits, circuitFilterMode]);
+
+  const showIsolatedDeadOn = circuitFilterMode !== 'active';
+
+  const mainCircuitId = useMemo(() => {
+    const nonDead = sortedCircuits.find((c) => !isCircuitDead(c));
+    return (nonDead ?? sortedCircuits[0])?.circuit_id ?? null;
+  }, [sortedCircuits]);
 
   const activeCircuit = useMemo(() => {
-    if (sortedCircuits.length === 0) return null;
+    if (visibleCircuits.length === 0) return null;
     if (selectedCircuitId !== null) {
-      const found = sortedCircuits.find((c) => c.circuit_id === selectedCircuitId);
+      const found = visibleCircuits.find((c) => c.circuit_id === selectedCircuitId);
       if (found) return found;
     }
-    return sortedCircuits[0];
-  }, [sortedCircuits, selectedCircuitId]);
+    return visibleCircuits[0];
+  }, [visibleCircuits, selectedCircuitId]);
 
   const batteryInfo = useMemo(
     () => (activeCircuit ? computeBatteryStatus(activeCircuit) : null),
@@ -329,6 +393,44 @@ export function PowerGridView() {
             )}
             <button
               type="button"
+              onClick={() => {
+                setFilterUserTouched(true);
+                setCircuitFilterMode((prev) => (prev === 'active' ? 'all' : 'active'));
+              }}
+              className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1.5 font-mono text-[11px] font-medium transition ${
+                showIsolatedDeadOn
+                  ? wastingDeadCircuits.length > 0
+                    ? 'border-fuchsia-400/60 bg-gradient-to-r from-amber-500/20 to-fuchsia-500/20 text-amber-100'
+                    : 'border-sky-500/50 bg-sky-500/15 text-sky-200'
+                  : 'border-[#243349] bg-[#121a28] text-slate-400 hover:border-slate-500 hover:text-slate-200'
+              }`}
+              title="Toggle visibility of isolated dead circuits with 0 MW load"
+            >
+              {wastingDeadCircuits.length > 0 && (
+                <span className="h-2 w-2 animate-pulse rounded-full bg-fuchsia-400" />
+              )}
+              <span>Show isolated / dead circuits ({deadCircuits.length})</span>
+            </button>
+            {deadCircuits.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setFilterUserTouched(true);
+                  setCircuitFilterMode((prev) => (prev === 'dead' ? 'all' : 'dead'));
+                }}
+                className={`inline-flex items-center gap-1 rounded border px-2 py-1.5 font-mono text-[11px] transition ${
+                  circuitFilterMode === 'dead'
+                    ? 'border-fuchsia-400/65 bg-fuchsia-500/20 text-fuchsia-100'
+                    : 'border-[#243349] bg-[#0e1522] text-slate-400 hover:border-fuchsia-500/40 hover:text-fuchsia-200'
+                }`}
+                title="Show only isolated / dead circuits"
+              >
+                <Flame className="h-3 w-3 text-amber-400" />
+                Dead Only
+              </button>
+            )}
+            <button
+              type="button"
               onClick={() => void fetchPower()}
               disabled={loading}
               className="inline-flex items-center gap-1.5 rounded border border-[#243349] bg-[#121a28] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-50"
@@ -340,37 +442,69 @@ export function PowerGridView() {
         </div>
 
         {/* Circuit Switcher */}
-        {sortedCircuits.length > 0 && (
+        {visibleCircuits.length > 0 && (
           <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {sortedCircuits.map((circuit) => {
+            {visibleCircuits.map((circuit) => {
               const isMain = circuit.circuit_id === mainCircuitId;
               const isActive = activeCircuit?.circuit_id === circuit.circuit_id;
+              const isDead = isCircuitDead(circuit);
+              const isWasting = isCircuitWastingFuel(circuit);
+              const wastedFuel = circuit.wasted_fuel_per_min ?? 0;
+              const wastedMw =
+                circuit.wasted_capacity_mw !== undefined && circuit.wasted_capacity_mw > 0
+                  ? circuit.wasted_capacity_mw
+                  : circuit.capacity_mw;
+
               return (
                 <button
                   key={circuit.circuit_id}
                   type="button"
                   onClick={() => setSelectedCircuitId(circuit.circuit_id)}
-                  className={`inline-flex items-center gap-2 rounded border px-2.5 py-1.5 font-mono text-[11px] transition ${
+                  className={`inline-flex flex-wrap items-center gap-2 rounded border px-2.5 py-1.5 font-mono text-[11px] transition ${
                     isActive
-                      ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
-                      : 'border-[#1e2a3d] bg-[#0a1019] text-slate-400 hover:border-[#2c3e59] hover:text-slate-200'
+                      ? isWasting
+                        ? 'border-fuchsia-400/70 bg-fuchsia-500/15 text-amber-100'
+                        : 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                      : isWasting
+                        ? 'border-amber-500/45 bg-[#16101f] text-amber-100 hover:border-fuchsia-400/65'
+                        : 'border-[#1e2a3d] bg-[#0a1019] text-slate-400 hover:border-[#2c3e59] hover:text-slate-200'
                   }`}
                 >
                   <span
                     className={`h-2 w-2 rounded-full ${
-                      circuit.deficit_inferred
-                        ? 'bg-rose-400'
-                        : circuit.utilization_pct >= 85
-                          ? 'bg-amber-400'
-                          : 'bg-emerald-400'
+                      isWasting
+                        ? 'animate-pulse bg-fuchsia-400'
+                        : isDead
+                          ? 'bg-slate-500'
+                          : circuit.deficit_inferred
+                            ? 'bg-rose-400'
+                            : circuit.utilization_pct >= 85
+                              ? 'bg-amber-400'
+                              : 'bg-emerald-400'
                     }`}
                   />
                   <span>
-                    Circuit #{circuit.circuit_id} {isMain ? '(Main Grid)' : '(Isolated Subnet)'}
+                    Circuit #{circuit.circuit_id}{' '}
+                    {isMain
+                      ? '(Main Grid)'
+                      : isDead
+                        ? '(Dead Circuit)'
+                        : '(Isolated Subnet)'}
                   </span>
                   <span className="cad-num text-[10px] text-slate-400">
                     {formatMw(circuit.consumption_mw)} / {formatMw(circuit.capacity_mw)}
                   </span>
+                  {isWasting && (
+                    <span className="inline-flex animate-pulse items-center gap-1 rounded border border-fuchsia-400/60 bg-gradient-to-r from-amber-500/25 to-fuchsia-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100">
+                      <Flame className="h-2.5 w-2.5 text-fuchsia-300" />
+                      Wasting Fuel: ~{formatNumber(wastedFuel, 1)} Fuel/min · {formatMw(wastedMw)} into 0 MW load
+                    </span>
+                  )}
+                  {isDead && !isWasting && (
+                    <span className="rounded border border-slate-600/50 bg-slate-800/80 px-1.5 py-0.5 text-[10px] text-slate-400">
+                      Isolated · Idle
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -391,10 +525,72 @@ export function PowerGridView() {
           </div>
         ) : !activeCircuit ? (
           <div className="rounded border border-dashed border-[#1e2a3d] p-8 text-center font-mono text-xs text-slate-500">
-            No power circuits detected in the active snapshot.
+            {sortedCircuits.length > 0 ? (
+              <div className="space-y-2">
+                <div>No power circuits match the active filter.</div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFilterUserTouched(true);
+                    setCircuitFilterMode('all');
+                  }}
+                  className="rounded border border-sky-500/45 bg-sky-500/15 px-2.5 py-1 text-[11px] text-sky-200 hover:bg-sky-500/25"
+                >
+                  Show All Circuits ({sortedCircuits.length})
+                </button>
+              </div>
+            ) : (
+              'No power circuits detected in the active snapshot.'
+            )}
           </div>
         ) : (
           <div className="mx-auto max-w-7xl space-y-5">
+            {/* Isolated Dead Circuit Banner */}
+            {isCircuitWastingFuel(activeCircuit) && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-fuchsia-400/55 bg-gradient-to-r from-amber-500/15 via-fuchsia-500/15 to-rose-500/10 px-4 py-3">
+                <div className="flex items-start gap-2.5">
+                  <Flame className="mt-0.5 h-4 w-4 shrink-0 animate-pulse text-fuchsia-300" />
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-amber-100">
+                      <span>Isolated Dead Circuit #{activeCircuit.circuit_id}</span>
+                      <span className="inline-flex animate-pulse items-center gap-1 rounded border border-fuchsia-400/60 bg-fuchsia-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
+                        Wasting Fuel
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] text-amber-200/95">
+                      Wasting ~{formatNumber(activeCircuit.wasted_fuel_per_min ?? 0, 1)} Fuel/min ·{' '}
+                      {formatMw(
+                        activeCircuit.wasted_capacity_mw !== undefined &&
+                          activeCircuit.wasted_capacity_mw > 0
+                          ? activeCircuit.wasted_capacity_mw
+                          : activeCircuit.capacity_mw,
+                      )}{' '}
+                      into 0 MW load
+                      {(activeCircuit.wasting_fuel_gens ?? 0) > 0
+                        ? ` (${activeCircuit.wasting_fuel_gens} burning ${
+                            activeCircuit.wasting_fuel_gens === 1 ? 'generator' : 'generators'
+                          })`
+                        : ''}
+                      .
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {isCircuitDead(activeCircuit) && !isCircuitWastingFuel(activeCircuit) && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-slate-600/50 bg-slate-800/40 px-4 py-2.5">
+                <div className="flex items-center gap-2.5">
+                  <span className="rounded border border-slate-600/60 bg-slate-800 px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-300">
+                    Isolated · Idle
+                  </span>
+                  <span className="font-mono text-[11px] text-slate-400">
+                    Circuit #{activeCircuit.circuit_id} has 0 MW load and no active fuel burn.
+                  </span>
+                </div>
+              </div>
+            )}
+
             {/* Deficit Banner (strictly inferred from circuit balance) */}
             {activeCircuit.deficit_inferred && (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-rose-500/50 bg-rose-500/10 px-4 py-3">
@@ -559,15 +755,33 @@ export function PowerGridView() {
                     <div className="mt-0.5 flex items-center gap-1.5 font-mono text-xs">
                       <span
                         className={`h-2 w-2 rounded-full ${
-                          activeCircuit.deficit_inferred ? 'bg-rose-400' : 'bg-emerald-400'
+                          isCircuitWastingFuel(activeCircuit)
+                            ? 'animate-pulse bg-fuchsia-400'
+                            : isCircuitDead(activeCircuit)
+                              ? 'bg-slate-500'
+                              : activeCircuit.deficit_inferred
+                                ? 'bg-rose-400'
+                                : 'bg-emerald-400'
                         }`}
                       />
                       <span
                         className={
-                          activeCircuit.deficit_inferred ? 'text-rose-300' : 'text-emerald-300'
+                          isCircuitWastingFuel(activeCircuit)
+                            ? 'text-amber-200'
+                            : isCircuitDead(activeCircuit)
+                              ? 'text-slate-400'
+                              : activeCircuit.deficit_inferred
+                                ? 'text-rose-300'
+                                : 'text-emerald-300'
                         }
                       >
-                        {activeCircuit.deficit_inferred ? 'Deficit (Inferred)' : 'Stable'}
+                        {isCircuitWastingFuel(activeCircuit)
+                          ? 'Wasting Fuel (Dead)'
+                          : isCircuitDead(activeCircuit)
+                            ? 'Isolated · Idle'
+                            : activeCircuit.deficit_inferred
+                              ? 'Deficit (Inferred)'
+                              : 'Stable'}
                       </span>
                     </div>
                   </div>

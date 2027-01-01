@@ -49,12 +49,25 @@ _CRITICAL_POWER_TRAIN_CODES: frozenset[str] = frozenset(
         "FUEL_SUPPLY_DEFICIT",
         "GENERATOR_STARVED",
         "GENERATOR_DISCONNECTED",
+        "GENERATOR_ISOLATED_BURNING_FUEL",
+        "FLUID_MANIFOLD_SLOSHING",
+        "MK1_PIPE_BOTTLENECK",
+        "HEADLIFT_DEFICIT",
         "DERAILED",
         "STALLED",
         "UNREACHABLE_STOP",
         "FLIPPED_PLATFORM_MODE",
         "THROUGHPUT_SHORTFALL",
         "CAR_BAY_MISMATCH",
+    }
+)
+
+# Fluid root-cause diagnostic codes
+_FLUID_ROOT_CAUSE_CODES: frozenset[str] = frozenset(
+    {
+        "MK1_PIPE_BOTTLENECK",
+        "HEADLIFT_DEFICIT",
+        "FLUID_MANIFOLD_SLOSHING",
     }
 )
 
@@ -65,6 +78,7 @@ _POWER_RISK_CODES: frozenset[str] = frozenset(
         "FUEL_SUPPLY_DEFICIT",
         "GENERATOR_STARVED",
         "GENERATOR_DISCONNECTED",
+        "GENERATOR_ISOLATED_BURNING_FUEL",
         "FACTORY_UNPOWERED",
     }
 )
@@ -113,11 +127,14 @@ _TRAIN_CODE_PRIORITY: dict[str, int] = {
 # Factory alert code preference for upstream root-cause selection
 _FACTORY_CODE_PRIORITY: dict[str, int] = {
     "FACTORY_UNPOWERED": 0,
-    "FACTORY_STARVING": 1,
-    "FACTORY_BACK_PRESSURED": 2,
-    "FACTORY_CRITICAL": 3,
-    "FACTORY_DEGRADED": 4,
-    "FACTORY_WARNING": 5,
+    "MK1_PIPE_BOTTLENECK": 1,
+    "HEADLIFT_DEFICIT": 2,
+    "FLUID_MANIFOLD_SLOSHING": 3,
+    "FACTORY_STARVING": 4,
+    "FACTORY_BACK_PRESSURED": 5,
+    "FACTORY_CRITICAL": 6,
+    "FACTORY_DEGRADED": 7,
+    "FACTORY_WARNING": 8,
 }
 
 # Fuel family mapping for matching GENERATOR_STARVED to FUEL_SUPPLY_DEFICIT on the same circuit
@@ -616,6 +633,7 @@ def _collapse_action_required(
     trains_by_station: dict[str, list[Any]],
     macro_edges_by_target: dict[str, list[Any]],
     balance_res: Any | None,
+    machine_to_factory: dict[str, str] | None = None,
 ) -> tuple[list[AlertItem], dict[str, list[AlertItem]]]:
     """Collapse downstream alerts onto upstream root-cause alerts.
 
@@ -624,9 +642,14 @@ def _collapse_action_required(
     one `collapsed_child_alerts` list (strict conservation, zero cycles).
     """
     action_by_fp: dict[str, AlertItem] = {a.fingerprint: a for a in action_alerts}
+    machine_to_factory = machine_to_factory or {}
 
     # Index action_required alerts by entity
     fac_alerts_by_id: dict[str, list[AlertItem]] = defaultdict(list)
+    fluid_roots_by_factory: dict[str, list[AlertItem]] = defaultdict(list)
+    iso_gen_by_factory: dict[str, AlertItem] = {}
+    iso_gen_by_dead_circuit: dict[int, AlertItem] = {}
+    iso_gen_alerts: list[AlertItem] = []
     train_alerts_by_id: dict[str, list[AlertItem]] = defaultdict(list)
     power_deficit_by_circuit: dict[int, AlertItem] = {}
     fuel_deficit_by_circuit: dict[int, list[AlertItem]] = defaultdict(list)
@@ -636,11 +659,24 @@ def _collapse_action_required(
             fid = a.related_factory_id or a.entity_id
             if fid:
                 fac_alerts_by_id[fid].append(a)
+                if a.code in _FLUID_ROOT_CAUSE_CODES:
+                    fluid_roots_by_factory[fid].append(a)
         elif a.category == "train":
             tid = a.related_train_id or a.entity_id
             if tid:
                 train_alerts_by_id[tid].append(a)
         elif a.category == "power":
+            if a.code == "GENERATOR_ISOLATED_BURNING_FUEL":
+                iso_gen_alerts.append(a)
+                if a.related_factory_id:
+                    iso_gen_by_factory[a.related_factory_id] = a
+                fb = a.fuel_budget_summary
+                if fb is not None:
+                    for dcid in fb.dead_circuit_ids:
+                        iso_gen_by_dead_circuit[int(dcid)] = a
+                elif a.related_circuit_id is not None:
+                    iso_gen_by_dead_circuit[int(a.related_circuit_id)] = a
+                continue
             cid = a.related_circuit_id
             if cid is None and a.entity_type == "power_circuit" and a.entity_id and a.entity_id.isdigit():
                 cid = int(a.entity_id)
@@ -701,9 +737,34 @@ def _collapse_action_required(
                     parent_map[fp] = cand.fingerprint
             continue
 
-        # Case B: GENERATOR_STARVED -> circuit FUEL_SUPPLY_DEFICIT (matching fuel family) or POWER_DEFICIT_INFERRED
+        # Case B: GENERATOR_STARVED -> same-circuit / same-site isolated generator fuel theft,
+        # fluid sloshing/bottleneck root cause, circuit FUEL_SUPPLY_DEFICIT, or POWER_DEFICIT_INFERRED
         if alert.category == "power" and alert.code == "GENERATOR_STARVED":
             cid = alert.related_circuit_id
+            # 1. Dead-circuit generator already covered by GENERATOR_ISOLATED_BURNING_FUEL
+            if cid is not None and cid in iso_gen_by_dead_circuit:
+                cand = iso_gen_by_dead_circuit[cid]
+                if not _creates_cycle(fp, cand.fingerprint, parent_map):
+                    parent_map[fp] = cand.fingerprint
+                    continue
+            # 2. Starved main-grid generator in a factory with isolated fuel-stealing generators or fluid sloshing
+            gen_fid = machine_to_factory.get(alert.entity_id or "") or alert.related_factory_id
+            if gen_fid:
+                if gen_fid in iso_gen_by_factory:
+                    cand = iso_gen_by_factory[gen_fid]
+                    fb = cand.fuel_budget_summary
+                    if fb is None or fb.shared_pipe_network_ids:
+                        if not _creates_cycle(fp, cand.fingerprint, parent_map):
+                            parent_map[fp] = cand.fingerprint
+                            continue
+                if gen_fid in fluid_roots_by_factory:
+                    cand_fluid = _select_best_factory_alert(fluid_roots_by_factory[gen_fid], fp)
+                    if cand_fluid is not None and not _creates_cycle(
+                        fp, cand_fluid.fingerprint, parent_map
+                    ):
+                        parent_map[fp] = cand_fluid.fingerprint
+                        continue
+            # 3. Existing circuit FUEL_SUPPLY_DEFICIT / POWER_DEFICIT_INFERRED collapse
             if cid is not None:
                 gen_fam = _generator_family(alert)
                 matched_fuel: AlertItem | None = None
@@ -724,13 +785,63 @@ def _collapse_action_required(
                         parent_map[fp] = cand.fingerprint
             continue
 
-        # Case C: Starving factory -> upstream producer factory or delivering train
+        # Case B2: FUEL_SUPPLY_DEFICIT -> link onto isolated burning generator site stealing that fuel
+        if alert.category == "power" and alert.code == "FUEL_SUPPLY_DEFICIT":
+            f_name_l = (alert.highlight_item_name or "").lower()
+            matching_iso = [
+                ia
+                for ia in iso_gen_alerts
+                if ia.fuel_budget_summary is not None
+                and ia.fuel_budget_summary.shared_pipe_network_ids
+                and ia.fuel_budget_summary.starved_main_grid_gens > 0
+                and (
+                    not f_name_l
+                    or ia.fuel_budget_summary.fuel_item_name.lower() == f_name_l
+                    or f_name_l in ia.fuel_budget_summary.fuel_item_name.lower()
+                )
+            ]
+            if matching_iso:
+                matching_iso.sort(
+                    key=lambda ia: (
+                        -(ia.fuel_budget_summary.wasted_fuel_per_min if ia.fuel_budget_summary else 0.0),
+                        ia.fingerprint,
+                    )
+                )
+                cand = matching_iso[0]
+                if not _creates_cycle(fp, cand.fingerprint, parent_map):
+                    parent_map[fp] = cand.fingerprint
+            continue
+
+        # Case B3: Same-factory FACTORY_DEGRADED / FACTORY_WARNING / FACTORY_CRITICAL -> fluid root cause
+        if (
+            alert.category == "factory"
+            and alert.code in ("FACTORY_DEGRADED", "FACTORY_WARNING", "FACTORY_CRITICAL")
+        ):
+            fid_deg = alert.related_factory_id or alert.entity_id
+            if fid_deg and fid_deg in fluid_roots_by_factory:
+                cand_fluid = _select_best_factory_alert(fluid_roots_by_factory[fid_deg], fp)
+                if cand_fluid is not None and not _creates_cycle(
+                    fp, cand_fluid.fingerprint, parent_map
+                ):
+                    parent_map[fp] = cand_fluid.fingerprint
+            continue
+
+        # Case C: Starving factory -> same-factory fluid root cause, upstream producer factory, or delivering train
         if alert.category != "factory" or alert.code != "FACTORY_STARVING":
             continue
 
         fid = alert.related_factory_id or alert.entity_id
         if not fid:
             continue
+
+        # Same-factory fluid root cause (sloshing / Mk.1 bottleneck / headlift) directly explains FACTORY_STARVING
+        if fid in fluid_roots_by_factory:
+            cand_fluid = _select_best_factory_alert(fluid_roots_by_factory[fid], fp)
+            if cand_fluid is not None and not _creates_cycle(
+                fp, cand_fluid.fingerprint, parent_map
+            ):
+                parent_map[fp] = cand_fluid.fingerprint
+                continue
 
         hl_cls = alert.highlight_item_class
         hl_name = alert.highlight_item_name
@@ -1121,6 +1232,7 @@ def build_triage(
             advisory_alerts.append(alert)
 
     # Step 2: Causal Root-Cause Collapse within action_required
+    m2f = dict(getattr(factories_res, "machine_to_factory", None) or {}) if factories_res is not None else {}
     root_alerts, collapsed_by_root = _collapse_action_required(
         action_alerts,
         fac_by_id=fac_by_id,
@@ -1130,6 +1242,7 @@ def build_triage(
         trains_by_station=trains_by_station,
         macro_edges_by_target=macro_edges_by_target,
         balance_res=balance_res,
+        machine_to_factory=m2f,
     )
 
     # Step 3: Score & Rank Top Fixes
@@ -1303,6 +1416,26 @@ def render_triage_markdown(triage: TriageResponse) -> str:
                 inc.root_cause_summary
             ):
                 lines.append(f"- **Diagnosis:** {_sanitize_text(a.diagnosis)}")
+
+            if a.manifold_heat_strip:
+                strip_items = a.manifold_heat_strip
+                if len(strip_items) > 10:
+                    head = "".join(f"[{h.efficiency_pct:.0f}]" for h in strip_items[:3])
+                    tail = "".join(f"[{h.efficiency_pct:.0f}]" for h in strip_items[-6:])
+                    strip_txt = f"{head}...{tail} ({len(strip_items)} hops)"
+                else:
+                    strip_txt = "".join(f"[{h.efficiency_pct:.0f}]" for h in strip_items)
+                lines.append(f"- **Manifold Heat Strip:** `{strip_txt}`")
+
+            if a.fuel_budget_summary is not None:
+                fb = a.fuel_budget_summary
+                lines.append(
+                    f"- **Fuel Budget:** {fb.max_fuel_per_min:.0f} {fb.fuel_item_name}/min "
+                    f"({fb.max_supported_gens} supported vs {fb.total_built_gens} built, "
+                    f"{fb.excess_gens} excess) -> Dismantle/unpipe {fb.dismantle_count}, "
+                    f"wire {fb.wire_count} (wasting {fb.wasted_fuel_per_min:.1f}/min, "
+                    f"{fb.wasted_capacity_mw:.0f} MW)"
+                )
 
             if inc.downstream_count > 0:
                 unlocked_labels: list[str] = []

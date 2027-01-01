@@ -500,6 +500,7 @@ def build_factory_layout3d(
     *,
     snapshot_id: int = 0,
     trains_res: Any | None = None,
+    power_result: Any | None = None,
 ) -> FactoryLayout3D:
     """Build a Three.js-ready 3D layout payload with multi-hop conduits, fittings,
     boundary caps, station overlays, recipe banks, and machine port I/O.
@@ -2099,6 +2100,36 @@ def build_factory_layout3d(
             max_z=round(max_z, 2),
         )
 
+    # 10. Diagnostic 3D Fix Overlays (Fluid sloshing / Mk.1 bottleneck / headlift / isolated generators)
+    from app.analysis.fluid_diagnostics import (
+        analyze_fluid_and_power_diagnostics,
+        build_fix_overlays_for_factory,
+    )
+
+    pwr_res = power_result
+    if pwr_res is None:
+        from app.analysis.power import analyze_power
+
+        pwr_res = analyze_power(
+            world,
+            catalog,
+            snapshot_id=snapshot_id,
+            factories_result=analysis,
+            buildings=extracted.buildings,
+        )
+
+    diag_res = analyze_fluid_and_power_diagnostics(analysis, pwr_res, catalog=catalog)
+    fix_overlays = build_fix_overlays_for_factory(
+        diag_res,
+        factory_id,
+        origin_m,
+        world=world,
+        extracted=extracted,
+        power_result=pwr_res,
+        spline_ids_in_layout=set(spline_by_id.keys()),
+        instance_ids_in_layout=set(instance_by_actor.keys()),
+    )
+
     return FactoryLayout3D(
         snapshot_id=snapshot_id,
         factory_id=factory.factory_id,
@@ -2113,6 +2144,7 @@ def build_factory_layout3d(
         stations_3d=stations_3d,
         recipe_banks=recipe_banks,
         boundary_caps=boundary_caps,
+        fix_overlays=fix_overlays,
     )
 
 

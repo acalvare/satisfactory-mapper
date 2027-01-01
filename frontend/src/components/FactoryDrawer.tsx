@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Cpu,
   Droplets,
+  Flame,
   GitBranch,
   Link2,
   MapPin,
@@ -17,6 +18,7 @@ import {
   Search,
   Share2,
   Sliders,
+  Sparkles,
   TrainFront,
   Unlink,
   X,
@@ -76,9 +78,79 @@ interface FactoryExtractorDetailLocal {
   pos_m: { x: number; y: number; z: number };
 }
 
+interface FactoryFixOverlayHopLocal {
+  actor_id: string;
+  hop_index: number;
+  recipe_name?: string | null;
+  efficiency_pct: number;
+  fluid_buffer_m3: number;
+}
+
+interface FactoryFixOverlayFuelBudgetLocal {
+  max_fuel_per_min: number;
+  fuel_item_name: string;
+  fuel_per_gen_per_min: number;
+  max_supported_gens: number;
+  total_built_gens: number;
+  main_grid_gens: number;
+  starved_main_grid_gens: number;
+  isolated_gens: number;
+  isolated_burning_gens: number;
+  excess_gens: number;
+  dismantle_count: number;
+  wire_count: number;
+  wasted_fuel_per_min: number;
+  wasted_capacity_mw: number;
+  shared_pipe_network_ids: number[];
+  dead_circuit_ids: number[];
+}
+
+interface FactoryFixOverlayLocal {
+  overlay_id: string;
+  kind: 'fluid_sloshing' | 'mk1_pipe_bottleneck' | 'headlift_deficit' | 'isolated_generators';
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  summary: string;
+  pipe_network_id?: number | null;
+  demand_m3_min?: number | null;
+  min_cut_cap_m3_min?: number | null;
+  machine_hops?: FactoryFixOverlayHopLocal[];
+  fuel_budget?: FactoryFixOverlayFuelBudgetLocal | null;
+}
+
 type FactoryDetailWithExtractors = FactoryDetail & {
   extractors?: FactoryExtractorDetailLocal[];
+  fix_overlays?: FactoryFixOverlayLocal[];
 };
+
+function getOverlayHeatPillClass(effPct: number): string {
+  if (effPct >= 95) {
+    return 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200';
+  }
+  if (effPct >= 85) {
+    return 'border-lime-400/50 bg-lime-500/20 text-lime-200';
+  }
+  if (effPct >= 75) {
+    return 'border-amber-400/50 bg-amber-500/20 text-amber-200';
+  }
+  if (effPct >= 45) {
+    return 'border-orange-500/55 bg-orange-500/20 text-orange-200';
+  }
+  return 'border-rose-500/60 bg-rose-500/25 text-rose-100';
+}
+
+function getOverlayKindLabel(kind: FactoryFixOverlayLocal['kind']): string {
+  switch (kind) {
+    case 'fluid_sloshing':
+      return 'Fluid Sloshing';
+    case 'mk1_pipe_bottleneck':
+      return 'Mk.1 Bottleneck';
+    case 'headlift_deficit':
+      return 'Headlift Deficit';
+    case 'isolated_generators':
+      return 'Dead-Circuit Gens';
+  }
+}
 
 interface ExtractorResourceGroup {
   resourceName: string;
@@ -194,6 +266,7 @@ export function FactoryDrawer() {
   const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const openFactory3D = useAppStore((s) => s.openFactory3D);
+  const open3DWithFixOverlay = useAppStore((s) => s.open3DWithFixOverlay);
   const setAlertDrawerOpen = useAppStore((s) => s.setAlertDrawerOpen);
   const focusMapOn = useAppStore((s) => s.focusMapOn);
   const dataVersion = useAppStore((s) => s.dataVersion);
@@ -325,6 +398,11 @@ export function FactoryDrawer() {
 
   const extractors = useMemo<FactoryExtractorDetailLocal[]>(() => {
     const raw = (detail as FactoryDetailWithExtractors | null)?.extractors;
+    return Array.isArray(raw) ? raw : [];
+  }, [detail]);
+
+  const fixOverlays = useMemo<FactoryFixOverlayLocal[]>(() => {
+    const raw = (detail as FactoryDetailWithExtractors | null)?.fix_overlays;
     return Array.isArray(raw) ? raw : [];
   }, [detail]);
 
@@ -644,6 +722,118 @@ export function FactoryDrawer() {
                 </div>
               </div>
             </div>
+
+            {/* Diagnostic Fix Overlays */}
+            {fixOverlays.length > 0 && (
+              <div className="space-y-2 rounded-md border border-indigo-400/35 bg-[#0c1222] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                    <Sparkles className="h-3.5 w-3.5 text-indigo-300" />
+                    Diagnostic Fix Overlays
+                  </div>
+                  <span className="cad-num rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-200">
+                    {fixOverlays.length}
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  {fixOverlays.map((ov) => {
+                    const orderedHops = [...(ov.machine_hops ?? [])].sort(
+                      (a, b) => a.hop_index - b.hop_index,
+                    );
+                    const fb = ov.fuel_budget ?? null;
+                    return (
+                      <div
+                        key={ov.overlay_id}
+                        className="space-y-2 rounded border border-[#22314d] bg-[#080d18] p-2.5"
+                      >
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <SeverityBadge severity={ov.severity} />
+                          <span className="rounded border border-indigo-400/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[9px] uppercase text-indigo-200">
+                            {getOverlayKindLabel(ov.kind)}
+                          </span>
+                          {ov.pipe_network_id !== null && ov.pipe_network_id !== undefined && (
+                            <span className="font-mono text-[10px] text-slate-400">
+                              PipeNet #{ov.pipe_network_id}
+                            </span>
+                          )}
+                        </div>
+
+                        <div>
+                          <div className="text-xs font-semibold text-slate-100">{ov.title}</div>
+                          {ov.summary && (
+                            <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                              {ov.summary}
+                            </p>
+                          )}
+                        </div>
+
+                        {orderedHops.length > 0 && (
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {orderedHops.map((hop) => {
+                                const effRounded = Math.round(hop.efficiency_pct);
+                                const bufText =
+                                  Math.abs(hop.fluid_buffer_m3 - Math.round(hop.fluid_buffer_m3)) <
+                                  0.05
+                                    ? String(Math.round(hop.fluid_buffer_m3))
+                                    : hop.fluid_buffer_m3.toFixed(1);
+                                return (
+                                  <span
+                                    key={`${ov.overlay_id}-${hop.actor_id}-${hop.hop_index}`}
+                                    title={`#${hop.hop_index} ${hop.recipe_name || 'Machine'}: ${effRounded}% eff, ${bufText} m3 buffer`}
+                                    className={`cad-num inline-flex min-w-[24px] cursor-help items-center justify-center rounded border px-1 py-0.5 font-mono text-[9px] font-semibold ${getOverlayHeatPillClass(hop.efficiency_pct)}`}
+                                  >
+                                    {effRounded}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                            <div className="font-mono text-[9px] text-slate-500">
+                              Feed -&gt; Dead-End Tail (hover hop for buffer)
+                            </div>
+                          </div>
+                        )}
+
+                        {fb && (
+                          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                            <span className="inline-flex items-center gap-1 rounded border border-fuchsia-400/45 bg-fuchsia-500/15 px-1.5 py-0.5 text-amber-100">
+                              <Flame className="h-2.5 w-2.5 text-fuchsia-300" />
+                              {fb.total_built_gens} built vs {fb.max_supported_gens} max
+                            </span>
+                            {fb.dismantle_count > 0 ? (
+                              <>
+                                <span className="rounded border border-rose-500/50 bg-rose-500/20 px-1.5 py-0.5 font-semibold text-rose-100">
+                                  Dismantle/Unpipe {fb.dismantle_count}
+                                </span>
+                                {fb.wire_count > 0 && (
+                                  <span className="rounded border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 font-semibold text-emerald-100">
+                                    Wire {fb.wire_count} to Main Grid
+                                  </span>
+                                )}
+                              </>
+                            ) : fb.wire_count > 0 ? (
+                              <span className="rounded border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 font-semibold text-emerald-100">
+                                Wire all {fb.wire_count} to Main Grid
+                              </span>
+                            ) : null}
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => open3DWithFixOverlay(detail.factory_id, ov.overlay_id)}
+                          className="flex w-full items-center justify-center gap-1.5 rounded border border-indigo-400/65 bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-cyan-100 transition hover:from-indigo-500/35 hover:to-cyan-500/35"
+                        >
+                          <Box className="h-3.5 w-3.5 text-cyan-300" />
+                          Show Fix in 3D
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Net Boundary Outputs & Inputs */}
             <div className="space-y-3">

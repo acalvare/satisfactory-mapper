@@ -14,6 +14,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.analysis.factories import FactoryAnalysisResult, analyze_factories, compute_plan_scope
+from app.analysis.fluid_diagnostics import (
+    analyze_fluid_and_power_diagnostics,
+    build_fix_overlays_for_factory,
+)
 from app.analysis.layout3d import (
     build_factory_flow2d,
     build_factory_layout3d,
@@ -231,8 +235,32 @@ async def get_factory_detail(factory_id: str) -> FactoryDetail:
     )
     scope = compute_plan_scope(analysis, plan_compare=plan_compare)
     is_in_plan = detail.factory_id in scope.factory_ids
+    updates: dict[str, Any] = {}
     if detail.in_plan != is_in_plan:
-        detail = detail.model_copy(update={"in_plan": is_in_plan})
+        updates["in_plan"] = is_in_plan
+
+    # Attach 3D/inspector diagnostic fix overlays (sloshing heat strips, fuel budget, fix steps)
+    get_power_fn = getattr(rt, "get_power", None)
+    power_res = get_power_fn() if callable(get_power_fn) else getattr(rt, "power", None)
+    diag_res = analyze_fluid_and_power_diagnostics(
+        analysis, power_res, catalog=getattr(rt, "catalog", None)
+    )
+    if (
+        diag_res.fluid_by_factory.get(factory_id)
+        or diag_res.isolated_by_factory.get(factory_id)
+    ):
+        overlays = build_fix_overlays_for_factory(
+            diag_res,
+            factory_id,
+            detail.centroid_m,
+            world=getattr(rt, "world", None),
+            extracted=analysis.extracted,
+            power_result=power_res,
+        )
+        updates["fix_overlays"] = overlays
+
+    if updates:
+        detail = detail.model_copy(update=updates)
     return detail
 
 
@@ -324,6 +352,13 @@ async def get_factory_layout3d(factory_id: str) -> FactoryLayout3D:
             trains_res = get_trains_fn()
         except Exception:
             trains_res = None
+    get_power_fn = getattr(rt, "get_power", None)
+    power_res = None
+    if callable(get_power_fn):
+        try:
+            power_res = get_power_fn()
+        except Exception:
+            power_res = None
     return build_factory_layout3d(
         rt.world,
         rt.catalog,
@@ -332,6 +367,7 @@ async def get_factory_layout3d(factory_id: str) -> FactoryLayout3D:
         analysis,
         snapshot_id=snap_id,
         trains_res=trains_res,
+        power_result=power_res,
     )
 
 

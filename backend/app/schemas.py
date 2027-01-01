@@ -551,6 +551,105 @@ class FactoryExtractorDetail(BaseModel):
     pos_m: Vec3M
 
 
+class ManifoldMachineHop3D(BaseModel):
+    actor_id: str
+    hop_index: int
+    recipe_name: str | None = None
+    efficiency_pct: float
+    fluid_buffer_m3: float
+    pos_local_m: Vec3M
+
+
+class ManifoldHeatStripItem(BaseModel):
+    actor_id: str
+    hop_index: int
+    recipe_name: str | None = None
+    efficiency_pct: float
+    fluid_buffer_m3: float
+
+
+class FixBeacon3D(BaseModel):
+    beacon_id: str
+    actor_id: str | None = None
+    pos_local_m: Vec3M
+    label: str
+    sublabel: str | None = None
+    role: Literal[
+        "entry_junction",
+        "tail_junction",
+        "dismantle_gen",
+        "wire_gen",
+        "mk1_upgrade",
+        "headlift_pump",
+        "backed_up_extractor",
+    ]
+    step_number: int | None = None
+
+
+class FixGuideLine3D(BaseModel):
+    line_id: str
+    kind: Literal["bypass_pipe", "power_wire"]
+    label: str
+    points_local_m: list[Vec3M]
+
+
+class FixStep3D(BaseModel):
+    step_number: int
+    title: str
+    detail: str
+    focus_pos_local_m: Vec3M | None = None
+
+
+class GeneratorSiteFuelBudget(BaseModel):
+    max_fuel_per_min: float
+    fuel_item_name: str
+    fuel_per_gen_per_min: float
+    max_supported_gens: int
+    total_built_gens: int
+    main_grid_gens: int
+    starved_main_grid_gens: int
+    isolated_gens: int
+    isolated_burning_gens: int
+    excess_gens: int
+    dismantle_count: int
+    wire_count: int
+    wasted_fuel_per_min: float
+    wasted_capacity_mw: float
+    shared_pipe_network_ids: list[int] = Field(default_factory=list)
+    dead_circuit_ids: list[int] = Field(default_factory=list)
+
+
+class DiagnosticFixOverlay3D(BaseModel):
+    overlay_id: str
+    kind: Literal[
+        "fluid_sloshing",
+        "mk1_pipe_bottleneck",
+        "headlift_deficit",
+        "isolated_generators",
+    ]
+    severity: AlertSeverity
+    title: str
+    summary: str
+    pipe_network_id: int | None = None
+    fluid_item_class: str | None = None
+    fluid_item_name: str | None = None
+    demand_m3_min: float | None = None
+    min_cut_cap_m3_min: float | None = None
+    machine_hops: list[ManifoldMachineHop3D] = Field(default_factory=list)
+    highlighted_pipe_ids: list[str] = Field(default_factory=list)
+    highlighted_pipe_role: Literal[
+        "near_cap_trunk",
+        "mk1_bottleneck",
+        "headlift_climb",
+        "shared_fuel_theft",
+    ] | None = None
+    highlighted_actor_ids: list[str] = Field(default_factory=list)
+    beacons: list[FixBeacon3D] = Field(default_factory=list)
+    guide_lines: list[FixGuideLine3D] = Field(default_factory=list)
+    steps: list[FixStep3D] = Field(default_factory=list)
+    fuel_budget: GeneratorSiteFuelBudget | None = None
+
+
 class FactoryDetail(FactorySummary):
     notes: str | None = None
     merged_into_key: str | None = None
@@ -559,6 +658,7 @@ class FactoryDetail(FactorySummary):
     alerts: list[FactoryAlertRef] = Field(default_factory=list)
     attached_stations: list[FactoryTerminalStation] = Field(default_factory=list)
     extractors: list[FactoryExtractorDetail] = Field(default_factory=list)
+    fix_overlays: list[DiagnosticFixOverlay3D] = Field(default_factory=list)
 
 
 class FactoryOverrideRequest(BaseModel):
@@ -740,6 +840,7 @@ class FactoryLayout3D(BaseModel):
     stations_3d: list[StationOverlay3D] = Field(default_factory=list)
     recipe_banks: list[RecipeBank3D] = Field(default_factory=list)
     boundary_caps: list[BoundaryCap3D] = Field(default_factory=list)
+    fix_overlays: list[DiagnosticFixOverlay3D] = Field(default_factory=list)
 
 
 class Flow2DNode(BaseModel):
@@ -1282,6 +1383,10 @@ class PowerCircuitDetail(BaseModel):
     deficit_inferred: bool = False
     inferred: bool = True
     alien_power_boost_pct: float = 0.0
+    is_isolated_dead: bool = False
+    wasting_fuel_gens: int = 0
+    wasted_fuel_per_min: float = 0.0
+    wasted_capacity_mw: float = 0.0
     generators: list[GeneratorSummary] = Field(default_factory=list)
     fuel_supplies: list[FuelSupplyStatus] = Field(default_factory=list)
     top_consumers: list[PowerConsumerSummary] = Field(default_factory=list)
@@ -1495,6 +1600,9 @@ class AlertItem(BaseModel):
     related_factory_id: str | None = None
     related_train_id: str | None = None
     related_circuit_id: int | None = None
+    fix_overlay_id: str | None = None
+    manifold_heat_strip: list[ManifoldHeatStripItem] | None = None
+    fuel_budget_summary: GeneratorSiteFuelBudget | None = None
 
 
 class AlertListResponse(BaseModel):

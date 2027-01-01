@@ -12,7 +12,9 @@ import {
   ClipboardCopy,
   Clock,
   Compass,
+  Droplets,
   EyeOff,
+  Flame,
   GitBranch,
   Info,
   Layers,
@@ -51,6 +53,33 @@ import {
 type AlertCategory = AlertItem['category'] | 'all';
 type AlertViewMode = 'triage' | 'raw';
 
+interface ManifoldHeatHop {
+  actor_id: string;
+  hop_index: number;
+  recipe_name?: string | null;
+  efficiency_pct: number;
+  fluid_buffer_m3: number;
+}
+
+interface FuelBudgetSummary {
+  max_fuel_per_min: number;
+  fuel_item_name: string;
+  fuel_per_gen_per_min: number;
+  max_supported_gens: number;
+  total_built_gens: number;
+  main_grid_gens: number;
+  starved_main_grid_gens: number;
+  isolated_gens: number;
+  isolated_burning_gens: number;
+  excess_gens: number;
+  dismantle_count: number;
+  wire_count: number;
+  wasted_fuel_per_min: number;
+  wasted_capacity_mw: number;
+  shared_pipe_network_ids: number[];
+  dead_circuit_ids: number[];
+}
+
 type ActionableAlertItem = AlertItem & {
   diagnosis?: string | null;
   recommended_actions?: string[];
@@ -61,7 +90,155 @@ type ActionableAlertItem = AlertItem & {
   related_factory_id?: string | null;
   related_train_id?: string | null;
   related_circuit_id?: number | null;
+  fix_overlay_id?: string | null;
+  manifold_heat_strip?: ManifoldHeatHop[] | null;
+  fuel_budget_summary?: FuelBudgetSummary | null;
 };
+
+function getHeatStripPillClass(effPct: number): string {
+  if (effPct >= 95) {
+    return 'border-emerald-500/50 bg-emerald-500/20 text-emerald-200';
+  }
+  if (effPct >= 85) {
+    return 'border-lime-400/50 bg-lime-500/20 text-lime-200';
+  }
+  if (effPct >= 75) {
+    return 'border-amber-400/50 bg-amber-500/20 text-amber-200';
+  }
+  if (effPct >= 45) {
+    return 'border-orange-500/55 bg-orange-500/20 text-orange-200';
+  }
+  return 'border-rose-500/60 bg-rose-500/25 text-rose-100';
+}
+
+function formatCompactMetric(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  if (Math.abs(value - Math.round(value)) < 0.05) {
+    return Math.round(value).toLocaleString();
+  }
+  return value.toFixed(1);
+}
+
+function ManifoldHeatStrip({ hops }: { hops: ManifoldHeatHop[] }) {
+  const ordered = [...hops].sort((a, b) => a.hop_index - b.hop_index);
+  if (ordered.length === 0) return null;
+
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="mt-2.5 rounded-md border border-cyan-500/25 bg-[#0a121f] px-3 py-2"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+          <Droplets className="h-3 w-3" />
+          Manifold Efficiency Heat Strip
+        </span>
+        <span className="font-mono text-[10px] text-slate-400">
+          Feed -&gt; Dead-End Tail (hover hop for buffer)
+        </span>
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-1">
+        {ordered.map((hop) => {
+          const effRounded = Math.round(hop.efficiency_pct);
+          const bufFormatted = formatCompactMetric(hop.fluid_buffer_m3);
+          const tooltip = `#${hop.hop_index} ${hop.recipe_name || 'Machine'}: ${effRounded}% eff, ${bufFormatted} m3 buffer`;
+          return (
+            <span
+              key={`${hop.actor_id}-${hop.hop_index}`}
+              title={tooltip}
+              className={`cad-num inline-flex min-w-[28px] cursor-help items-center justify-center rounded border px-1 py-0.5 font-mono text-[10px] font-semibold ${getHeatStripPillClass(hop.efficiency_pct)}`}
+            >
+              {effRounded}
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function FuelBudgetDiagnosticCard({ summary }: { summary: FuelBudgetSummary }) {
+  const sharedPipes = summary.shared_pipe_network_ids ?? [];
+  const deadCircuits = summary.dead_circuit_ids ?? [];
+  const sharedPipeList = sharedPipes.map((id) => `#${id}`).join(', ');
+  const fuelName = summary.fuel_item_name || 'Fuel';
+
+  return (
+    <div
+      onClick={(e) => e.stopPropagation()}
+      className="mt-2.5 space-y-2 rounded-md border border-fuchsia-500/35 bg-[#130d1c] px-3 py-2.5"
+    >
+      {/* Wasted Fuel & MW Metric Strip */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]">
+        <span className="inline-flex items-center gap-1 font-semibold text-amber-200">
+          <Flame className="h-3.5 w-3.5 text-fuchsia-400" />
+          Wasting ~{formatCompactMetric(summary.wasted_fuel_per_min)} {fuelName}/min
+        </span>
+        <span className="text-slate-500">·</span>
+        <span className="cad-num font-semibold text-fuchsia-200">
+          {formatCompactMetric(summary.wasted_capacity_mw)} MW into 0 MW load
+        </span>
+        {deadCircuits.length > 0 && (
+          <>
+            <span className="text-slate-500">·</span>
+            <span className="text-[10px] text-slate-300">
+              Dead {deadCircuits.length === 1 ? 'Circuit' : 'Circuits'}{' '}
+              {deadCircuits.map((id) => `#${id}`).join(', ')}
+            </span>
+          </>
+        )}
+      </div>
+
+      {/* Shared PipeNet Fuel-Theft Callout */}
+      {sharedPipes.length > 0 && (
+        <div className="flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 font-mono text-[11px] text-amber-200">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+          <span>
+            Shares PipeNet {sharedPipeList}
+            {summary.starved_main_grid_gens > 0
+              ? ` with ${summary.starved_main_grid_gens} starved main-grid ${
+                  summary.starved_main_grid_gens === 1 ? 'gen' : 'gens'
+                }`
+              : ' with main-grid generators'}
+          </span>
+        </div>
+      )}
+
+      {/* Fuel Budget Split Box */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#2b223d] bg-[#0b0e18] px-2.5 py-2">
+        <div className="font-mono text-[11px] text-slate-200">
+          <span className="font-semibold text-slate-100">
+            {summary.total_built_gens} built vs {summary.max_supported_gens} max supported
+          </span>
+          <span className="ml-2 text-[10px] text-slate-400">
+            ({formatCompactMetric(summary.max_fuel_per_min)} {fuelName}/min @{' '}
+            {formatCompactMetric(summary.fuel_per_gen_per_min)}/gen)
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {summary.dismantle_count > 0 ? (
+            <>
+              <span className="inline-flex items-center rounded border border-rose-500/55 bg-rose-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-100">
+                Dismantle/Unpipe {summary.dismantle_count}{' '}
+                {summary.dismantle_count === 1 ? 'extra' : 'extras'}
+              </span>
+              {summary.wire_count > 0 && (
+                <span className="inline-flex items-center rounded border border-emerald-500/55 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-100">
+                  Wire {summary.wire_count} to Main Grid
+                </span>
+              )}
+            </>
+          ) : summary.wire_count > 0 ? (
+            <span className="inline-flex items-center rounded border border-emerald-500/55 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-100">
+              Wire all {summary.wire_count} to Main Grid
+            </span>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 const CATEGORIES: AlertCategory[] = [
   'all',
@@ -139,6 +316,7 @@ export function AlertCenter() {
   const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
   const setSelectedStationId = useAppStore((s) => s.setSelectedStationId);
   const openFactory3D = useAppStore((s) => s.openFactory3D);
+  const open3DWithFixOverlay = useAppStore((s) => s.open3DWithFixOverlay);
   const setHighlightedItemClass = useAppStore((s) => s.setHighlightedItemClass);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
@@ -269,7 +447,7 @@ export function AlertCenter() {
       const q = query.trim().toLowerCase();
       if (!q) return true;
       const st = al.entity_id ? stationsById.get(al.entity_id) : undefined;
-      const hay = `${al.title} ${al.detail} ${al.diagnosis ?? ''} ${al.highlight_item_name ?? ''} ${al.code} ${al.category} ${al.entity_id ?? ''} ${st ? getStationRawName(st) : ''} ${st ? getStationConciseLabel(st) : ''} ${st?.parent_factory_name ?? ''} ${extraText ?? ''}`.toLowerCase();
+      const hay = `${al.title} ${al.detail} ${al.diagnosis ?? ''} ${al.highlight_item_name ?? ''} ${al.fuel_budget_summary?.fuel_item_name ?? ''} ${al.code} ${al.category} ${al.entity_id ?? ''} ${st ? getStationRawName(st) : ''} ${st ? getStationConciseLabel(st) : ''} ${st?.parent_factory_name ?? ''} ${extraText ?? ''}`.toLowerCase();
       return hay.includes(q);
     },
     [category, query, stationsById],
@@ -440,6 +618,11 @@ export function AlertCenter() {
     setAlertDrawerOpen(false);
   };
 
+  const handleOpen3DWithFixOverlay = (factoryId: string, fixOverlayId: string) => {
+    open3DWithFixOverlay(factoryId, fixOverlayId);
+    setAlertDrawerOpen(false);
+  };
+
   const handleInspectTrain = (alert: ActionableAlertItem, trainId: string) => {
     setSelectedTrainId(trainId);
     if (getViewById('trains')) {
@@ -545,6 +728,27 @@ export function AlertCenter() {
     return null;
   };
 
+  const renderDiagnosticWidgets = (alert: ActionableAlertItem) => {
+    const heatStrip = alert.manifold_heat_strip ?? [];
+    const showHeatStrip =
+      heatStrip.length > 0 &&
+      (alert.code === 'FLUID_MANIFOLD_SLOSHING' || heatStrip.length > 0);
+    const fuelBudget = alert.fuel_budget_summary ?? null;
+
+    if (!showHeatStrip && !fuelBudget) return null;
+
+    return (
+      <>
+        {showHeatStrip && <ManifoldHeatStrip hops={heatStrip} />}
+        {fuelBudget && <FuelBudgetDiagnosticCard summary={fuelBudget} />}
+      </>
+    );
+  };
+
+  const isDeadCircuitBurningAlert = (alert: ActionableAlertItem): boolean =>
+    alert.code === 'GENERATOR_ISOLATED_BURNING_FUEL' ||
+    Boolean(alert.fuel_budget_summary);
+
   const renderContextualQuickActions = (alert: ActionableAlertItem) => {
     const factoryId =
       alert.related_factory_id ??
@@ -553,15 +757,28 @@ export function AlertCenter() {
       alert.related_circuit_id !== null && alert.related_circuit_id !== undefined
         ? alert.related_circuit_id
         : null;
+    const fixOverlayId = alert.fix_overlay_id ?? null;
+    const canShowFixIn3D = Boolean(fixOverlayId && factoryId);
     const canHighlightItemIn3D = Boolean(alert.highlight_item_class && factoryId);
     const hasQuickFix = Boolean(alert.quick_fix_op);
 
-    if (!canHighlightItemIn3D && !hasQuickFix && circuitId === null) {
+    if (!canShowFixIn3D && !canHighlightItemIn3D && !hasQuickFix && circuitId === null) {
       return null;
     }
 
     return (
       <div className="flex flex-wrap items-center gap-2">
+        {canShowFixIn3D && factoryId && fixOverlayId && (
+          <button
+            type="button"
+            onClick={() => handleOpen3DWithFixOverlay(factoryId, fixOverlayId)}
+            className="inline-flex items-center gap-1.5 rounded border border-indigo-400/65 bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-cyan-100 shadow-sm transition hover:from-indigo-500/35 hover:to-cyan-500/35"
+          >
+            <Box className="h-3.5 w-3.5 text-cyan-300" />
+            Show Fix in 3D
+          </button>
+        )}
+
         {canHighlightItemIn3D && factoryId && alert.highlight_item_class && (
           <button
             type="button"
@@ -598,7 +815,10 @@ export function AlertCenter() {
     );
   };
 
-  const renderFooterActions = (alert: ActionableAlertItem) => {
+  const renderFooterActions = (
+    alert: ActionableAlertItem,
+    options?: { includeShowFixIn3D?: boolean },
+  ) => {
     const isBusy = mutingFingerprint === alert.fingerprint;
     const showReasonBox = reasonDraftFor === alert.fingerprint;
     const factoryId =
@@ -607,6 +827,10 @@ export function AlertCenter() {
     const trainId =
       alert.related_train_id ??
       (alert.entity_type === 'train' ? alert.entity_id : null);
+    const fixOverlayId = alert.fix_overlay_id ?? null;
+    const showFixButtonInFooter = Boolean(
+      options?.includeShowFixIn3D && fixOverlayId && factoryId,
+    );
     const canShowOnMap = Boolean(
       alert.pos_m ||
         alert.entity_type === 'factory' ||
@@ -624,6 +848,16 @@ export function AlertCenter() {
           className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] pt-2.5"
         >
           <div className="flex flex-wrap items-center gap-1.5">
+            {showFixButtonInFooter && factoryId && fixOverlayId && (
+              <button
+                type="button"
+                onClick={() => handleOpen3DWithFixOverlay(factoryId, fixOverlayId)}
+                className="inline-flex items-center gap-1 rounded border border-indigo-400/65 bg-gradient-to-r from-indigo-500/25 to-cyan-500/25 px-2 py-1 font-mono text-[11px] font-semibold text-cyan-100 hover:from-indigo-500/35 hover:to-cyan-500/35"
+              >
+                <Box className="h-3 w-3 text-cyan-300" />
+                Show Fix in 3D
+              </button>
+            )}
             {canShowOnMap && (
               <button
                 type="button"
@@ -919,6 +1153,12 @@ export function AlertCenter() {
 
           {alert.inferred && <InferredBadge />}
           {alert.is_legacy && <LegacyBadge />}
+          {isDeadCircuitBurningAlert(alert) && (
+            <span className="inline-flex items-center gap-1 rounded border border-fuchsia-400/55 bg-gradient-to-r from-amber-500/20 to-fuchsia-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
+              <Flame className="h-2.5 w-2.5 text-fuchsia-300" />
+              Burning Fuel on Dead Circuit
+            </span>
+          )}
           {alert.quick_fix_op && (
             <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
               <Wrench className="h-2.5 w-2.5" />
@@ -972,6 +1212,9 @@ export function AlertCenter() {
             </p>
           )}
         </div>
+
+        {/* Fluid Manifold Heat Strip & Dead-Circuit Fuel Budget */}
+        {renderDiagnosticWidgets(alert)}
 
         {/* Numbered Recommended Actions */}
         {recommendedActions.length > 0 && (
@@ -1060,6 +1303,12 @@ export function AlertCenter() {
             )}
             {alert.inferred && <InferredBadge />}
             {alert.is_legacy && <LegacyBadge />}
+            {isDeadCircuitBurningAlert(alert) && (
+              <span className="inline-flex items-center gap-1 rounded border border-fuchsia-400/55 bg-gradient-to-r from-amber-500/20 to-fuchsia-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
+                <Flame className="h-2.5 w-2.5 text-fuchsia-300" />
+                Burning Fuel on Dead Circuit
+              </span>
+            )}
             {alert.muted && (
               <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                 <BellOff className="h-2.5 w-2.5" />
@@ -1108,6 +1357,8 @@ export function AlertCenter() {
         )}
 
         <p className="mt-1 text-xs leading-relaxed text-slate-400">{summaryText}</p>
+
+        {renderDiagnosticWidgets(alert)}
 
         {isExpanded && (
           <div
@@ -1158,7 +1409,7 @@ export function AlertCenter() {
           </div>
         )}
 
-        {renderFooterActions(alert)}
+        {renderFooterActions(alert, { includeShowFixIn3D: !isExpanded })}
       </article>
     );
   };
@@ -1660,6 +1911,12 @@ export function AlertCenter() {
                                 </span>
                                 {alert.inferred && <InferredBadge />}
                                 {alert.is_legacy && <LegacyBadge />}
+                                {isDeadCircuitBurningAlert(alert) && (
+                                  <span className="inline-flex items-center gap-1 rounded border border-fuchsia-400/55 bg-gradient-to-r from-amber-500/20 to-fuchsia-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
+                                    <Flame className="h-2.5 w-2.5 text-fuchsia-300" />
+                                    Burning Fuel on Dead Circuit
+                                  </span>
+                                )}
                                 {hasQuickFix && (
                                   <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-200">
                                     <Wrench className="h-2.5 w-2.5" />
@@ -1725,6 +1982,8 @@ export function AlertCenter() {
                               {alert.detail}
                             </p>
 
+                            {renderDiagnosticWidgets(alert)}
+
                             {alert.muted && (alert.mute_reason || alert.muted_until) && (
                               <div className="mt-2 rounded bg-[#0b1019] px-2.5 py-1.5 font-mono text-[10px] text-slate-400">
                                 {alert.mute_reason && (
@@ -1786,7 +2045,7 @@ export function AlertCenter() {
                             )}
 
                             {/* Deep-link jump buttons + Snooze / Mute controls */}
-                            {renderFooterActions(alert)}
+                            {renderFooterActions(alert, { includeShowFixIn3D: !isExpanded })}
                           </article>
                         );
                       })}

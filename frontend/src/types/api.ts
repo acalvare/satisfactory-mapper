@@ -877,6 +877,11 @@ export interface components {
             related_train_id?: string | null;
             /** Related Circuit Id */
             related_circuit_id?: number | null;
+            /** Fix Overlay Id */
+            fix_overlay_id?: string | null;
+            /** Manifold Heat Strip */
+            manifold_heat_strip?: components["schemas"]["ManifoldHeatStripItem"][] | null;
+            fuel_budget_summary?: components["schemas"]["GeneratorSiteFuelBudget"] | null;
         };
         /** AlertListResponse */
         AlertListResponse: {
@@ -1249,6 +1254,50 @@ export interface components {
             /** Saved To */
             saved_to: string;
         };
+        /** DiagnosticFixOverlay3D */
+        DiagnosticFixOverlay3D: {
+            /** Overlay Id */
+            overlay_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "fluid_sloshing" | "mk1_pipe_bottleneck" | "headlift_deficit" | "isolated_generators";
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "critical" | "warning" | "info";
+            /** Title */
+            title: string;
+            /** Summary */
+            summary: string;
+            /** Pipe Network Id */
+            pipe_network_id?: number | null;
+            /** Fluid Item Class */
+            fluid_item_class?: string | null;
+            /** Fluid Item Name */
+            fluid_item_name?: string | null;
+            /** Demand M3 Min */
+            demand_m3_min?: number | null;
+            /** Min Cut Cap M3 Min */
+            min_cut_cap_m3_min?: number | null;
+            /** Machine Hops */
+            machine_hops?: components["schemas"]["ManifoldMachineHop3D"][];
+            /** Highlighted Pipe Ids */
+            highlighted_pipe_ids?: string[];
+            /** Highlighted Pipe Role */
+            highlighted_pipe_role?: ("near_cap_trunk" | "mk1_bottleneck" | "headlift_climb" | "shared_fuel_theft") | null;
+            /** Highlighted Actor Ids */
+            highlighted_actor_ids?: string[];
+            /** Beacons */
+            beacons?: components["schemas"]["FixBeacon3D"][];
+            /** Guide Lines */
+            guide_lines?: components["schemas"]["FixGuideLine3D"][];
+            /** Steps */
+            steps?: components["schemas"]["FixStep3D"][];
+            fuel_budget?: components["schemas"]["GeneratorSiteFuelBudget"] | null;
+        };
         /** DockingRuleSetSchema */
         DockingRuleSetSchema: {
             /**
@@ -1452,6 +1501,8 @@ export interface components {
             attached_stations?: components["schemas"]["FactoryTerminalStation"][];
             /** Extractors */
             extractors?: components["schemas"]["FactoryExtractorDetail"][];
+            /** Fix Overlays */
+            fix_overlays?: components["schemas"]["DiagnosticFixOverlay3D"][];
         };
         /** FactoryExtractorDetail */
         FactoryExtractorDetail: {
@@ -1555,6 +1606,8 @@ export interface components {
             recipe_banks?: components["schemas"]["RecipeBank3D"][];
             /** Boundary Caps */
             boundary_caps?: components["schemas"]["BoundaryCap3D"][];
+            /** Fix Overlays */
+            fix_overlays?: components["schemas"]["DiagnosticFixOverlay3D"][];
         };
         /** FactoryListResponse */
         FactoryListResponse: {
@@ -1700,6 +1753,49 @@ export interface components {
             /** Visiting Trains */
             visiting_trains?: components["schemas"]["StationVisitingTrain"][];
         };
+        /** FixBeacon3D */
+        FixBeacon3D: {
+            /** Beacon Id */
+            beacon_id: string;
+            /** Actor Id */
+            actor_id?: string | null;
+            pos_local_m: components["schemas"]["Vec3M"];
+            /** Label */
+            label: string;
+            /** Sublabel */
+            sublabel?: string | null;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "entry_junction" | "tail_junction" | "dismantle_gen" | "wire_gen" | "mk1_upgrade" | "headlift_pump" | "backed_up_extractor";
+            /** Step Number */
+            step_number?: number | null;
+        };
+        /** FixGuideLine3D */
+        FixGuideLine3D: {
+            /** Line Id */
+            line_id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "bypass_pipe" | "power_wire";
+            /** Label */
+            label: string;
+            /** Points Local M */
+            points_local_m: components["schemas"]["Vec3M"][];
+        };
+        /** FixStep3D */
+        FixStep3D: {
+            /** Step Number */
+            step_number: number;
+            /** Title */
+            title: string;
+            /** Detail */
+            detail: string;
+            focus_pos_local_m?: components["schemas"]["Vec3M"] | null;
+        };
         /** FloorLevel3D */
         FloorLevel3D: {
             /** Level Index */
@@ -1821,6 +1917,41 @@ export interface components {
              * @enum {string}
              */
             status: "healthy" | "tight" | "deficit";
+        };
+        /** GeneratorSiteFuelBudget */
+        GeneratorSiteFuelBudget: {
+            /** Max Fuel Per Min */
+            max_fuel_per_min: number;
+            /** Fuel Item Name */
+            fuel_item_name: string;
+            /** Fuel Per Gen Per Min */
+            fuel_per_gen_per_min: number;
+            /** Max Supported Gens */
+            max_supported_gens: number;
+            /** Total Built Gens */
+            total_built_gens: number;
+            /** Main Grid Gens */
+            main_grid_gens: number;
+            /** Starved Main Grid Gens */
+            starved_main_grid_gens: number;
+            /** Isolated Gens */
+            isolated_gens: number;
+            /** Isolated Burning Gens */
+            isolated_burning_gens: number;
+            /** Excess Gens */
+            excess_gens: number;
+            /** Dismantle Count */
+            dismantle_count: number;
+            /** Wire Count */
+            wire_count: number;
+            /** Wasted Fuel Per Min */
+            wasted_fuel_per_min: number;
+            /** Wasted Capacity Mw */
+            wasted_capacity_mw: number;
+            /** Shared Pipe Network Ids */
+            shared_pipe_network_ids?: number[];
+            /** Dead Circuit Ids */
+            dead_circuit_ids?: number[];
         };
         /** GeneratorSummary */
         GeneratorSummary: {
@@ -2436,6 +2567,33 @@ export interface components {
             nodes?: components["schemas"]["MacroGraphNode"][];
             /** Edges */
             edges?: components["schemas"]["MacroGraphEdge"][];
+        };
+        /** ManifoldHeatStripItem */
+        ManifoldHeatStripItem: {
+            /** Actor Id */
+            actor_id: string;
+            /** Hop Index */
+            hop_index: number;
+            /** Recipe Name */
+            recipe_name?: string | null;
+            /** Efficiency Pct */
+            efficiency_pct: number;
+            /** Fluid Buffer M3 */
+            fluid_buffer_m3: number;
+        };
+        /** ManifoldMachineHop3D */
+        ManifoldMachineHop3D: {
+            /** Actor Id */
+            actor_id: string;
+            /** Hop Index */
+            hop_index: number;
+            /** Recipe Name */
+            recipe_name?: string | null;
+            /** Efficiency Pct */
+            efficiency_pct: number;
+            /** Fluid Buffer M3 */
+            fluid_buffer_m3: number;
+            pos_local_m: components["schemas"]["Vec3M"];
         };
         /** MapActiveTrain */
         MapActiveTrain: {
@@ -3337,6 +3495,26 @@ export interface components {
              * @default 0
              */
             alien_power_boost_pct: number;
+            /**
+             * Is Isolated Dead
+             * @default false
+             */
+            is_isolated_dead: boolean;
+            /**
+             * Wasting Fuel Gens
+             * @default 0
+             */
+            wasting_fuel_gens: number;
+            /**
+             * Wasted Fuel Per Min
+             * @default 0
+             */
+            wasted_fuel_per_min: number;
+            /**
+             * Wasted Capacity Mw
+             * @default 0
+             */
+            wasted_capacity_mw: number;
             /** Generators */
             generators?: components["schemas"]["GeneratorSummary"][];
             /** Fuel Supplies */

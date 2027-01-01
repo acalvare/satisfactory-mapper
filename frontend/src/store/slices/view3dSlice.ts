@@ -61,6 +61,7 @@ export interface View3DSlice {
   activeFloorIndex: number | null;
   floorRange3D: [number, number] | null;
   highlightedItemClass: string | null;
+  activeFixOverlayId: string | null;
   selectedActorId3D: string | null;
   selectedEntity3D: Selected3DEntity | null;
   showFlowAnimation: boolean;
@@ -80,11 +81,13 @@ export interface View3DSlice {
     mode?: FactoryInspectMode,
     initialHighlightItem?: string | null,
   ) => void;
+  open3DWithFixOverlay: (factoryId: string, overlayId: string | null) => void;
   closeFactory3D: () => void;
   setInspectMode: (mode: FactoryInspectMode) => void;
   setActiveFloorIndex: (floor: number | null) => void;
   setFloorRange3D: (range: [number, number] | null) => void;
   setHighlightedItemClass: (itemClass: string | null) => void;
+  setActiveFixOverlayId: (overlayId: string | null) => void;
   setSelectedActorId3D: (actorId: string | null) => void;
   setSelectedEntity3D: (entity: Selected3DEntity | null) => void;
   setShowFlowAnimation: (enabled: boolean) => void;
@@ -107,6 +110,7 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
   activeFloorIndex: null,
   floorRange3D: null,
   highlightedItemClass: null,
+  activeFixOverlayId: null,
   selectedActorId3D: null,
   selectedEntity3D: null,
   showFlowAnimation: true,
@@ -128,6 +132,21 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
       activeFloorIndex: null,
       floorRange3D: null,
       highlightedItemClass: initialHighlightItem ?? null,
+      activeFixOverlayId: null,
+      selectedActorId3D: null,
+      selectedEntity3D: null,
+      hoveredTrainId3D: null,
+      cameraPreset3D: 'isometric',
+      cameraPresetNonce: state.cameraPresetNonce + 1,
+    })),
+  open3DWithFixOverlay: (factoryId, overlayId) =>
+    set((state) => ({
+      inspect3DFactoryId: factoryId,
+      inspectMode: '3d',
+      activeFloorIndex: null,
+      floorRange3D: null,
+      highlightedItemClass: null,
+      activeFixOverlayId: overlayId ?? null,
       selectedActorId3D: null,
       selectedEntity3D: null,
       hoveredTrainId3D: null,
@@ -140,6 +159,7 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
       activeFloorIndex: null,
       floorRange3D: null,
       highlightedItemClass: null,
+      activeFixOverlayId: null,
       selectedActorId3D: null,
       selectedEntity3D: null,
       hoveredTrainId3D: null,
@@ -160,6 +180,7 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
           : null,
     }),
   setHighlightedItemClass: (highlightedItemClass) => set({ highlightedItemClass }),
+  setActiveFixOverlayId: (activeFixOverlayId) => set({ activeFixOverlayId }),
   setSelectedActorId3D: (selectedActorId3D) =>
     set({
       selectedActorId3D,

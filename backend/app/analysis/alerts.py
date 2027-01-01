@@ -20,6 +20,10 @@ from collections import Counter
 from typing import Any
 
 from app.analysis.factories import PlanScope, compute_plan_scope
+from app.analysis.fluid_diagnostics import (
+    analyze_fluid_and_power_diagnostics,
+    build_manifold_heat_strip,
+)
 from app.infra.db import Database
 from app.schemas import (
     AlertItem,
@@ -1399,6 +1403,82 @@ def _build_rail_alerts(rail_diagnostics: Any) -> list[AlertItem]:
     return alerts
 
 
+def _build_fluid_and_isolated_power_alerts(
+    factories_result: Any | None,
+    power_result: Any | None,
+) -> list[AlertItem]:
+    """Build Diagnostic 1 (fluid sloshing / Mk.1 bottleneck / headlift) and
+    Diagnostic 2 (isolated dead-circuit fuel-burning generators) alerts.
+    """
+    alerts: list[AlertItem] = []
+    if factories_result is None:
+        return alerts
+
+    diag_res = analyze_fluid_and_power_diagnostics(factories_result, power_result)
+
+    for d in diag_res.fluid_diagnostics:
+        deep_link = (
+            f"/factories/{d.factory_id}/3d?fix={d.overlay_id}"
+            if d.factory_id
+            else "/map"
+        )
+        alerts.append(
+            AlertItem(
+                fingerprint=make_alert_fingerprint(
+                    "factory", d.code, f"pipe_net:{d.pipe_network_id}"
+                ),
+                severity=d.severity,
+                category="factory",
+                code=d.code,
+                title=d.title,
+                detail=d.detail,
+                inferred=False,
+                is_legacy=d.is_legacy,
+                entity_type="factory" if d.factory_id else "pipe_network",
+                entity_id=d.factory_id or str(d.pipe_network_id),
+                pos_m=d.pos_m,
+                deep_link=deep_link,
+                diagnosis=d.diagnosis,
+                recommended_actions=d.recommended_actions,
+                highlight_item_class=d.fluid_item_class,
+                highlight_item_name=d.fluid_item_name,
+                related_factory_id=d.factory_id,
+                fix_overlay_id=d.overlay_id,
+                manifold_heat_strip=build_manifold_heat_strip(d),
+            )
+        )
+
+    for s in diag_res.isolated_generator_sites:
+        fb = s.fuel_budget
+        alerts.append(
+            AlertItem(
+                fingerprint=make_alert_fingerprint(
+                    "power", "GENERATOR_ISOLATED_BURNING_FUEL", s.factory_id
+                ),
+                severity=s.severity,
+                category="power",
+                code="GENERATOR_ISOLATED_BURNING_FUEL",
+                title=s.title,
+                detail=s.detail,
+                inferred=False,
+                is_legacy=s.is_legacy,
+                entity_type="factory",
+                entity_id=s.factory_id,
+                pos_m=s.pos_m,
+                deep_link=f"/factories/{s.factory_id}/3d?fix={s.overlay_id}",
+                diagnosis=s.diagnosis,
+                recommended_actions=s.recommended_actions,
+                highlight_item_name=fb.fuel_item_name,
+                related_factory_id=s.factory_id,
+                related_circuit_id=fb.dead_circuit_ids[0] if fb.dead_circuit_ids else None,
+                fix_overlay_id=s.overlay_id,
+                fuel_budget_summary=fb,
+            )
+        )
+
+    return alerts
+
+
 def analyze_alerts(
     *,
     snapshot_id: int = 0,
@@ -1416,6 +1496,9 @@ def analyze_alerts(
     """Aggregate, deduplicate, mute-filter, and sort alerts across all analysis engines."""
     raw_alerts: list[AlertItem] = []
     raw_alerts.extend(_build_power_alerts(power_result))
+    raw_alerts.extend(
+        _build_fluid_and_isolated_power_alerts(factories_result, power_result)
+    )
     raw_alerts.extend(
         _build_factory_alerts(
             factories_result,
@@ -1455,6 +1538,8 @@ def analyze_alerts(
             tid = alert.related_train_id or alert.entity_id
             return bool(tid and tid in scope.train_ids)
         if alert.category == "power":
+            if alert.related_factory_id and alert.related_factory_id in scope.factory_ids:
+                return True
             cid = alert.related_circuit_id
             if (
                 cid is None

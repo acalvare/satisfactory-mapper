@@ -47,6 +47,29 @@ GENERATOR_SUPPLEMENTAL_WATER_M3_MIN: dict[str, float] = {
     "Build_GeneratorNuclear_C": 240.0,
 }
 
+# Continuous-burn generators that burn fuel even on 0 MW dead circuits (excludes Biomass)
+CONTINUOUS_BURN_GENERATOR_CLASSES: frozenset[str] = frozenset(
+    {
+        "Build_GeneratorFuel_C",
+        "Build_GeneratorCoal_C",
+        "Build_GeneratorNuclear_C",
+    }
+)
+
+# Fallback nominal fuel rate at 100% clock when catalog energy metadata is unavailable
+_FALLBACK_GEN_FUEL_PER_MIN: dict[str, float] = {
+    "Build_GeneratorFuel_C": 20.0,
+    "Build_GeneratorCoal_C": 15.0,
+    "Build_GeneratorNuclear_C": 0.2,
+}
+
+# Fallback nominal capacity (MW) at 100% clock
+_FALLBACK_GEN_BASE_MW: dict[str, float] = {
+    "Build_GeneratorFuel_C": 250.0,
+    "Build_GeneratorCoal_C": 75.0,
+    "Build_GeneratorNuclear_C": 2500.0,
+}
+
 # Alien Power Augmenter base production (MW) and percentage boost
 ALIEN_AUGMENTER_BASE_MW: float = 500.0
 ALIEN_AUGMENTER_UNFUELED_BOOST_PCT: float = 10.0
@@ -64,6 +87,8 @@ class PowerAnalysisResult:
     battery_drain_eta_min: dict[int, float | None] = field(default_factory=dict)
     starved_generators: list[dict[str, Any]] = field(default_factory=list)
     machine_power_mw: dict[str, tuple[float, str]] = field(default_factory=dict)
+    primary_circuit_id: int | None = None
+    dead_circuit_ids: set[int] = field(default_factory=set)
 
 
 def _extract_all_power_storage(world: SaveWorld) -> list[PowerStorageData]:
@@ -260,6 +285,8 @@ def analyze_power(
     deficit_circuit_ids: set[int] = set()
     powered_circuit_ids: set[int] = set()
     starved_generators: list[dict[str, Any]] = []
+    # Per-circuit continuous-burn generator waste candidate metrics (applied to isolated dead circuits)
+    circuit_burn_stats: dict[int, tuple[int, float, float]] = {}
 
     for circuit in circuits:
         cid = circuit.circuit_id
@@ -294,6 +321,11 @@ def analyze_power(
         bat_count = 0
         bat_stored_mwh = 0.0
         bat_cap_mwh = 0.0
+
+        # Continuous-burn active generator tallies for dead-circuit fuel waste detection
+        cb_burning_count = 0
+        cb_wasted_fuel_per_min = 0.0
+        cb_wasted_cap_mw = 0.0
 
         for actor_id in circuit_actors:
             span = world.get_span(actor_id)
@@ -343,6 +375,44 @@ def analyze_power(
                 fuel_short = short_class_name(b.current_fuel_class) if b.current_fuel_class else None
                 if not fuel_short and b.input_inventory:
                     fuel_short = b.input_inventory[0].item_short_class
+
+                # Track continuous-burn generator activity for dead-circuit fuel waste annotation
+                if b.short_class in CONTINUOUS_BURN_GENERATOR_CLASSES and not b.is_production_paused:
+                    if b.last_prod_dur > 0.0:
+                        gen_eff_ratio = max(0.0, min(1.0, b.last_prod_produce_dur / b.last_prod_dur))
+                    elif b.current_prod_dur > 0.0:
+                        gen_eff_ratio = max(
+                            0.0, min(1.0, b.current_prod_produce_dur / b.current_prod_dur)
+                        )
+                    else:
+                        gen_eff_ratio = 1.0 if b.is_producing else 0.0
+                    is_burning = bool(b.is_producing or gen_live_cap > 0.0 or gen_eff_ratio > 0.0)
+                    if is_burning:
+                        cb_burning_count += 1
+                        eff_rated_mw = (
+                            rated_mw
+                            if rated_mw > 0.0
+                            else _FALLBACK_GEN_BASE_MW.get(b.short_class, 0.0)
+                            * max(0.0, float(b.current_potential))
+                        )
+                        cb_wasted_cap_mw += eff_rated_mw
+                        est_fuel_max = (
+                            _estimate_generator_fuel_demand_per_min(
+                                b, catalog, fuel_short, eff_rated_mw
+                            )
+                            if fuel_short
+                            else 0.0
+                        )
+                        if est_fuel_max <= 0.0:
+                            est_fuel_max = _FALLBACK_GEN_FUEL_PER_MIN.get(
+                                b.short_class, 0.0
+                            ) * max(0.0, float(b.current_potential))
+                        burn_factor = (
+                            gen_eff_ratio
+                            if gen_eff_ratio > 0.0
+                            else (1.0 if (b.is_producing or gen_live_cap > 0.0) else 0.0)
+                        )
+                        cb_wasted_fuel_per_min += est_fuel_max * burn_factor
                 fuel_name = (
                     catalog.items[fuel_short]["display_name"]
                     if (fuel_short and fuel_short in catalog.items)
@@ -568,6 +638,12 @@ def analyze_power(
             )[:15]
         ]
 
+        circuit_burn_stats[cid] = (
+            cb_burning_count,
+            round(cb_wasted_fuel_per_min, 2),
+            round(cb_wasted_cap_mw, 2),
+        )
+
         circuit_details.append(
             PowerCircuitDetail(
                 circuit_id=cid,
@@ -589,6 +665,39 @@ def analyze_power(
                 top_consumers=top_consumers,
             )
         )
+
+    # Identify primary power circuit (highest max_consumption_mw) and annotate isolated dead circuits
+    primary_circuit_id: int | None = None
+    dead_circuit_ids: set[int] = set()
+    if circuit_details:
+        primary_circ = max(
+            circuit_details,
+            key=lambda c: (c.max_consumption_mw, c.consumption_mw, c.capacity_mw, -c.circuit_id),
+        )
+        primary_circuit_id = primary_circ.circuit_id
+        annotated: list[PowerCircuitDetail] = []
+        for c in circuit_details:
+            is_dead = (
+                c.consumption_mw == 0.0
+                and c.max_consumption_mw == 0.0
+                and c.circuit_id != primary_circuit_id
+            )
+            if is_dead:
+                dead_circuit_ids.add(c.circuit_id)
+                w_gens, w_fuel, w_cap = circuit_burn_stats.get(c.circuit_id, (0, 0.0, 0.0))
+                annotated.append(
+                    c.model_copy(
+                        update={
+                            "is_isolated_dead": True,
+                            "wasting_fuel_gens": w_gens,
+                            "wasted_fuel_per_min": w_fuel,
+                            "wasted_capacity_mw": w_cap,
+                        }
+                    )
+                )
+            else:
+                annotated.append(c)
+        circuit_details = annotated
 
     # Sort main grid first (largest capacity, then consumption)
     circuit_details.sort(key=lambda c: (-c.capacity_mw, -c.consumption_mw, c.circuit_id))
@@ -647,4 +756,6 @@ def analyze_power(
         battery_drain_eta_min=battery_drain_eta_min,
         starved_generators=starved_generators,
         machine_power_mw=machine_power_mw,
+        primary_circuit_id=primary_circuit_id,
+        dead_circuit_ids=dead_circuit_ids,
     )

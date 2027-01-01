@@ -40,6 +40,13 @@ import {
   classifyBuildingArchetype,
   type ArchetypeKey,
 } from './buildingGeometries';
+import {
+  FixOverlay3D,
+  computeOverlayFocusSets,
+  getPipeRolePalette,
+  type DiagnosticFixOverlay3D,
+  type OverlayCameraTarget,
+} from './FixOverlay3D';
 
 // Overlay types aligned with generated OpenAPI schemas in src/types/api.ts.
 export type MachinePortIO3D = components['schemas']['MachinePortIO3D'];
@@ -140,6 +147,8 @@ export interface FactoryScene3DProps {
   onSelectTrain?: (trainId: string) => void;
   cameraPreset: CameraPreset3D;
   cameraPresetNonce: number;
+  activeOverlay?: DiagnosticFixOverlay3D | null;
+  overlayCameraTarget?: OverlayCameraTarget | null;
   onContextLost?: () => void;
 }
 
@@ -215,6 +224,8 @@ function InstancedBuildingGroup({
   buildings,
   colorMode,
   dimmed,
+  dimOpacity = 0.18,
+  actorColorOverrides = null,
   selectedActorId,
   onSelect,
   onHoverActor,
@@ -223,6 +234,8 @@ function InstancedBuildingGroup({
   buildings: BuildingInstance3D[];
   colorMode: ColorMode3D;
   dimmed: boolean;
+  dimOpacity?: number;
+  actorColorOverrides?: Map<string, string> | null;
   selectedActorId: string | null;
   onSelect: (actorId: string) => void;
   onHoverActor?: (actorId: string | null) => void;
@@ -274,14 +287,16 @@ function InstancedBuildingGroup({
       dummy.updateMatrix();
       mesh.setMatrixAt(i, dummy.matrix);
 
+      const overrideHex = !dimmed ? actorColorOverrides?.get(b.actor_id) : undefined;
       const baseHex =
-        colorMode === 'health'
+        overrideHex ??
+        (colorMode === 'health'
           ? getHealth3DHex(b.health_status)
-          : getCategory3DHex(b.category);
+          : getCategory3DHex(b.category));
       color.set(baseHex);
 
       if (dimmed) {
-        color.lerp(dimBase, 0.72);
+        color.lerp(dimBase, 0.76);
       } else if (selectedActorId === b.actor_id) {
         color.lerp(selectedTint, 0.28);
       } else if (hoveredIdx === i) {
@@ -295,7 +310,7 @@ function InstancedBuildingGroup({
       mesh.instanceColor.needsUpdate = true;
     }
     mesh.computeBoundingSphere();
-  }, [buildings, colorMode, dimmed, selectedActorId, hoveredIdx]);
+  }, [buildings, colorMode, dimmed, actorColorOverrides, selectedActorId, hoveredIdx]);
 
   if (buildings.length === 0) return null;
 
@@ -337,7 +352,7 @@ function InstancedBuildingGroup({
         roughness={dimmed ? 0.85 : 0.44}
         metalness={dimmed ? 0.1 : 0.30}
         transparent={dimmed}
-        opacity={dimmed ? 0.18 : 0.96}
+        opacity={dimmed ? dimOpacity : 0.96}
         depthWrite={!dimmed}
       />
     </instancedMesh>
@@ -450,6 +465,7 @@ interface PreparedSpline {
   dimmed: boolean;
   selected: boolean;
   trainHighlighted: boolean;
+  fixPipeRole: string | null;
 }
 
 function SplineTubeItem({
@@ -459,9 +475,14 @@ function SplineTubeItem({
   prepared: PreparedSpline;
   onSelect: (actorId: string) => void;
 }) {
-  const { spline, curve, dimmed, selected, trainHighlighted } = prepared;
+  const { spline, curve, dimmed, selected, trainHighlighted, fixPipeRole } = prepared;
+  const matRef = useRef<THREE.MeshStandardMaterial | null>(null);
   const radius = spline.kind === 'pipe' ? 0.38 : 0.52;
-  const effectiveRadius = trainHighlighted ? radius * 1.28 : radius;
+  const effectiveRadius = fixPipeRole
+    ? radius * 1.72
+    : trainHighlighted
+      ? radius * 1.28
+      : radius;
   const tubularSegments = Math.max(10, Math.min(48, Math.round(prepared.length * 1.4)));
   const radialSegments = spline.kind === 'pipe' ? 10 : 6;
 
@@ -476,12 +497,36 @@ function SplineTubeItem({
     };
   }, [geometry]);
 
+  const fixPalette = useMemo(
+    () => (fixPipeRole ? getPipeRolePalette(fixPipeRole) : null),
+    [fixPipeRole],
+  );
+  const baseColorObj = useMemo(
+    () => (fixPalette ? new THREE.Color(fixPalette.base) : null),
+    [fixPalette],
+  );
+  const pulseColorObj = useMemo(
+    () => (fixPalette ? new THREE.Color(fixPalette.pulse) : null),
+    [fixPalette],
+  );
+  const animColorObj = useMemo(() => new THREE.Color(), []);
+
+  useFrame(({ clock }) => {
+    if (!fixPipeRole || !matRef.current || !baseColorObj || !pulseColorObj) return;
+    const wave = 0.5 + 0.5 * Math.sin(clock.getElapsedTime() * 5.0);
+    animColorObj.copy(baseColorObj).lerp(pulseColorObj, wave);
+    matRef.current.color.copy(animColorObj);
+    matRef.current.emissive.copy(animColorObj);
+    matRef.current.emissiveIntensity = 0.55 + 0.65 * wave;
+  });
+
   const color = useMemo(() => {
     if (selected) return '#38bdf8';
+    if (fixPalette) return fixPalette.base;
     if (trainHighlighted) return spline.traced_color || '#38bdf8';
     if (dimmed) return '#1e293b';
     return spline.traced_color || '#64748b';
-  }, [selected, trainHighlighted, dimmed, spline.traced_color]);
+  }, [selected, fixPalette, trainHighlighted, dimmed, spline.traced_color]);
 
   return (
     <mesh
@@ -499,13 +544,27 @@ function SplineTubeItem({
       }}
     >
       <meshStandardMaterial
+        ref={matRef}
         color={color}
-        emissive={selected ? '#0ea5e9' : trainHighlighted ? color : dimmed ? '#000000' : color}
-        emissiveIntensity={selected ? 0.45 : trainHighlighted ? 0.58 : dimmed ? 0 : 0.16}
-        roughness={0.4}
-        metalness={0.35}
+        emissive={
+          selected
+            ? '#0ea5e9'
+            : fixPalette
+              ? fixPalette.base
+              : trainHighlighted
+                ? color
+                : dimmed
+                  ? '#000000'
+                  : color
+        }
+        emissiveIntensity={
+          selected ? 0.45 : fixPalette ? 0.85 : trainHighlighted ? 0.58 : dimmed ? 0 : 0.16
+        }
+        roughness={fixPalette ? 0.25 : 0.4}
+        metalness={fixPalette ? 0.2 : 0.35}
+        toneMapped={!fixPalette}
         transparent={dimmed}
-        opacity={dimmed ? 0.15 : 0.9}
+        opacity={dimmed ? 0.14 : 0.94}
         depthWrite={!dimmed}
       />
     </mesh>
@@ -838,14 +897,21 @@ function CameraController({
   preset,
   presetNonce,
   factoryId,
+  overlayCameraTarget = null,
 }: {
   bounds: SceneBoundsInfo;
   preset: CameraPreset3D;
   presetNonce: number;
   factoryId: string;
+  overlayCameraTarget?: OverlayCameraTarget | null;
 }) {
   const { camera } = useThree();
   const controlsRef = useRef<ComponentRef<typeof OrbitControls> | null>(null);
+  const lastPresetNonceRef = useRef<number>(presetNonce);
+  const lastFactoryIdRef = useRef<string | null>(null);
+  const lastOverlayNonceRef = useRef<number>(-1);
+  const overlayTargetRef = useRef<OverlayCameraTarget | null>(overlayCameraTarget);
+  overlayTargetRef.current = overlayCameraTarget;
   const animRef = useRef<{
     active: boolean;
     targetPos: THREE.Vector3;
@@ -857,6 +923,16 @@ function CameraController({
   });
 
   useEffect(() => {
+    const isFactoryChange = lastFactoryIdRef.current !== factoryId;
+    const isExplicitPreset = lastPresetNonceRef.current !== presetNonce;
+    lastFactoryIdRef.current = factoryId;
+    lastPresetNonceRef.current = presetNonce;
+
+    // If an overlay focus target is already active on initial factory load, let overlay framing win
+    if (isFactoryChange && !isExplicitPreset && overlayTargetRef.current) {
+      return;
+    }
+
     const dist = Math.max(45, bounds.radius * 1.45);
     const look = bounds.center.clone();
     const nextPos = new THREE.Vector3();
@@ -878,6 +954,48 @@ function CameraController({
       targetLook: look,
     };
   }, [bounds.center, bounds.radius, preset, presetNonce, factoryId]);
+
+  useEffect(() => {
+    if (!overlayCameraTarget) return;
+    if (lastOverlayNonceRef.current === overlayCameraTarget.nonce) return;
+    lastOverlayNonceRef.current = overlayCameraTarget.nonce;
+
+    const look = new THREE.Vector3(
+      overlayCameraTarget.pos[0],
+      overlayCameraTarget.pos[1],
+      overlayCameraTarget.pos[2],
+    );
+    const nextPos = new THREE.Vector3();
+
+    if (overlayCameraTarget.radius && overlayCameraTarget.radius > 0) {
+      const dist = Math.max(26, overlayCameraTarget.radius * 1.5);
+      nextPos.set(
+        look.x + dist * 0.74,
+        look.y + dist * 0.64,
+        look.z + dist * 0.74,
+      );
+    } else {
+      // Preserve current horizontal viewing azimuth when stepping between fix targets
+      const dist = 28;
+      const curTarget = controlsRef.current?.target ?? bounds.center;
+      const dx = camera.position.x - curTarget.x;
+      const dz = camera.position.z - curTarget.z;
+      const horizLen = Math.hypot(dx, dz);
+      const dirX = horizLen > 1 ? dx / horizLen : 0.707;
+      const dirZ = horizLen > 1 ? dz / horizLen : 0.707;
+      nextPos.set(
+        look.x + dirX * dist * 0.86,
+        look.y + dist * 0.62,
+        look.z + dirZ * dist * 0.86,
+      );
+    }
+
+    animRef.current = {
+      active: true,
+      targetPos: nextPos,
+      targetLook: look,
+    };
+  }, [overlayCameraTarget, camera, bounds.center]);
 
   useFrame((_, delta) => {
     if (!animRef.current.active) return;
@@ -1988,11 +2106,20 @@ function SceneContents({
   onSelectTrain,
   cameraPreset,
   cameraPresetNonce,
+  activeOverlay = null,
+  overlayCameraTarget = null,
 }: FactoryScene3DProps) {
   const extLayout = layout as FactoryLayout3DWithOverlays;
   const extVisibleBuildings = visibleBuildings as BuildingInstance3DWithOverlays[];
   const bounds = useMemo(() => computeSceneBounds(layout), [layout]);
   const [hoveredBuildingActorId, setHoveredBuildingActorId] = useState<string | null>(null);
+
+  const overlayFocusSets = useMemo(
+    () => computeOverlayFocusSets(activeOverlay),
+    [activeOverlay],
+  );
+  const isDiagnosticFocus = overlayFocusSets !== null;
+  const effectiveLabelMode: LabelMode3D = isDiagnosticFocus ? 'off' : labelMode;
 
   useEffect(() => {
     setHoveredBuildingActorId(null);
@@ -2037,7 +2164,9 @@ function SceneContents({
         inst.building_name,
       );
       const isDimmed =
-        highlightSets !== null && !highlightSets.buildingIds.has(inst.actor_id);
+        overlayFocusSets !== null
+          ? !overlayFocusSets.focusedActorIds.has(inst.actor_id)
+          : highlightSets !== null && !highlightSets.buildingIds.has(inst.actor_id);
       if (isDimmed) {
         groups[arch].dim.push(inst);
       } else {
@@ -2045,7 +2174,7 @@ function SceneContents({
       }
     }
     return groups;
-  }, [visibleBuildings, highlightSets]);
+  }, [visibleBuildings, highlightSets, overlayFocusSets]);
 
   const selectedBuilding = useMemo(() => {
     if (!selectedEntity || selectedEntity.kind !== 'building') return null;
@@ -2086,14 +2215,22 @@ function SceneContents({
         visibleBuildings,
       );
       const trainHighlighted = Boolean(
-        hoveredTrainHighlight?.splineIds.has(spline.actor_id),
+        !isDiagnosticFocus && hoveredTrainHighlight?.splineIds.has(spline.actor_id),
       );
+      const isFixPipe = Boolean(
+        overlayFocusSets?.highlightedPipeIds.has(spline.actor_id),
+      );
+      const fixPipeRole = isFixPipe
+        ? activeOverlay?.highlighted_pipe_role || 'near_cap_trunk'
+        : null;
       const dimmed =
-        highlightSets !== null
-          ? !highlightSets.splineIds.has(spline.actor_id) && !trainHighlighted
-          : hoveredTrainHighlight !== null &&
-            hoveredTrainHighlight.splineIds.size > 0 &&
-            !trainHighlighted;
+        overlayFocusSets !== null
+          ? !isFixPipe
+          : highlightSets !== null
+            ? !highlightSets.splineIds.has(spline.actor_id) && !trainHighlighted
+            : hoveredTrainHighlight !== null &&
+              hoveredTrainHighlight.splineIds.size > 0 &&
+              !trainHighlighted;
       const selected =
         selectedEntity?.kind === 'spline' && selectedEntity.actorId === spline.actor_id;
 
@@ -2105,6 +2242,7 @@ function SceneContents({
         dimmed,
         selected,
         trainHighlighted,
+        fixPipeRole,
       });
     }
     return result;
@@ -2114,6 +2252,9 @@ function SceneContents({
     highlightSets,
     hoveredTrainHighlight,
     selectedEntity,
+    overlayFocusSets,
+    isDiagnosticFocus,
+    activeOverlay?.highlighted_pipe_role,
   ]);
 
   const preparedLifts = useMemo<PreparedLift[]>(() => {
@@ -2128,7 +2269,9 @@ function SceneContents({
         visibleBuildings,
       );
       const dimmed =
-        highlightSets !== null && !highlightSets.liftIds.has(lift.actor_id);
+        overlayFocusSets !== null
+          ? true
+          : highlightSets !== null && !highlightSets.liftIds.has(lift.actor_id);
       const selected =
         selectedEntity?.kind === 'lift' && selectedEntity.actorId === lift.actor_id;
 
@@ -2143,7 +2286,7 @@ function SceneContents({
       });
     }
     return result;
-  }, [visibleLifts, visibleBuildings, highlightSets, selectedEntity]);
+  }, [visibleLifts, visibleBuildings, highlightSets, overlayFocusSets, selectedEntity]);
 
   const selectedBuildingActorId =
     selectedEntity?.kind === 'building' ? selectedEntity.actorId : null;
@@ -2193,7 +2336,7 @@ function SceneContents({
         <FloorSlabsLayer
           floors={visibleFloors}
           bounds={bounds}
-          labelMode={labelMode}
+          labelMode={effectiveLabelMode}
           labelScale={labelScale}
         />
       )}
@@ -2210,6 +2353,7 @@ function SceneContents({
                 buildings={bucket.lit}
                 colorMode={colorMode}
                 dimmed={false}
+                actorColorOverrides={overlayFocusSets?.actorColorOverrides ?? null}
                 selectedActorId={selectedBuildingActorId}
                 onSelect={(actorId) => onSelectEntity({ kind: 'building', actorId })}
                 onHoverActor={setHoveredBuildingActorId}
@@ -2221,6 +2365,7 @@ function SceneContents({
                 buildings={bucket.dim}
                 colorMode={colorMode}
                 dimmed
+                dimOpacity={isDiagnosticFocus ? 0.14 : 0.18}
                 selectedActorId={selectedBuildingActorId}
                 onSelect={(actorId) => onSelectEntity({ kind: 'building', actorId })}
                 onHoverActor={setHoveredBuildingActorId}
@@ -2231,13 +2376,17 @@ function SceneContents({
       })}
 
       {/* Zero-cost WebGL output-item color accent caps atop production machines */}
-      <OutputItemAccentCaps
-        buildings={extVisibleBuildings}
-        highlightSets={highlightSets}
-      />
+      {!isDiagnosticFocus && (
+        <OutputItemAccentCaps
+          buildings={extVisibleBuildings}
+          highlightSets={highlightSets}
+        />
+      )}
 
       {/* Subtle inferred wireframe cap on unpowered buildings */}
-      {colorMode === 'health' && <UnpoweredInferredRings buildings={visibleBuildings} />}
+      {!isDiagnosticFocus && colorMode === 'health' && (
+        <UnpoweredInferredRings buildings={visibleBuildings} />
+      )}
 
       {/* Selection wireframe highlight */}
       {selectedBuilding && <SelectedBuildingOutline building={selectedBuilding} />}
@@ -2246,11 +2395,15 @@ function SceneContents({
       {(extLayout.stations_3d?.length ?? 0) > 0 && (
         <StationsOverlayLayer
           stations={extLayout.stations_3d ?? []}
-          labelMode={labelMode}
+          labelMode={effectiveLabelMode}
           labelScale={labelScale}
           elevationBounds={elevationBounds}
-          hoveredTrainId={hoveredTrainId}
-          highlightedBayIds={hoveredTrainHighlight?.bayIds ?? EMPTY_STRING_SET}
+          hoveredTrainId={isDiagnosticFocus ? null : hoveredTrainId}
+          highlightedBayIds={
+            isDiagnosticFocus
+              ? EMPTY_STRING_SET
+              : (hoveredTrainHighlight?.bayIds ?? EMPTY_STRING_SET)
+          }
           onHoverTrain={onHoverTrain}
           onSelectTrain={onSelectTrain}
         />
@@ -2260,14 +2413,14 @@ function SceneContents({
       {(extLayout.boundary_caps?.length ?? 0) > 0 && (
         <BoundaryCapsLayer
           caps={extLayout.boundary_caps ?? []}
-          labelMode={labelMode}
+          labelMode={effectiveLabelMode}
           labelScale={labelScale}
           elevationBounds={elevationBounds}
         />
       )}
 
       {/* Progressive-disclosure 3D labels: recipe bank banners OR unhealthy machine badges */}
-      {labelMode === 'stations_rows' && (extLayout.recipe_banks?.length ?? 0) > 0 && (
+      {effectiveLabelMode === 'stations_rows' && (extLayout.recipe_banks?.length ?? 0) > 0 && (
         <RecipeBanksLayer
           banks={extLayout.recipe_banks ?? []}
           floors={visibleFloors}
@@ -2275,9 +2428,19 @@ function SceneContents({
           labelScale={labelScale}
         />
       )}
-      {labelMode === 'problems_only' && (
+      {effectiveLabelMode === 'problems_only' && (
         <ProblemBadgesLayer
           buildings={extVisibleBuildings}
+          labelScale={labelScale}
+        />
+      )}
+
+      {/* Diagnostic Fix Overlay (beacons, hop gradient badges, animated loop-back/wire guides) */}
+      {activeOverlay && (
+        <FixOverlay3D
+          overlay={activeOverlay}
+          buildings={visibleBuildings}
+          splines={visibleSplines}
           labelScale={labelScale}
         />
       )}
@@ -2320,6 +2483,7 @@ function SceneContents({
         preset={cameraPreset}
         presetNonce={cameraPresetNonce}
         factoryId={layout.factory_id}
+        overlayCameraTarget={overlayCameraTarget}
       />
     </>
   );
