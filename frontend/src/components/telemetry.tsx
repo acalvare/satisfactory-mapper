@@ -95,6 +95,164 @@ const STATUS_MAP: Record<string, StatusStyle> = {
   },
 };
 
+export type EfficiencyBandKey =
+  | 'eff_100'
+  | 'eff_95_99'
+  | 'eff_80_94'
+  | 'eff_50_79'
+  | 'eff_under_50'
+  | 'offline'
+  | 'back_pressured'
+  | 'legacy';
+
+export interface EfficiencyBandStyle {
+  key: EfficiencyBandKey;
+  label: string;
+  shortLabel: string;
+  hex: string;
+  fillHex: string;
+  hoverFillHex: string;
+  dashed: boolean;
+  badgeClass: string;
+  dotClass: string;
+}
+
+export const LEGACY_EFFICIENCY_BAND: EfficiencyBandStyle = {
+  key: 'legacy',
+  label: 'Legacy',
+  shortLabel: 'Legacy',
+  hex: '#64748b',
+  fillHex: 'rgba(100, 116, 139, 0.14)',
+  hoverFillHex: 'rgba(100, 116, 139, 0.26)',
+  dashed: true,
+  badgeClass: 'bg-slate-600/20 text-slate-300 border-slate-500/45 border-dashed',
+  dotClass: 'bg-slate-400',
+};
+
+export const EFFICIENCY_BANDS: ReadonlyArray<EfficiencyBandStyle> = [
+  {
+    key: 'eff_100',
+    label: '100%',
+    shortLabel: '100%',
+    hex: '#10b981',
+    fillHex: 'rgba(16, 185, 129, 0.18)',
+    hoverFillHex: 'rgba(16, 185, 129, 0.30)',
+    dashed: false,
+    badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/45',
+    dotClass: 'bg-emerald-400',
+  },
+  {
+    key: 'eff_95_99',
+    label: '95 to 99%',
+    shortLabel: '95-99%',
+    hex: '#84cc16',
+    fillHex: 'rgba(132, 204, 22, 0.18)',
+    hoverFillHex: 'rgba(132, 204, 22, 0.30)',
+    dashed: false,
+    badgeClass: 'bg-lime-500/15 text-lime-300 border-lime-500/45',
+    dotClass: 'bg-lime-400',
+  },
+  {
+    key: 'eff_80_94',
+    label: '80 to 94%',
+    shortLabel: '80-94%',
+    hex: '#eab308',
+    fillHex: 'rgba(234, 179, 8, 0.18)',
+    hoverFillHex: 'rgba(234, 179, 8, 0.30)',
+    dashed: false,
+    badgeClass: 'bg-yellow-500/15 text-yellow-300 border-yellow-500/45',
+    dotClass: 'bg-yellow-400',
+  },
+  {
+    key: 'eff_50_79',
+    label: '50 to 79%',
+    shortLabel: '50-79%',
+    hex: '#f97316',
+    fillHex: 'rgba(249, 115, 22, 0.18)',
+    hoverFillHex: 'rgba(249, 115, 22, 0.30)',
+    dashed: false,
+    badgeClass: 'bg-orange-500/15 text-orange-300 border-orange-500/45',
+    dotClass: 'bg-orange-400',
+  },
+  {
+    key: 'eff_under_50',
+    label: '1 to 49%',
+    shortLabel: '<50%',
+    hex: '#ef4444',
+    fillHex: 'rgba(239, 68, 68, 0.18)',
+    hoverFillHex: 'rgba(239, 68, 68, 0.30)',
+    dashed: false,
+    badgeClass: 'bg-red-500/15 text-red-300 border-red-500/45',
+    dotClass: 'bg-red-400',
+  },
+  {
+    key: 'offline',
+    label: '0% / Offline',
+    shortLabel: '0%',
+    hex: '#d946ef',
+    fillHex: 'rgba(217, 70, 239, 0.18)',
+    hoverFillHex: 'rgba(217, 70, 239, 0.30)',
+    dashed: false,
+    badgeClass: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/45',
+    dotClass: 'bg-fuchsia-400',
+  },
+  {
+    key: 'back_pressured',
+    label: 'Full / Backed Up',
+    shortLabel: 'Full',
+    hex: '#38bdf8',
+    fillHex: 'rgba(56, 189, 248, 0.16)',
+    hoverFillHex: 'rgba(56, 189, 248, 0.28)',
+    dashed: true,
+    badgeClass: 'bg-sky-500/15 text-sky-300 border-sky-500/45 border-dashed',
+    dotClass: 'bg-sky-400',
+  },
+];
+
+const EFFICIENCY_BAND_BY_KEY: Record<EfficiencyBandKey, EfficiencyBandStyle> = {
+  eff_100: EFFICIENCY_BANDS[0],
+  eff_95_99: EFFICIENCY_BANDS[1],
+  eff_80_94: EFFICIENCY_BANDS[2],
+  eff_50_79: EFFICIENCY_BANDS[3],
+  eff_under_50: EFFICIENCY_BANDS[4],
+  offline: EFFICIENCY_BANDS[5],
+  back_pressured: EFFICIENCY_BANDS[6],
+  legacy: LEGACY_EFFICIENCY_BAND,
+};
+
+export function getEfficiencyBandStyle(
+  avgEfficiencyPct: number,
+  healthStatus?: string | null,
+  isLegacy?: boolean,
+): EfficiencyBandStyle {
+  if (isLegacy === true) {
+    return EFFICIENCY_BAND_BY_KEY.legacy;
+  }
+  if (healthStatus === 'back_pressured') {
+    return EFFICIENCY_BAND_BY_KEY.back_pressured;
+  }
+  if (
+    healthStatus === 'unpowered' ||
+    !Number.isFinite(avgEfficiencyPct) ||
+    avgEfficiencyPct <= 0.05
+  ) {
+    return EFFICIENCY_BAND_BY_KEY.offline;
+  }
+  if (avgEfficiencyPct >= 99.5) {
+    return EFFICIENCY_BAND_BY_KEY.eff_100;
+  }
+  if (avgEfficiencyPct >= 95.0) {
+    return EFFICIENCY_BAND_BY_KEY.eff_95_99;
+  }
+  if (avgEfficiencyPct >= 80.0) {
+    return EFFICIENCY_BAND_BY_KEY.eff_80_94;
+  }
+  if (avgEfficiencyPct >= 50.0) {
+    return EFFICIENCY_BAND_BY_KEY.eff_50_79;
+  }
+  return EFFICIENCY_BAND_BY_KEY.eff_under_50;
+}
+
 export function getHealthStyle(status: string | undefined | null): StatusStyle {
   if (!status) return STATUS_MAP.idle;
   return STATUS_MAP[status] ?? STATUS_MAP.idle;

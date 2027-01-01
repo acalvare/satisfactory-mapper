@@ -56,6 +56,7 @@ import {
   formatMw,
   formatNumber,
   formatRate,
+  getEfficiencyBandStyle,
 } from './telemetry';
 
 interface RecipeSummaryRow {
@@ -794,6 +795,9 @@ export function FactoryDrawer() {
   const inputs = detail?.inputs ?? [];
   const servingStations = detail?.serving_stations ?? [];
   const mergeCandidates = allFactories.filter((f) => f.factory_id !== detail?.factory_id);
+  const effBandStyle = detail
+    ? getEfficiencyBandStyle(detail.avg_efficiency, detail.health_status, detail.is_legacy)
+    : null;
 
   return (
     <aside
@@ -808,6 +812,18 @@ export function FactoryDrawer() {
               <h2 className="truncate text-sm font-semibold text-slate-100">
                 {detail?.name ?? selectedFactoryId}
               </h2>
+              {detail && effBandStyle && (
+                <span
+                  className={`cad-num inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${effBandStyle.badgeClass}`}
+                  title={`Efficiency band: ${effBandStyle.label}`}
+                >
+                  <span
+                    className="h-1.5 w-1.5 shrink-0 rounded-full"
+                    style={{ backgroundColor: effBandStyle.hex }}
+                  />
+                  {formatNumber(detail.avg_efficiency, 1)}%
+                </span>
+              )}
               {detail?.in_plan && (
                 <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-200">
                   <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
@@ -912,13 +928,19 @@ export function FactoryDrawer() {
               <div className="grid grid-cols-3 gap-2">
                 <div className="cad-surface rounded p-2.5">
                   <div className="font-mono text-[10px] uppercase text-slate-400">Efficiency</div>
-                  <div className="cad-num mt-0.5 text-sm font-semibold text-emerald-300">
+                  <div
+                    className="cad-num mt-0.5 text-sm font-semibold"
+                    style={{ color: effBandStyle?.hex ?? '#10b981' }}
+                  >
                     {formatNumber(detail.avg_efficiency, 1)}%
                   </div>
                   <div className="mt-1.5 h-1 overflow-hidden rounded-full bg-slate-800">
                     <div
-                      className="h-full bg-emerald-400"
-                      style={{ width: `${Math.max(0, Math.min(100, detail.avg_efficiency))}%` }}
+                      className="h-full"
+                      style={{
+                        width: `${Math.max(0, Math.min(100, detail.avg_efficiency))}%`,
+                        backgroundColor: effBandStyle?.hex ?? '#10b981',
+                      }}
                     />
                   </div>
                 </div>

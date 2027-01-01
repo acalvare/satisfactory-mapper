@@ -2042,6 +2042,383 @@ def _discover_factory_extractors(
     return dict(factory_extractors)
 
 
+def _splitter_port_allows_item(
+    b: FactoryBuildingData,
+    port_suf: str,
+    item_class: str,
+) -> bool:
+    """Return True if a Smart/Programmable Splitter routes item_class out of port_suf."""
+    if not b.sort_rules:
+        return True
+    port_rules: dict[str, list[str]] = defaultdict(list)
+    explicit_items: set[str] = set()
+    for rule in b.sort_rules:
+        port_name = f"Output{rule.output_index + 1}"
+        r_short = short_class_name(rule.item_class)
+        if r_short:
+            port_rules[port_name].append(r_short)
+            if r_short not in _SPLITTER_SPECIAL_SHORT:
+                explicit_items.add(r_short)
+
+    rules_for_port = port_rules.get(port_suf, [])
+    if not rules_for_port:
+        return True
+    specific = [r for r in rules_for_port if r not in _SPLITTER_SPECIAL_SHORT]
+    if specific:
+        return item_class in specific
+    if any(r in _SPLITTER_WILDCARD_SHORT or r in _SPLITTER_OVERFLOW_SHORT for r in rules_for_port):
+        return True
+    if any(r in _SPLITTER_ANY_UNDEFINED_SHORT for r in rules_for_port):
+        return item_class not in explicit_items
+    if all(r in _SPLITTER_NONE_SHORT for r in rules_for_port):
+        return False
+    return True
+
+
+def _compute_factory_leaving_items(
+    extracted: ExtractedWorldCache,
+    catalog: GameCatalog,
+    valid_factory_keys: list[str],
+    key_to_members: dict[str, set[str]],
+    station_to_factory: dict[str, str],
+    belt_item_map: dict[str, str],
+    directed_out: dict[str, list[tuple[str, str]]],
+    directed_in: dict[str, list[tuple[str, str]]],
+    pipe_net_fluid_by_actor: dict[str, str],
+) -> dict[str, set[str]]:
+    """Compute per-factory items that physically leave via Train LOAD or cross-factory conduits.
+
+    Excludes items that only flow into local machines or a local AWESOME Sink,
+    while capturing:
+      1. Train LOAD platform exits (inventory + upstream traced producers in the factory).
+      2. Cross-factory belt/lift/storage exits (including Smart Splitter sorted lines)
+         terminating in another factory G != F or an external Train LOAD platform.
+      3. Cross-factory pipe exits terminating in another factory G != F or liquid LOAD platform.
+    """
+    fc_by_id = {c.component_id: c for c in extracted.factory_connections}
+    pc_by_id = {c.component_id: c for c in extracted.pipe_connections}
+
+    # Uncut directed conveyor graph (including passthrough connectors and any-to-any links)
+    dir_out: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    dir_in: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    for src, targets in directed_out.items():
+        dir_out[src].extend(targets)
+    for dst, sources in directed_in.items():
+        dir_in[dst].extend(sources)
+
+    for fc in extracted.factory_connections:
+        if not fc.connected_component:
+            continue
+        other = fc_by_id.get(fc.connected_component)
+        if other is None:
+            continue
+        u, v = fc.outer_path, other.outer_path
+        if not u or not v or u == v:
+            continue
+        ru, su = _port_role(fc.component_id)
+        rv, sv = _port_role(other.component_id)
+        if ru == "any" and rv == "any":
+            dir_out[u].append((v, su))
+            dir_out[v].append((u, sv))
+            dir_in[v].append((u, sv))
+            dir_in[u].append((v, su))
+
+    pipe_adj: dict[str, set[str]] = defaultdict(set)
+    for pc in extracted.pipe_connections:
+        if not pc.connected_component:
+            continue
+        other = pc_by_id.get(pc.connected_component)
+        if other and pc.outer_path and other.outer_path and pc.outer_path != other.outer_path:
+            pipe_adj[pc.outer_path].add(other.outer_path)
+            pipe_adj[other.outer_path].add(pc.outer_path)
+
+    for lf in extracted.lifts:
+        for pt in lf.snapped_passthroughs:
+            dir_out[lf.actor_id].append((pt, "snap"))
+            dir_out[pt].append((lf.actor_id, "snap"))
+            dir_in[lf.actor_id].append((pt, "snap"))
+            dir_in[pt].append((lf.actor_id, "snap"))
+    for pp in extracted.pipes:
+        for pt in pp.snapped_passthroughs:
+            pipe_adj[pp.actor_id].add(pt)
+            pipe_adj[pt].add(pp.actor_id)
+    for conn in extracted.connectors:
+        for ref in (conn.bottom_snapped_connection, conn.top_snapped_connection):
+            if not ref:
+                continue
+            outer = ref.rsplit(".", 1)[0] if "." in ref else ref
+            if outer in extracted.pipes_by_id:
+                pipe_adj[conn.actor_id].add(outer)
+                pipe_adj[outer].add(conn.actor_id)
+            elif outer in extracted.lifts_by_id or outer in extracted.belts_by_id:
+                dir_out[conn.actor_id].append((outer, "snap"))
+                dir_out[outer].append((conn.actor_id, "snap"))
+                dir_in[conn.actor_id].append((outer, "snap"))
+                dir_in[outer].append((conn.actor_id, "snap"))
+
+    core_m2f: dict[str, str] = {}
+    for fkey in valid_factory_keys:
+        for aid in key_to_members.get(fkey, ()):
+            b = extracted.buildings_by_id.get(aid)
+            if b is not None and b.category in ("production", "generator"):
+                core_m2f[aid] = fkey
+
+    plat_to_fac: dict[str, str] = {}
+    for st in extracted.stations:
+        st_fac = station_to_factory.get(st.actor_id) or station_to_factory.get(
+            short_class_name(st.actor_id)
+        )
+        if st_fac:
+            for pid in st.platform_chain:
+                plat_to_fac[pid] = st_fac
+
+    # Precompute solid/fluid products and accepted ingredients per production/generator building
+    bldg_solid_prods: dict[str, set[str]] = {}
+    bldg_fluid_prods: dict[str, set[str]] = {}
+    bldg_solid_ings: dict[str, set[str]] = {}
+    bldg_fluid_ings: dict[str, set[str]] = {}
+
+    for aid in core_m2f:
+        b = extracted.buildings_by_id[aid]
+        s_prods: set[str] = set()
+        f_prods: set[str] = set()
+        s_ings: set[str] = set()
+        f_ings: set[str] = set()
+        if b.category == "production" and b.recipe_class:
+            rec = _lookup_recipe(catalog, b.recipe_class)
+            if rec:
+                for p in rec.get("products", []):
+                    ic = short_class_name(str(p.get("item_class", "")))
+                    if not ic:
+                        continue
+                    if p.get("unit") == "m3":
+                        f_prods.add(ic)
+                    else:
+                        s_prods.add(ic)
+                for ing in rec.get("ingredients", []):
+                    ic = short_class_name(str(ing.get("item_class", "")))
+                    if not ic:
+                        continue
+                    if ing.get("unit") == "m3":
+                        f_ings.add(ic)
+                    else:
+                        s_ings.add(ic)
+        elif b.category == "generator" and b.current_fuel_class:
+            fc_s = short_class_name(b.current_fuel_class)
+            if fc_s:
+                if catalog.items.get(fc_s, {}).get("is_fluid"):
+                    f_ings.add(fc_s)
+                else:
+                    s_ings.add(fc_s)
+            bldg_meta = catalog.buildings.get(b.short_class) or {}
+            for f_entry in bldg_meta.get("fuels") or []:
+                if short_class_name(str(f_entry.get("fuel_class", ""))) == fc_s:
+                    supp = short_class_name(str(f_entry.get("supplemental_class", "")))
+                    if supp:
+                        f_ings.add(supp)
+                    break
+        bldg_solid_prods[aid] = s_prods
+        bldg_fluid_prods[aid] = f_prods
+        bldg_solid_ings[aid] = s_ings
+        bldg_fluid_ings[aid] = f_ings
+
+    leaving_by_factory: dict[str, set[str]] = defaultdict(set)
+
+    # 1. Train LOAD platform exits: trace upstream into feeding factory (or owning station factory)
+    for plat in extracted.platforms:
+        if plat.is_in_load_mode is not True or plat.platform_kind == "empty":
+            continue
+        plat_inv_items: set[str] = {
+            inv.item_short_class for inv in plat.inventory if inv.item_short_class
+        }
+        if plat.platform_kind == "liquid":
+            fl = pipe_net_fluid_by_actor.get(plat.actor_id)
+            if fl:
+                plat_inv_items.add(fl)
+            q_p: deque[tuple[str, int]] = deque([(plat.actor_id, 0)])
+            seen_p: set[str] = {plat.actor_id}
+            upstream_facs: set[str] = set()
+            while q_p:
+                cur, depth = q_p.popleft()
+                if depth >= 45:
+                    continue
+                for nb in pipe_adj.get(cur, ()):
+                    if nb in seen_p:
+                        continue
+                    seen_p.add(nb)
+                    if nb in core_m2f:
+                        nfid = core_m2f[nb]
+                        fprods = bldg_fluid_prods.get(nb, set())
+                        net_fl = pipe_net_fluid_by_actor.get(cur) or pipe_net_fluid_by_actor.get(nb)
+                        matched = set()
+                        if net_fl and net_fl in fprods:
+                            matched.add(net_fl)
+                        elif fprods & plat_inv_items:
+                            matched.update(fprods & plat_inv_items)
+                        elif fprods and not plat_inv_items:
+                            matched.update(fprods)
+                        if matched:
+                            upstream_facs.add(nfid)
+                            leaving_by_factory[nfid].update(matched)
+                        continue
+                    if nb in extracted.platforms_by_id or nb in extracted.stations_by_id:
+                        continue
+                    nb_b = extracted.buildings_by_id.get(nb)
+                    if nb_b is not None and nb_b.category in ("extractor", "sink"):
+                        continue
+                    q_p.append((nb, depth + 1))
+            if not upstream_facs:
+                owner_fid = plat_to_fac.get(plat.actor_id)
+                if owner_fid:
+                    leaving_by_factory[owner_fid].update(plat_inv_items)
+        else:
+            q_s: deque[tuple[str, int]] = deque([(plat.actor_id, 0)])
+            seen_s: set[str] = {plat.actor_id}
+            upstream_facs = set()
+            traced_on_feed: set[str] = set()
+            while q_s:
+                cur, depth = q_s.popleft()
+                if depth >= 45:
+                    continue
+                for nb, _ in dir_in.get(cur, ()):
+                    if nb in seen_s:
+                        continue
+                    seen_s.add(nb)
+                    tr_ic = belt_item_map.get(nb)
+                    if tr_ic:
+                        traced_on_feed.add(tr_ic)
+                    if nb in core_m2f:
+                        nfid = core_m2f[nb]
+                        sprods = bldg_solid_prods.get(nb, set())
+                        if sprods:
+                            upstream_facs.add(nfid)
+                            leaving_by_factory[nfid].update(sprods)
+                        continue
+                    if nb in extracted.platforms_by_id or nb in extracted.stations_by_id:
+                        continue
+                    nb_b = extracted.buildings_by_id.get(nb)
+                    if nb_b is not None and nb_b.category in ("extractor", "sink"):
+                        continue
+                    q_s.append((nb, depth + 1))
+            if upstream_facs:
+                for ufid in upstream_facs:
+                    leaving_by_factory[ufid].update(plat_inv_items)
+            else:
+                owner_fid = plat_to_fac.get(plat.actor_id)
+                if owner_fid:
+                    leaving_by_factory[owner_fid].update(plat_inv_items)
+                    leaving_by_factory[owner_fid].update(traced_on_feed)
+
+    # 2. Cross-factory belt / lift / pipe exits from producers (and storages) in Factory F
+    for fkey in valid_factory_keys:
+        members = key_to_members.get(fkey, ())
+        for aid in members:
+            b = extracted.buildings_by_id.get(aid)
+            if b is None:
+                continue
+
+            # 2a. Solid exits from production buildings (or storage containers with inventory)
+            seed_solids: set[str] = set()
+            if aid in core_m2f and b.category == "production":
+                seed_solids = set(bldg_solid_prods.get(aid, ()))
+            elif b.category == "storage" and b.output_inventory:
+                seed_solids = {
+                    inv.item_short_class
+                    for inv in b.output_inventory
+                    if inv.item_short_class and not inv.is_fluid
+                }
+
+            for ic in seed_solids:
+                q: deque[tuple[str, int]] = deque([(aid, 0)])
+                seen_n: set[str] = {aid}
+                found_exit = False
+                while q and not found_exit:
+                    cur, depth = q.popleft()
+                    if depth >= 45:
+                        continue
+                    cur_b = extracted.buildings_by_id.get(cur)
+                    is_smart = (
+                        cur_b is not None
+                        and cur_b.category == "splitter"
+                        and bool(cur_b.sort_rules)
+                    )
+                    for nb, port_suf in dir_out.get(cur, ()):
+                        if is_smart and not _splitter_port_allows_item(cur_b, port_suf, ic):
+                            continue
+                        if nb in seen_n:
+                            continue
+                        seen_n.add(nb)
+                        if nb in core_m2f:
+                            dst_fac = core_m2f[nb]
+                            if dst_fac != fkey:
+                                dst_ings = bldg_solid_ings.get(nb, set())
+                                if not dst_ings or ic in dst_ings:
+                                    leaving_by_factory[fkey].add(ic)
+                                    found_exit = True
+                                    break
+                            continue
+                        if nb in extracted.platforms_by_id:
+                            plat = extracted.platforms_by_id[nb]
+                            if plat.is_in_load_mode is True:
+                                leaving_by_factory[fkey].add(ic)
+                                found_exit = True
+                                break
+                            continue
+                        nb_b = extracted.buildings_by_id.get(nb)
+                        # Do NOT treat local AWESOME Sink disposal as a factory export
+                        if nb_b is not None and nb_b.category in ("extractor", "sink"):
+                            continue
+                        q.append((nb, depth + 1))
+
+            # 2b. Fluid exits from production buildings
+            seed_fluids = bldg_fluid_prods.get(aid, set()) if aid in core_m2f else set()
+            for fl in seed_fluids:
+                qp: deque[tuple[str, int]] = deque([(aid, 0)])
+                seen_np: set[str] = {aid}
+                found_fexit = False
+                while qp and not found_fexit:
+                    cur, depth = qp.popleft()
+                    if depth >= 60:
+                        continue
+                    for nb in pipe_adj.get(cur, ()):
+                        if nb in seen_np:
+                            continue
+                        seen_np.add(nb)
+                        if nb in core_m2f:
+                            dst_fac = core_m2f[nb]
+                            if dst_fac != fkey:
+                                net_fl = (
+                                    pipe_net_fluid_by_actor.get(cur)
+                                    or pipe_net_fluid_by_actor.get(nb)
+                                )
+                                dst_fings = bldg_fluid_ings.get(nb, set())
+                                if (not net_fl or net_fl == fl) and (
+                                    not dst_fings or fl in dst_fings
+                                ):
+                                    leaving_by_factory[fkey].add(fl)
+                                    found_fexit = True
+                                    break
+                            continue
+                        if nb in extracted.platforms_by_id:
+                            plat = extracted.platforms_by_id[nb]
+                            if plat.is_in_load_mode is True:
+                                net_fl = (
+                                    pipe_net_fluid_by_actor.get(cur)
+                                    or pipe_net_fluid_by_actor.get(nb)
+                                )
+                                if not net_fl or net_fl == fl:
+                                    leaving_by_factory[fkey].add(fl)
+                                    found_fexit = True
+                                    break
+                            continue
+                        nb_b = extracted.buildings_by_id.get(nb)
+                        if nb_b is not None and nb_b.category in ("extractor", "sink"):
+                            continue
+                        qp.append((nb, depth + 1))
+
+    return dict(leaving_by_factory)
+
+
 # ---------------------------------------------------------------------------
 # Public Entry Point
 # ---------------------------------------------------------------------------
@@ -2669,6 +3046,19 @@ def analyze_factories(
         unpowered_ids,
     )
 
+    # 9c. True leaving outputs per factory (Train LOAD exits + cross-factory belt/lift/pipe exits)
+    factory_leaving_items = _compute_factory_leaving_items(
+        extracted,
+        catalog,
+        valid_factory_keys,
+        key_to_members,
+        station_to_factory,
+        belt_item_map,
+        directed_out,
+        directed_in,
+        pipe_net_fluid_by_actor,
+    )
+
     # 10. Build FactoryDetail, net boundary flows, polygons, and reverse lookup maps
     all_factory_details: list[FactoryDetail] = []
     machine_to_factory: dict[str, str] = {}
@@ -2798,8 +3188,32 @@ def analyze_factories(
                     if traced:
                         boundary_in_items.add(traced)
 
+        # Compute internally consumed items (all recipe ingredients & generator fuels in this factory)
+        internally_consumed_items: set[str] = set(cons_max.keys())
+        for b in core_bldgs:
+            if b.category == "production" and b.recipe_class:
+                rec = _lookup_recipe(catalog, b.recipe_class)
+                if rec:
+                    for ing in rec.get("ingredients", []):
+                        ic = short_class_name(str(ing.get("item_class", "")))
+                        if ic:
+                            internally_consumed_items.add(ic)
+            elif b.category == "generator" and b.current_fuel_class:
+                fuel_short = short_class_name(b.current_fuel_class)
+                if fuel_short:
+                    internally_consumed_items.add(fuel_short)
+                bldg_meta = catalog.buildings.get(b.short_class) or {}
+                for f_entry in bldg_meta.get("fuels") or []:
+                    if short_class_name(str(f_entry.get("fuel_class", ""))) == fuel_short:
+                        supp = short_class_name(str(f_entry.get("supplemental_class", "")))
+                        if supp:
+                            internally_consumed_items.add(supp)
+                        break
+
+        leaving_items = factory_leaving_items.get(fkey, set())
+
         all_items = set(prod_max.keys()) | set(cons_max.keys())
-        outputs: list[ItemRate] = []
+        raw_outputs: list[ItemRate] = []
         inputs: list[ItemRate] = []
         net_in_map: dict[str, float] = {}
         net_out_map: dict[str, float] = {}
@@ -2816,9 +3230,7 @@ def analyze_factories(
             if p_max - c_max > 0.05:
                 net_max = round(p_max - c_max, 2)
                 net_live = round(max(0.0, p_live - c_live), 2)
-                net_out_map[short] = net_live
-                max_out_map[short] = net_max
-                outputs.append(
+                raw_outputs.append(
                     ItemRate(
                         item_class=short,
                         display_name=display,
@@ -2826,7 +3238,7 @@ def analyze_factories(
                         max_rate_per_min=net_max,
                         unit=rate_unit,
                         color=color,
-                        inferred=(short not in boundary_out_items),
+                        inferred=(short not in boundary_out_items and short not in leaving_items),
                     )
                 )
             elif c_max - p_max > 0.05:
@@ -2845,6 +3257,21 @@ def analyze_factories(
                         inferred=(short not in boundary_in_items),
                     )
                 )
+
+        # Keep items that physically leave the factory OR are true terminal products
+        # (not consumed by any machine inside this factory); fallback to raw_outputs if empty.
+        filtered_outputs = [
+            r
+            for r in raw_outputs
+            if (r.item_class in leaving_items)
+            or (r.item_class not in internally_consumed_items)
+        ]
+        outputs = filtered_outputs if filtered_outputs else raw_outputs
+        for r in outputs:
+            net_out_map[r.item_class] = r.rate_per_min
+            max_out_map[r.item_class] = (
+                r.max_rate_per_min if r.max_rate_per_min is not None else r.rate_per_min
+            )
 
         outputs.sort(key=lambda r: -(r.max_rate_per_min or r.rate_per_min))
         inputs.sort(key=lambda r: -(r.max_rate_per_min or r.rate_per_min))

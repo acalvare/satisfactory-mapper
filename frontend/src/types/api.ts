@@ -2695,8 +2695,14 @@ export interface components {
              * @enum {string}
              */
             transport_mode: "train" | "belt" | "pipe" | "drone";
+            /** Train Id */
+            train_id?: string | null;
             /** Train Name */
             train_name?: string | null;
+            /** Source Station Name */
+            source_station_name?: string | null;
+            /** Target Station Name */
+            target_station_name?: string | null;
             /** Item Class */
             item_class: string;
             /** Item Name */

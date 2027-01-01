@@ -17,12 +17,14 @@ import {
 } from 'lucide-react';
 import {
   api,
+  type MacroGraphResponse,
   type MapActiveTrain,
   type MapFactoryFootprint,
   type MapPowerCircuitSummary,
   type MapRailSignal,
   type MapResourceNode,
   type MapTrainStation,
+  type Schemas,
   type WorldMapResponse,
 } from '../api/client';
 import { useAppStore } from '../store';
@@ -40,13 +42,15 @@ import {
   getStationVisitingTrains,
 } from './StationPill';
 import {
+  EFFICIENCY_BANDS,
   HealthBadge,
   InferredBadge,
   LegacyBadge,
   formatMw,
   formatNumber,
   formatRate,
-  getHealthStyle,
+  getEfficiencyBandStyle,
+  type EfficiencyBandKey,
 } from './telemetry';
 
 interface CameraState {
@@ -84,8 +88,66 @@ type HoverFactoryFootprint = MapFactoryFootprint & {
   paused_machines?: number | null;
 };
 
+type MacroGraphEdge = Schemas['MacroGraphEdge'];
+type EnrichedMacroEdge = MacroGraphEdge & {
+  train_id?: string | null;
+  source_station_name?: string | null;
+  target_station_name?: string | null;
+};
+
+interface FactoryFlowArcItem {
+  itemClass: string;
+  itemName: string;
+  color: string;
+  ratePerMin: number;
+  capacityPerMin: number;
+  unit: string;
+  utilizationPct: number;
+}
+
+interface FactoryFlowArc {
+  id: string;
+  direction: 'incoming' | 'outgoing';
+  sourceFactoryId: string;
+  targetFactoryId: string;
+  sourceFactoryName: string;
+  targetFactoryName: string;
+  peerFactoryId: string;
+  peerFactoryName: string;
+  peerKind: 'factory' | 'station' | 'resource_hub';
+  peerVisibleOnMap: boolean;
+  transportMode: 'train' | 'belt' | 'pipe' | 'drone';
+  trainId: string | null;
+  trainName: string | null;
+  sourceStationName: string | null;
+  targetStationName: string | null;
+  startWorld: { x: number; y: number };
+  endWorld: { x: number; y: number };
+  canonStartWorld: { x: number; y: number };
+  canonEndWorld: { x: number; y: number };
+  items: FactoryFlowArcItem[];
+  totalRatePerMin: number;
+  primaryUnit: string;
+  curveSlotOffset: number;
+}
+
+interface RenderedFlowArcHit {
+  arc: FactoryFlowArc;
+  sx1: number;
+  sy1: number;
+  cpx: number;
+  cpy: number;
+  sx2: number;
+  sy2: number;
+  pillX: number;
+  pillY: number;
+  pillW: number;
+  pillH: number;
+}
+
 type HoveredEntity =
   | { kind: 'factory'; data: MapFactoryFootprint }
+  | { kind: 'flow_arc'; data: FactoryFlowArc }
   | { kind: 'train'; data: MapActiveTrain }
   | { kind: 'station'; data: MapTrainStation }
   | { kind: 'signal'; data: MapRailSignal }
@@ -344,6 +406,152 @@ function formatCompactRate(ratePerMin: number, unit: string): string {
   return isFluid ? `${valueStr}m3/m` : `${valueStr}/m`;
 }
 
+function evalQuadBezier(
+  t: number,
+  x0: number,
+  y0: number,
+  cpx: number,
+  cpy: number,
+  x1: number,
+  y1: number,
+): { x: number; y: number } {
+  const mt = 1 - t;
+  return {
+    x: mt * mt * x0 + 2 * mt * t * cpx + t * t * x1,
+    y: mt * mt * y0 + 2 * mt * t * cpy + t * t * y1,
+  };
+}
+
+function subQuadBezier(
+  x0: number,
+  y0: number,
+  cpx: number,
+  cpy: number,
+  x1: number,
+  y1: number,
+  tStart: number,
+  tEnd: number,
+): { sx1: number; sy1: number; cpx: number; cpy: number; sx2: number; sy2: number } {
+  const pStart = evalQuadBezier(tStart, x0, y0, cpx, cpy, x1, y1);
+  const pEnd = evalQuadBezier(tEnd, x0, y0, cpx, cpy, x1, y1);
+  // Derivative of quadratic Bezier at tStart: 2 * ((1 - t) * (P1 - P0) + t * (P2 - P1))
+  const d0x = (1 - tStart) * (cpx - x0) + tStart * (x1 - cpx);
+  const d0y = (1 - tStart) * (cpy - y0) + tStart * (y1 - cpy);
+  const dt = tEnd - tStart;
+  return {
+    sx1: pStart.x,
+    sy1: pStart.y,
+    cpx: pStart.x + d0x * dt,
+    cpy: pStart.y + d0y * dt,
+    sx2: pEnd.x,
+    sy2: pEnd.y,
+  };
+}
+
+function pointToSegmentDist(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const abx = bx - ax;
+  const aby = by - ay;
+  const lenSq = abx * abx + aby * aby;
+  if (lenSq < 1e-6) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / lenSq));
+  return Math.hypot(px - (ax + abx * t), py - (ay + aby * t));
+}
+
+function pointToQuadBezierDist(
+  px: number,
+  py: number,
+  x0: number,
+  y0: number,
+  cpx: number,
+  cpy: number,
+  x1: number,
+  y1: number,
+): number {
+  const steps = 16;
+  let minDist = Number.POSITIVE_INFINITY;
+  let prev = evalQuadBezier(0, x0, y0, cpx, cpy, x1, y1);
+  for (let i = 1; i <= steps; i++) {
+    const curr = evalQuadBezier(i / steps, x0, y0, cpx, cpy, x1, y1);
+    const d = pointToSegmentDist(px, py, prev.x, prev.y, curr.x, curr.y);
+    if (d < minDist) minDist = d;
+    prev = curr;
+  }
+  return minDist;
+}
+
+function clipText(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  return `${text.slice(0, Math.max(1, maxLen - 2))}..`;
+}
+
+function getTransportModeLabel(mode: FactoryFlowArc['transportMode']): string {
+  switch (mode) {
+    case 'train':
+      return 'Train';
+    case 'belt':
+      return 'Belt';
+    case 'pipe':
+      return 'Pipe';
+    case 'drone':
+      return 'Drone';
+  }
+}
+
+function formatFlowArcPillContent(
+  arc: FactoryFlowArc,
+  expanded: boolean,
+): { modeTag: string; primaryText: string; rateText: string } {
+  const primary = arc.items[0];
+  const extraCount = Math.max(0, arc.items.length - 1);
+  const itemLimit = expanded ? 24 : 15;
+  const trainLimit = expanded ? 24 : 16;
+  const primaryItem = primary ? clipText(primary.itemName, itemLimit) : 'Cargo';
+  const suffix = extraCount > 0 ? ` +${extraCount}` : '';
+  const rateText =
+    primary && primary.ratePerMin > 0
+      ? formatCompactRate(primary.ratePerMin, primary.unit)
+      : '';
+
+  switch (arc.transportMode) {
+    case 'train': {
+      const trainLabel = arc.trainName ? clipText(arc.trainName, trainLimit) : 'Train';
+      return {
+        modeTag: 'TRN',
+        primaryText: `${trainLabel} · ${primaryItem}${suffix}`,
+        rateText,
+      };
+    }
+    case 'belt':
+      return {
+        modeTag: 'BELT',
+        primaryText: `${primaryItem}${suffix}`,
+        rateText,
+      };
+    case 'pipe':
+      return {
+        modeTag: 'PIPE',
+        primaryText: `${primaryItem}${suffix}`,
+        rateText:
+          primary && primary.ratePerMin > 0
+            ? formatCompactRate(primary.ratePerMin, 'm3/min')
+            : '',
+      };
+    case 'drone':
+      return {
+        modeTag: 'DRONE',
+        primaryText: `${primaryItem}${suffix}`,
+        rateText,
+      };
+  }
+}
+
 const LAYER_ITEMS: Array<{ key: keyof MapLayerVisibility; label: string; accent: string }> = [
   { key: 'terrain', label: 'Terrain Backdrop', accent: 'bg-emerald-500/70' },
   { key: 'railTracks', label: 'Rail Tracks', accent: 'bg-slate-400' },
@@ -352,6 +560,7 @@ const LAYER_ITEMS: Array<{ key: keyof MapLayerVisibility; label: string; accent:
   { key: 'trains', label: 'Active Trains', accent: 'bg-sky-400' },
   { key: 'stations', label: 'Stations', accent: 'bg-indigo-400' },
   { key: 'factories', label: 'Factory Footprints', accent: 'bg-emerald-400' },
+  { key: 'factoryFlowLines', label: 'Factory Flow Lines', accent: 'bg-cyan-400' },
   { key: 'powerCircuits', label: 'Power Circuits', accent: 'bg-yellow-400' },
   { key: 'resourceNodes', label: 'Resource Nodes', accent: 'bg-purple-400' },
 ];
@@ -421,8 +630,11 @@ export function MapCanvas() {
   const itemIconCacheRef = useRef<Map<string, { img: HTMLImageElement; ready: boolean }>>(
     new Map(),
   );
+  const renderedFlowArcsRef = useRef<RenderedFlowArcHit[]>([]);
 
   const [worldMap, setWorldMap] = useState<WorldMapResponse | null>(null);
+  const [macroGraph, setMacroGraph] = useState<MacroGraphResponse | null>(null);
+  const [selectedEffBand, setSelectedEffBand] = useState<EfficiencyBandKey | null>(null);
   const [cachedIconClasses, setCachedIconClasses] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -487,6 +699,45 @@ export function MapCanvas() {
     fetchWorldMap(ctrl.signal);
     return () => ctrl.abort();
   }, [fetchWorldMap, dataVersion]);
+
+  // Fetch macro-graph edges once per dataVersion for clickable factory supply-chain arcs
+  useEffect(() => {
+    const ctrl = new AbortController();
+    api
+      .getMacroGraph({ hide_legacy: false, plan_only: false }, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) {
+          setMacroGraph(res);
+        }
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) {
+          setMacroGraph(null);
+        }
+      });
+    return () => ctrl.abort();
+  }, [dataVersion]);
+
+  // Clear efficiency band spotlight on Escape
+  useEffect(() => {
+    if (!selectedEffBand) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setSelectedEffBand(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedEffBand]);
+
+  // Clear stale flow-arc hover tooltip if selection or layer changes
+  useEffect(() => {
+    setHovered((prev) => {
+      if (!prev || prev.entity.kind !== 'flow_arc') return prev;
+      if (!selectedFactoryId || !layers.factoryFlowLines) return null;
+      return prev;
+    });
+  }, [selectedFactoryId, layers.factoryFlowLines]);
 
   // Fetch cached item icon manifest on mount and dataVersion changes (never request uncached classes)
   useEffect(() => {
@@ -724,6 +975,258 @@ export function MapCanvas() {
     return ids;
   }, [stations, selectedTrainId, selectedTrainStationIds]);
 
+  // Count visible factories per 7-band efficiency bucket for the interactive legend
+  const effBandCounts = useMemo(() => {
+    const counts: Record<EfficiencyBandKey, number> = {
+      eff_100: 0,
+      eff_95_99: 0,
+      eff_80_94: 0,
+      eff_50_79: 0,
+      eff_under_50: 0,
+      offline: 0,
+      back_pressured: 0,
+      legacy: 0,
+    };
+    for (const fac of visibleFactories) {
+      const band = getEfficiencyBandStyle(fac.avg_efficiency, fac.health_status, fac.is_legacy);
+      counts[band.key] += 1;
+    }
+    return counts;
+  }, [visibleFactories]);
+
+  // Unified factory/node endpoint lookup (includes legacy and hidden endpoints from macro-graph)
+  const factoryEndpointsById = useMemo(() => {
+    const visibleIdSet = new Set(visibleFactories.map((f) => f.factory_id));
+    const map = new Map<
+      string,
+      {
+        id: string;
+        name: string;
+        x: number;
+        y: number;
+        kind: 'factory' | 'station' | 'resource_hub';
+        isLegacy: boolean;
+        visibleOnMap: boolean;
+      }
+    >();
+    for (const node of macroGraph?.nodes ?? []) {
+      map.set(node.id, {
+        id: node.id,
+        name: node.label || node.id,
+        x: node.pos_m.x,
+        y: node.pos_m.y,
+        kind: node.kind,
+        isLegacy: Boolean(node.is_legacy),
+        visibleOnMap: visibleIdSet.has(node.id),
+      });
+    }
+    for (const fac of worldMap?.factories ?? []) {
+      map.set(fac.factory_id, {
+        id: fac.factory_id,
+        name: fac.name,
+        x: fac.centroid_m.x,
+        y: fac.centroid_m.y,
+        kind: 'factory',
+        isLegacy: Boolean(fac.is_legacy),
+        visibleOnMap: visibleIdSet.has(fac.factory_id),
+      });
+    }
+    return map;
+  }, [macroGraph?.nodes, worldMap?.factories, visibleFactories]);
+
+  // Grouped curved supply-chain flow arcs connected to the selected factory
+  const activeFlowArcs = useMemo<FactoryFlowArc[]>(() => {
+    if (!selectedFactoryId || !layers.factoryFlowLines) return [];
+    const rawEdges = (macroGraph?.edges ?? []) as EnrichedMacroEdge[];
+    if (rawEdges.length === 0) return [];
+
+    type GroupAcc = {
+      id: string;
+      direction: 'incoming' | 'outgoing';
+      sourceFactoryId: string;
+      targetFactoryId: string;
+      sourceFactoryName: string;
+      targetFactoryName: string;
+      peerFactoryId: string;
+      peerFactoryName: string;
+      peerKind: 'factory' | 'station' | 'resource_hub';
+      peerVisibleOnMap: boolean;
+      transportMode: 'train' | 'belt' | 'pipe' | 'drone';
+      trainId: string | null;
+      trainName: string | null;
+      sourceStationName: string | null;
+      targetStationName: string | null;
+      startWorld: { x: number; y: number };
+      endWorld: { x: number; y: number };
+      itemsByClass: Map<string, FactoryFlowArcItem>;
+    };
+
+    const grouped = new Map<string, GroupAcc>();
+    for (const edge of rawEdges) {
+      if (edge.source !== selectedFactoryId && edge.target !== selectedFactoryId) continue;
+      if (edge.source === edge.target) continue;
+      const srcEp = factoryEndpointsById.get(edge.source);
+      const dstEp = factoryEndpointsById.get(edge.target);
+      if (!srcEp || !dstEp) continue;
+
+      const direction: 'incoming' | 'outgoing' =
+        edge.target === selectedFactoryId ? 'incoming' : 'outgoing';
+      const peerEp = direction === 'incoming' ? srcEp : dstEp;
+      const trainId = edge.train_id ?? null;
+      const trainName = edge.train_name ?? null;
+      const trainKey = trainId ?? trainName ?? '';
+      const groupKey = `${direction}|${peerEp.id}|${edge.transport_mode}|${trainKey}`;
+
+      let acc = grouped.get(groupKey);
+      if (!acc) {
+        acc = {
+          id: groupKey,
+          direction,
+          sourceFactoryId: srcEp.id,
+          targetFactoryId: dstEp.id,
+          sourceFactoryName: srcEp.name,
+          targetFactoryName: dstEp.name,
+          peerFactoryId: peerEp.id,
+          peerFactoryName: peerEp.name,
+          peerKind: peerEp.kind,
+          peerVisibleOnMap: peerEp.visibleOnMap,
+          transportMode: edge.transport_mode,
+          trainId,
+          trainName,
+          sourceStationName: edge.source_station_name ?? null,
+          targetStationName: edge.target_station_name ?? null,
+          startWorld: { x: srcEp.x, y: srcEp.y },
+          endWorld: { x: dstEp.x, y: dstEp.y },
+          itemsByClass: new Map(),
+        };
+        grouped.set(groupKey, acc);
+      } else {
+        if (!acc.trainId && trainId) acc.trainId = trainId;
+        if (!acc.trainName && trainName) acc.trainName = trainName;
+        if (!acc.sourceStationName && edge.source_station_name) {
+          acc.sourceStationName = edge.source_station_name;
+        }
+        if (!acc.targetStationName && edge.target_station_name) {
+          acc.targetStationName = edge.target_station_name;
+        }
+      }
+
+      const existing = acc.itemsByClass.get(edge.item_class);
+      if (existing) {
+        existing.ratePerMin += edge.rate_per_min || 0;
+        existing.capacityPerMin = Math.max(existing.capacityPerMin, edge.capacity_per_min || 0);
+        existing.utilizationPct = Math.max(existing.utilizationPct, edge.utilization_pct || 0);
+      } else {
+        acc.itemsByClass.set(edge.item_class, {
+          itemClass: edge.item_class,
+          itemName: edge.item_name || edge.item_class,
+          color: edge.color || '#94a3b8',
+          ratePerMin: edge.rate_per_min || 0,
+          capacityPerMin: edge.capacity_per_min || 0,
+          unit: edge.unit || 'items/min',
+          utilizationPct: edge.utilization_pct || 0,
+        });
+      }
+    }
+
+    // Group by unordered endpoint pair so opposing/parallel arcs bow apart cleanly
+    const byPair = new Map<string, GroupAcc[]>();
+    for (const acc of grouped.values()) {
+      const pairKey =
+        acc.sourceFactoryId < acc.targetFactoryId
+          ? `${acc.sourceFactoryId}<->${acc.targetFactoryId}`
+          : `${acc.targetFactoryId}<->${acc.sourceFactoryId}`;
+      const list = byPair.get(pairKey);
+      if (list) list.push(acc);
+      else byPair.set(pairKey, [acc]);
+    }
+
+    const result: FactoryFlowArc[] = [];
+    for (const pairList of byPair.values()) {
+      pairList.sort((a, b) => {
+        if (a.direction !== b.direction) return a.direction === 'incoming' ? -1 : 1;
+        if (a.transportMode !== b.transportMode) {
+          return a.transportMode.localeCompare(b.transportMode);
+        }
+        return (a.trainName ?? a.id).localeCompare(b.trainName ?? b.id);
+      });
+
+      const n = pairList.length;
+      for (let i = 0; i < n; i++) {
+        const acc = pairList[i];
+        const items = Array.from(acc.itemsByClass.values()).sort(
+          (a, b) => b.ratePerMin - a.ratePerMin || a.itemName.localeCompare(b.itemName),
+        );
+        const totalRatePerMin = items.reduce((sum, it) => sum + it.ratePerMin, 0);
+        const primaryUnit = items[0]?.unit ?? 'items/min';
+        const canonFlip = acc.sourceFactoryId > acc.targetFactoryId;
+        const canonStartWorld = canonFlip ? acc.endWorld : acc.startWorld;
+        const canonEndWorld = canonFlip ? acc.startWorld : acc.endWorld;
+
+        let curveSlotOffset = 1.0;
+        if (n === 2) {
+          curveSlotOffset = i === 0 ? -1.0 : 1.0;
+        } else if (n >= 3) {
+          curveSlotOffset = (i - (n - 1) / 2) * 1.15;
+        }
+
+        result.push({
+          id: acc.id,
+          direction: acc.direction,
+          sourceFactoryId: acc.sourceFactoryId,
+          targetFactoryId: acc.targetFactoryId,
+          sourceFactoryName: acc.sourceFactoryName,
+          targetFactoryName: acc.targetFactoryName,
+          peerFactoryId: acc.peerFactoryId,
+          peerFactoryName: acc.peerFactoryName,
+          peerKind: acc.peerKind,
+          peerVisibleOnMap: acc.peerVisibleOnMap,
+          transportMode: acc.transportMode,
+          trainId: acc.trainId,
+          trainName: acc.trainName,
+          sourceStationName: acc.sourceStationName,
+          targetStationName: acc.targetStationName,
+          startWorld: acc.startWorld,
+          endWorld: acc.endWorld,
+          canonStartWorld,
+          canonEndWorld,
+          items,
+          totalRatePerMin,
+          primaryUnit,
+          curveSlotOffset,
+        });
+      }
+    }
+
+    return result;
+  }, [selectedFactoryId, layers.factoryFlowLines, macroGraph?.edges, factoryEndpointsById]);
+
+  const flowPeerDirections = useMemo(() => {
+    const map = new Map<string, Set<'incoming' | 'outgoing'>>();
+    for (const arc of activeFlowArcs) {
+      let dirs = map.get(arc.peerFactoryId);
+      if (!dirs) {
+        dirs = new Set();
+        map.set(arc.peerFactoryId, dirs);
+      }
+      dirs.add(arc.direction);
+    }
+    return map;
+  }, [activeFlowArcs]);
+
+  const resolveTrainIdForArc = useCallback(
+    (arc: FactoryFlowArc): string | null => {
+      if (arc.trainId) return arc.trainId;
+      if (arc.trainName) {
+        const needle = arc.trainName.trim().toLowerCase();
+        const match = trains.find((t) => t.name.trim().toLowerCase() === needle);
+        if (match) return match.train_id;
+      }
+      return null;
+    },
+    [trains],
+  );
+
   // World <-> Screen conversions (Y-flipped north-up: Unreal -Y is North at top of canvas, +Y is South at bottom)
   const screenToWorld = useCallback((sx: number, sy: number) => {
     const cam = cameraRef.current;
@@ -743,6 +1246,22 @@ export function MapCanvas() {
         x: (wx - cam.x) * cam.zoom + width / 2,
         y: (wy - cam.y) * cam.zoom + height / 2,
       });
+
+      // 0. Active factory supply-chain flow arc midpoint pills (topmost interactive overlay)
+      const flowHits = renderedFlowArcsRef.current;
+      if (layers.factoryFlowLines && selectedFactoryId && flowHits.length > 0) {
+        for (let i = flowHits.length - 1; i >= 0; i--) {
+          const fh = flowHits[i];
+          if (
+            sx >= fh.pillX - 3 &&
+            sx <= fh.pillX + fh.pillW + 3 &&
+            sy >= fh.pillY - 3 &&
+            sy <= fh.pillY + fh.pillH + 3
+          ) {
+            return { kind: 'flow_arc', data: fh.arc };
+          }
+        }
+      }
 
       // 1. Active trains
       if (layers.trains) {
@@ -811,6 +1330,32 @@ export function MapCanvas() {
         }
         if (bestPolyFac) {
           return { kind: 'factory', data: bestPolyFac };
+        }
+      }
+
+      // 3.5. Active factory supply-chain flow curves (open curve proximity outside factory tokens)
+      if (layers.factoryFlowLines && selectedFactoryId && flowHits.length > 0) {
+        let bestArc: FactoryFlowArc | null = null;
+        let bestArcDist = 9.5;
+        for (let i = flowHits.length - 1; i >= 0; i--) {
+          const fh = flowHits[i];
+          const d = pointToQuadBezierDist(
+            sx,
+            sy,
+            fh.sx1,
+            fh.sy1,
+            fh.cpx,
+            fh.cpy,
+            fh.sx2,
+            fh.sy2,
+          );
+          if (d <= bestArcDist) {
+            bestArcDist = d;
+            bestArc = fh.arc;
+          }
+        }
+        if (bestArc) {
+          return { kind: 'flow_arc', data: bestArc };
         }
       }
 
@@ -1090,16 +1635,34 @@ export function MapCanvas() {
         }
       }
 
-      // 5. Factory footprints & health badges layer (largest first so smaller factories draw on top)
+      // 5. Factory footprints & 7-band efficiency tokens layer (largest first so smaller factories draw on top)
       if (layers.factories) {
+        const flowSpotlightActive =
+          Boolean(selectedFactoryId) && layers.factoryFlowLines && activeFlowArcs.length > 0;
+
         for (const fac of renderOrderedFactories) {
-          const style = getHealthStyle(fac.health_status);
+          const effStyle = getEfficiencyBandStyle(
+            fac.avg_efficiency,
+            fac.health_status,
+            fac.is_legacy,
+          );
           const isSelected = fac.factory_id === selectedFactoryId;
           const isHovered =
             hovered?.entity.kind === 'factory' &&
             hovered.entity.data.factory_id === fac.factory_id;
+          const peerDirs = flowPeerDirections.get(fac.factory_id);
+          const isFlowPeer = Boolean(peerDirs && peerDirs.size > 0);
+
+          let factoryAlpha = 1;
+          if (selectedEffBand !== null) {
+            factoryAlpha = effStyle.key === selectedEffBand ? 1 : isHovered ? 0.55 : 0.22;
+          } else if (flowSpotlightActive) {
+            factoryAlpha = isSelected || isFlowPeer || isHovered ? 1 : 0.38;
+          }
 
           ctx.save();
+          ctx.globalAlpha = factoryAlpha;
+
           if (fac.polygon_m && fac.polygon_m.length >= 3) {
             ctx.beginPath();
             fac.polygon_m.forEach((pt, idx) => {
@@ -1110,17 +1673,14 @@ export function MapCanvas() {
             });
             ctx.closePath();
 
-            ctx.fillStyle = fac.is_legacy
-              ? 'rgba(100, 116, 139, 0.14)'
-              : isSelected || isHovered
-                ? style.fillHex.replace('0.16', '0.28').replace('0.18', '0.3')
-                : style.fillHex;
+            ctx.fillStyle =
+              isSelected || isHovered ? effStyle.hoverFillHex : effStyle.fillHex;
             ctx.fill();
 
-            if (fac.is_legacy) {
-              ctx.setLineDash([4, 4]);
+            if (effStyle.dashed) {
+              ctx.setLineDash([5, 4]);
             }
-            ctx.strokeStyle = isSelected ? '#f8fafc' : style.hex;
+            ctx.strokeStyle = isSelected ? '#f8fafc' : effStyle.hex;
             ctx.lineWidth = isSelected ? 2.4 : isHovered ? 2 : 1.4;
             ctx.stroke();
             ctx.setLineDash([]);
@@ -1150,12 +1710,25 @@ export function MapCanvas() {
             ctx.strokeStyle = 'rgba(248, 250, 252, 0.5)';
             ctx.lineWidth = 1.6;
             ctx.stroke();
+          } else if (flowSpotlightActive && isFlowPeer && peerDirs) {
+            const hasIn = peerDirs.has('incoming');
+            const hasOut = peerDirs.has('outgoing');
+            ctx.beginPath();
+            ctx.arc(cx, cy, tokenR + 4.5, 0, Math.PI * 2);
+            ctx.strokeStyle =
+              hasIn && hasOut
+                ? 'rgba(56, 189, 248, 0.72)'
+                : hasIn
+                  ? 'rgba(56, 189, 248, 0.72)'
+                  : 'rgba(16, 185, 129, 0.72)';
+            ctx.lineWidth = 1.8;
+            ctx.stroke();
           }
 
           // Deep dark circular backing (#0a1019) + subtle glow on hover/select
           ctx.save();
           if (isSelected || isHovered) {
-            ctx.shadowColor = style.hex;
+            ctx.shadowColor = effStyle.hex;
             ctx.shadowBlur = isSelected ? 14 : 10;
           }
           ctx.beginPath();
@@ -1187,7 +1760,7 @@ export function MapCanvas() {
           } else {
             if (primaryColor) {
               ctx.save();
-              ctx.globalAlpha = 0.2;
+              ctx.globalAlpha = factoryAlpha * 0.2;
               ctx.fillStyle = primaryColor;
               ctx.fillRect(cx - innerR, cy - innerR, innerR * 2, innerR * 2);
               ctx.restore();
@@ -1195,10 +1768,10 @@ export function MapCanvas() {
               ctx.beginPath();
               ctx.arc(cx, cy, innerR - 1, 0, Math.PI * 2);
               ctx.strokeStyle = primaryColor;
-              ctx.globalAlpha = 0.55;
+              ctx.globalAlpha = factoryAlpha * 0.55;
               ctx.lineWidth = 1;
               ctx.stroke();
-              ctx.globalAlpha = 1;
+              ctx.globalAlpha = factoryAlpha;
             }
             const mono = deriveItemMonogram(primaryName, fac.name, isPowerPlant, 3);
             ctx.fillStyle = '#f8fafc';
@@ -1209,12 +1782,17 @@ export function MapCanvas() {
           }
           ctx.restore();
 
-          // Crisp 2.5px health-status ring
+          // Crisp 2.5px 7-band efficiency ring (dashed for Backed Up / Legacy)
+          ctx.save();
+          if (effStyle.dashed) {
+            ctx.setLineDash([5, 3]);
+          }
           ctx.beginPath();
           ctx.arc(cx, cy, tokenR - 1.25, 0, Math.PI * 2);
-          ctx.strokeStyle = style.hex;
+          ctx.strokeStyle = effStyle.hex;
           ctx.lineWidth = 2.5;
           ctx.stroke();
+          ctx.restore();
 
           if (isSelected) {
             ctx.beginPath();
@@ -1370,7 +1948,7 @@ export function MapCanvas() {
               ctx.fillText(stnText, badgeX + badgeW / 2, by + boxH / 2);
             }
 
-            ctx.fillStyle = style.hex;
+            ctx.fillStyle = effStyle.hex;
             ctx.font = '600 9.5px JetBrains Mono, monospace';
             ctx.textAlign = 'right';
             ctx.textBaseline = 'middle';
@@ -1739,6 +2317,314 @@ export function MapCanvas() {
         }
       }
 
+      // 10.5. Clickable Factory Supply-Chain Flow Lines (curved animated incoming/outgoing arcs)
+      if (selectedFactoryId && layers.factoryFlowLines && activeFlowArcs.length > 0) {
+        const hoveredArcId =
+          hovered?.entity.kind === 'flow_arc' ? hovered.entity.data.id : null;
+        const orderedArcs = [...activeFlowArcs].sort((a, b) => {
+          if (a.id === hoveredArcId) return 1;
+          if (b.id === hoveredArcId) return -1;
+          return 0;
+        });
+
+        // Draw subtle ghost endpoint nodes for peers hidden by Hide Legacy or Plan Only
+        const drawnGhostPeers = new Set<string>();
+        for (const arc of orderedArcs) {
+          if (arc.peerVisibleOnMap || drawnGhostPeers.has(arc.peerFactoryId)) continue;
+          drawnGhostPeers.add(arc.peerFactoryId);
+          const peerWorld = arc.direction === 'incoming' ? arc.startWorld : arc.endWorld;
+          const px = wxToSx(peerWorld.x);
+          const py = wyToSy(peerWorld.y);
+          const accent = arc.direction === 'incoming' ? '#38bdf8' : '#10b981';
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(px, py, 10, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(10, 16, 25, 0.88)';
+          ctx.fill();
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = '#cbd5e1';
+          ctx.font = '600 9px JetBrains Mono, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'top';
+          ctx.fillText(clipText(arc.peerFactoryName, 18), px, py + 13);
+          ctx.restore();
+        }
+
+        const nextHits: RenderedFlowArcHit[] = [];
+
+        for (const arc of orderedArcs) {
+          const rawX1 = wxToSx(arc.startWorld.x);
+          const rawY1 = wyToSy(arc.startWorld.y);
+          const rawX2 = wxToSx(arc.endWorld.x);
+          const rawY2 = wyToSy(arc.endWorld.y);
+
+          const cStartX = wxToSx(arc.canonStartWorld.x);
+          const cStartY = wyToSy(arc.canonStartWorld.y);
+          const cEndX = wxToSx(arc.canonEndWorld.x);
+          const cEndY = wyToSy(arc.canonEndWorld.y);
+          const cdx = cEndX - cStartX;
+          const cdy = cEndY - cStartY;
+          const dist = Math.hypot(cdx, cdy);
+          if (dist < 4) continue;
+
+          const cnx = -cdy / dist;
+          const cny = cdx / dist;
+          const baseBulge = Math.max(46, Math.min(155, dist * 0.24));
+          const signedOffset = baseBulge * arc.curveSlotOffset;
+
+          const mx = (rawX1 + rawX2) / 2;
+          const my = (rawY1 + rawY2) / 2;
+          const rawCpx = mx + cnx * signedOffset;
+          const rawCpy = my + cny * signedOffset;
+
+          // Trim ends slightly so curves exit/enter cleanly outside factory token rings
+          const tTrim = Math.min(0.18, 21 / Math.max(dist, 42));
+          const trimmed = subQuadBezier(
+            rawX1,
+            rawY1,
+            rawCpx,
+            rawCpy,
+            rawX2,
+            rawY2,
+            tTrim,
+            1 - tTrim,
+          );
+          const { sx1, sy1, cpx, cpy, sx2, sy2 } = trimmed;
+
+          const isHovered = arc.id === hoveredArcId;
+          const isIncoming = arc.direction === 'incoming';
+          const baseColor = isIncoming ? '#38bdf8' : '#10b981';
+          const glowRgba = (alpha: number) =>
+            isIncoming
+              ? `rgba(56, 189, 248, ${alpha})`
+              : `rgba(16, 185, 129, ${alpha})`;
+
+          ctx.save();
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+
+          const traceCurve = () => {
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.quadraticCurveTo(cpx, cpy, sx2, sy2);
+          };
+
+          if (arc.transportMode === 'train') {
+            // Soft outer glow halo
+            traceCurve();
+            ctx.strokeStyle = glowRgba(isHovered ? 0.38 : 0.22);
+            ctx.lineWidth = isHovered ? 9.5 : 6.2;
+            ctx.stroke();
+
+            // Solid base curve
+            traceCurve();
+            ctx.strokeStyle = baseColor;
+            ctx.lineWidth = isHovered ? 3.4 : 2.6;
+            ctx.stroke();
+
+            // Animated marching pulse highlight
+            traceCurve();
+            ctx.strokeStyle = isHovered
+              ? 'rgba(248, 250, 252, 0.92)'
+              : 'rgba(248, 250, 252, 0.68)';
+            ctx.lineWidth = isHovered ? 1.9 : 1.4;
+            ctx.setLineDash([10, 14]);
+            ctx.lineDashOffset = -((now / 26) % 24);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else if (arc.transportMode === 'belt') {
+            if (isHovered) {
+              traceCurve();
+              ctx.strokeStyle = glowRgba(0.3);
+              ctx.lineWidth = 7;
+              ctx.stroke();
+            }
+            traceCurve();
+            ctx.strokeStyle = glowRgba(0.22);
+            ctx.lineWidth = 2.2;
+            ctx.stroke();
+
+            traceCurve();
+            ctx.strokeStyle = baseColor;
+            ctx.lineWidth = isHovered ? 3.0 : 2.2;
+            ctx.setLineDash([8, 5]);
+            ctx.lineDashOffset = -((now / 32) % 13);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else if (arc.transportMode === 'pipe') {
+            // Teal-tinted pipe aura
+            traceCurve();
+            ctx.strokeStyle = isHovered
+              ? 'rgba(45, 212, 191, 0.42)'
+              : 'rgba(45, 212, 191, 0.22)';
+            ctx.lineWidth = isHovered ? 7.5 : 5.0;
+            ctx.stroke();
+
+            // Dotted/dashed directional pipe line
+            traceCurve();
+            ctx.strokeStyle = baseColor;
+            ctx.lineWidth = isHovered ? 3.2 : 2.4;
+            ctx.setLineDash([3, 5]);
+            ctx.lineDashOffset = -((now / 34) % 8);
+            ctx.stroke();
+
+            // Subtle animated teal flow pulse
+            traceCurve();
+            ctx.strokeStyle = '#2dd4bf';
+            ctx.lineWidth = 1.4;
+            ctx.setLineDash([3, 13]);
+            ctx.lineDashOffset = -((now / 34) % 16);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else {
+            // Drone: thin violet-tinted dashed curve
+            traceCurve();
+            ctx.strokeStyle = isHovered
+              ? 'rgba(167, 139, 250, 0.4)'
+              : 'rgba(167, 139, 250, 0.18)';
+            ctx.lineWidth = isHovered ? 6 : 3.6;
+            ctx.stroke();
+
+            traceCurve();
+            ctx.strokeStyle = baseColor;
+            ctx.lineWidth = isHovered ? 2.5 : 1.8;
+            ctx.setLineDash([4, 4]);
+            ctx.lineDashOffset = -((now / 22) % 8);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
+
+          // Directional arrowhead at destination end pointing along Bezier end tangent
+          const endAngle = Math.atan2(sy2 - cpy, sx2 - cpx);
+          const arrowLen =
+            (arc.transportMode === 'train' ? 9.5 : arc.transportMode === 'drone' ? 7.5 : 8.5) +
+            (isHovered ? 1.5 : 0);
+          const arrowHalfW = arrowLen * 0.56;
+          ctx.save();
+          ctx.translate(sx2, sy2);
+          ctx.rotate(endAngle);
+          ctx.beginPath();
+          ctx.moveTo(2, 0);
+          ctx.lineTo(-arrowLen, arrowHalfW);
+          ctx.lineTo(-arrowLen * 0.72, 0);
+          ctx.lineTo(-arrowLen, -arrowHalfW);
+          ctx.closePath();
+          ctx.fillStyle = isHovered ? '#f8fafc' : baseColor;
+          ctx.fill();
+          ctx.strokeStyle = '#070b11';
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+          ctx.restore();
+
+          // Midpoint interactive badge pill at t = 0.5
+          const mid = evalQuadBezier(0.5, sx1, sy1, cpx, cpy, sx2, sy2);
+          const pillContent = formatFlowArcPillContent(arc, isHovered);
+
+          ctx.font = '700 8.5px JetBrains Mono, monospace';
+          const tagW = ctx.measureText(pillContent.modeTag).width + 8;
+
+          ctx.font = '600 9.5px Inter, system-ui, sans-serif';
+          const labelW = ctx.measureText(pillContent.primaryText).width;
+
+          ctx.font = '600 9px JetBrains Mono, monospace';
+          const rateW = pillContent.rateText
+            ? ctx.measureText(pillContent.rateText).width + 7
+            : 0;
+
+          const pillH = 20;
+          const pillW = Math.min(tagW + labelW + rateW + 16, 290);
+          const pillX = mid.x - pillW / 2;
+          const pillY = mid.y - pillH / 2;
+
+          if (isHovered) {
+            ctx.shadowColor = baseColor;
+            ctx.shadowBlur = 12;
+          }
+          ctx.fillStyle = isHovered ? 'rgba(13, 21, 34, 0.98)' : 'rgba(10, 16, 25, 0.93)';
+          ctx.strokeStyle = isHovered ? '#f8fafc' : baseColor;
+          ctx.lineWidth = isHovered ? 1.6 : 1.1;
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, pillW, pillH, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+
+          // Mode tag inner chip
+          const tagBg =
+            arc.transportMode === 'pipe'
+              ? 'rgba(45, 212, 191, 0.2)'
+              : arc.transportMode === 'drone'
+                ? 'rgba(167, 139, 250, 0.22)'
+                : glowRgba(0.2);
+          const tagColor =
+            arc.transportMode === 'pipe'
+              ? '#5eead4'
+              : arc.transportMode === 'drone'
+                ? '#c4b5fd'
+                : isIncoming
+                  ? '#7dd3fc'
+                  : '#6ee7b7';
+          const tagX = pillX + 3.5;
+          const tagY = pillY + 3;
+          const tagH = pillH - 6;
+
+          ctx.fillStyle = tagBg;
+          ctx.beginPath();
+          ctx.roundRect(tagX, tagY, tagW, tagH, 3);
+          ctx.fill();
+
+          ctx.fillStyle = tagColor;
+          ctx.font = '700 8.5px JetBrains Mono, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(pillContent.modeTag, tagX + tagW / 2, pillY + pillH / 2 + 0.5);
+
+          // Label text (train name + primary item, or item name)
+          const textX = tagX + tagW + 5;
+          const maxLabelW = Math.max(24, pillW - tagW - rateW - 16);
+          ctx.fillStyle = '#f1f5f9';
+          ctx.font = '600 9.5px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(pillContent.primaryText, textX, pillY + pillH / 2 + 0.5, maxLabelW);
+
+          // Compact rate text on right
+          if (pillContent.rateText) {
+            ctx.fillStyle = baseColor;
+            ctx.font = '600 9px JetBrains Mono, monospace';
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(pillContent.rateText, pillX + pillW - 5, pillY + pillH / 2 + 0.5);
+          }
+
+          ctx.restore();
+
+          nextHits.push({
+            arc,
+            sx1,
+            sy1,
+            cpx,
+            cpy,
+            sx2,
+            sy2,
+            pillX,
+            pillY,
+            pillW,
+            pillH,
+          });
+        }
+
+        renderedFlowArcsRef.current = nextHits;
+      } else {
+        renderedFlowArcsRef.current = [];
+      }
+
       // 11. Programmatic focus radar ping
       const ping = focusPingRef.current;
       if (ping) {
@@ -1789,6 +2675,9 @@ export function MapCanvas() {
     factoryLabelMode,
     highlightedRoutePolyline,
     hovered,
+    selectedEffBand,
+    activeFlowArcs,
+    flowPeerDirections,
   ]);
 
   // Non-passive wheel zoom anchored under cursor
@@ -1979,7 +2868,40 @@ export function MapCanvas() {
     }
 
     lastTapRef.current = null;
-    if (hit.kind === 'factory') {
+    if (hit.kind === 'flow_arc') {
+      const arc = hit.data;
+      setHovered(null);
+      if (arc.transportMode === 'train') {
+        const resolvedTrainId = resolveTrainIdForArc(arc);
+        if (resolvedTrainId) {
+          setSelectedTrainId(resolvedTrainId);
+          if (trainsViewRegistered) {
+            setActiveView('trains');
+          }
+          return;
+        }
+      }
+      // Belt, pipe, drone, or fallback train arc: focus/select peer factory or station
+      if (arc.peerKind === 'station') {
+        setSelectedStationId(arc.peerFactoryId);
+      } else {
+        setSelectedFactoryId(arc.peerFactoryId);
+      }
+      const peerWorld = arc.direction === 'incoming' ? arc.startWorld : arc.endWorld;
+      const cam = cameraRef.current;
+      const { width, height } = sizeRef.current;
+      const peerSx = (peerWorld.x - cam.x) * cam.zoom + width / 2;
+      const peerSy = (peerWorld.y - cam.y) * cam.zoom + height / 2;
+      const margin = 70;
+      if (
+        peerSx < margin ||
+        peerSx > width - margin ||
+        peerSy < margin ||
+        peerSy > height - margin
+      ) {
+        animateCameraTo(peerWorld.x, peerWorld.y, cam.zoom);
+      }
+    } else if (hit.kind === 'factory') {
       setSelectedFactoryId(hit.data.factory_id);
     } else if (hit.kind === 'train') {
       setSelectedTrainId(hit.data.train_id);
@@ -2191,60 +3113,121 @@ export function MapCanvas() {
         )}
       </div>
 
-      {/* Bottom-Left Camera Controls, Compass, Scale Bar & World Coordinates */}
-      <div className="absolute bottom-3 left-3 z-20 flex flex-wrap items-end gap-2">
-        <div className="cad-panel flex items-center gap-1 rounded-md p-1 shadow-lg">
-          <button
-            type="button"
-            onClick={() => zoomBy(1.4)}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
-            title="Zoom in"
+      {/* Bottom-Left Interactive Efficiency Legend, Camera Controls, Compass, Scale Bar & World Coordinates */}
+      <div
+        className={`absolute bottom-3 left-3 z-20 flex flex-col items-start gap-2 pb-[env(safe-area-inset-bottom)] ${
+          selectedFactoryId
+            ? 'max-w-[calc(100%-24px)] md:max-w-[calc(100%-454px)]'
+            : 'max-w-[calc(100%-24px)]'
+        }`}
+      >
+        {layers.factories && (
+          <div
+            className="cad-panel flex flex-wrap items-center gap-1 rounded-md px-2 py-1 shadow-lg"
+            role="group"
+            aria-label="Factory efficiency color legend"
           >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => zoomBy(1 / 1.4)}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
-            title="Zoom out"
-          >
-            <Minus className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => fitToWorld(true)}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
-            title="Fit world bounds"
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => animateCameraTo(0, 0, 0.25)}
-            className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
-            title="Center on world origin (0, 0)"
-          >
-            <Crosshair className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        <div className="cad-panel flex items-center gap-3 rounded-md px-3 py-1.5 font-mono text-[11px] text-slate-300 shadow-lg">
-          <span className="flex items-center gap-1 text-amber-300" title="North is up (Unreal -Y)">
-            <Compass className="h-3.5 w-3.5" />
-            N
-          </span>
-          <div className="flex items-center gap-2">
-            <div
-              className="h-1.5 border-b border-l border-r border-slate-400"
-              style={{ width: `${Math.max(32, Math.min(140, Math.round(scaleBar.pixels)))}px` }}
-            />
-            <span className="cad-num text-[10px] text-slate-400">{scaleBar.label}</span>
-          </div>
-          {cursorWorld && (
-            <span className="cad-num border-l border-[#1e2a3d] pl-2.5 text-[10px] text-slate-400">
-              X {Math.round(cursorWorld.x)}m, Y {Math.round(cursorWorld.y)}m
+            <span className="mr-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-slate-400">
+              Eff
             </span>
-          )}
+            {EFFICIENCY_BANDS.map((band) => {
+              const count = effBandCounts[band.key] ?? 0;
+              const isActive = selectedEffBand === band.key;
+              return (
+                <button
+                  key={band.key}
+                  type="button"
+                  onClick={() =>
+                    setSelectedEffBand((prev) => (prev === band.key ? null : band.key))
+                  }
+                  title={`${band.label}: ${count} ${count === 1 ? 'factory' : 'factories'} (click to spotlight)`}
+                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] transition ${
+                    isActive
+                      ? 'border-slate-200/80 bg-slate-800/95 font-semibold text-white shadow-sm'
+                      : selectedEffBand
+                        ? 'border-transparent bg-transparent text-slate-400 opacity-60 hover:border-slate-700 hover:bg-slate-800/60 hover:opacity-100'
+                        : 'border-transparent bg-transparent text-slate-300 hover:border-slate-700 hover:bg-slate-800/60 hover:text-white'
+                  }`}
+                >
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      band.dashed ? 'border border-dashed border-sky-200/90' : ''
+                    }`}
+                    style={{ backgroundColor: band.hex }}
+                  />
+                  <span>{band.shortLabel}</span>
+                  <span className="cad-num text-[9px] text-slate-400">{count}</span>
+                </button>
+              );
+            })}
+            {selectedEffBand && (
+              <button
+                type="button"
+                onClick={() => setSelectedEffBand(null)}
+                className="ml-0.5 inline-flex items-center gap-0.5 rounded border border-slate-600/70 bg-slate-800/80 px-1.5 py-0.5 font-mono text-[9px] text-slate-200 hover:border-slate-400 hover:text-white"
+                title="Clear efficiency spotlight (Esc)"
+              >
+                <X className="h-2.5 w-2.5" />
+                Clear
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="cad-panel flex items-center gap-1 rounded-md p-1 shadow-lg">
+            <button
+              type="button"
+              onClick={() => zoomBy(1.4)}
+              className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+              title="Zoom in"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => zoomBy(1 / 1.4)}
+              className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+              title="Zoom out"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => fitToWorld(true)}
+              className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+              title="Fit world bounds"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => animateCameraTo(0, 0, 0.25)}
+              className="rounded p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+              title="Center on world origin (0, 0)"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="cad-panel flex items-center gap-3 rounded-md px-3 py-1.5 font-mono text-[11px] text-slate-300 shadow-lg">
+            <span className="flex items-center gap-1 text-amber-300" title="North is up (Unreal -Y)">
+              <Compass className="h-3.5 w-3.5" />
+              N
+            </span>
+            <div className="flex items-center gap-2">
+              <div
+                className="h-1.5 border-b border-l border-r border-slate-400"
+                style={{ width: `${Math.max(32, Math.min(140, Math.round(scaleBar.pixels)))}px` }}
+              />
+              <span className="cad-num text-[10px] text-slate-400">{scaleBar.label}</span>
+            </div>
+            {cursorWorld && (
+              <span className="cad-num border-l border-[#1e2a3d] pl-2.5 text-[10px] text-slate-400">
+                X {Math.round(cursorWorld.x)}m, Y {Math.round(cursorWorld.y)}m
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
@@ -2393,8 +3376,9 @@ export function MapCanvas() {
 
       {/* Hover Telemetry Tooltip */}
       {hovered && (() => {
-        const isFactory = hovered.entity.kind === 'factory';
-        const estWidth = isFactory ? 284 : 256;
+        const isWideTooltip =
+          hovered.entity.kind === 'factory' || hovered.entity.kind === 'flow_arc';
+        const estWidth = isWideTooltip ? 284 : 256;
         let estHeight = 190;
         if (hovered.entity.kind === 'factory') {
           const fac: HoverFactoryFootprint = hovered.entity.data;
@@ -2409,6 +3393,10 @@ export function MapCanvas() {
             (missingCount > 0 ? 32 + missingCount * 36 : 0) +
             (blockedCount > 0 ? 30 + blockedCount * 22 : 0) +
             (hasPowerPill ? 30 : 0);
+        } else if (hovered.entity.kind === 'flow_arc') {
+          const arc = hovered.entity.data;
+          const hasStations = Boolean(arc.sourceStationName || arc.targetStationName);
+          estHeight = 128 + (hasStations ? 20 : 0) + Math.min(8, arc.items.length) * 20;
         }
         const initialPos = clampTooltipPosition(
           hovered.clientX,
@@ -2422,15 +3410,122 @@ export function MapCanvas() {
           <div
             ref={tooltipRef}
             className={`cad-panel pointer-events-none absolute z-30 max-h-[calc(100%-24px)] overflow-y-auto rounded-md p-2.5 text-xs shadow-2xl ${
-              isFactory ? 'w-[284px] max-w-[290px]' : 'w-64'
+              isWideTooltip ? 'w-[284px] max-w-[296px]' : 'w-64'
             }`}
             style={{
               left: initialPos.left,
               top: initialPos.top,
             }}
           >
+            {hovered.entity.kind === 'flow_arc' && (() => {
+              const arc = hovered.entity.data;
+              const isIncoming = arc.direction === 'incoming';
+              const resolvedTrainId =
+                arc.transportMode === 'train' ? resolveTrainIdForArc(arc) : null;
+              const modeLabel = getTransportModeLabel(arc.transportMode);
+              const modeBadgeClass =
+                arc.transportMode === 'pipe'
+                  ? 'border-teal-400/45 bg-teal-500/15 text-teal-200'
+                  : arc.transportMode === 'drone'
+                    ? 'border-violet-400/45 bg-violet-500/15 text-violet-200'
+                    : isIncoming
+                      ? 'border-sky-400/45 bg-sky-500/15 text-sky-200'
+                      : 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200';
+              return (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider ${
+                        isIncoming
+                          ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                          : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                      }`}
+                    >
+                      <span
+                        className="h-1.5 w-1.5 rounded-full"
+                        style={{ backgroundColor: isIncoming ? '#38bdf8' : '#10b981' }}
+                      />
+                      {isIncoming ? 'Incoming Supplier' : 'Outgoing Customer'}
+                    </span>
+                    <span
+                      className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider ${modeBadgeClass}`}
+                    >
+                      {modeLabel}
+                    </span>
+                  </div>
+
+                  {arc.transportMode === 'train' && arc.trainName && (
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-100">
+                      <TrainFront className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                      <span className="truncate">{arc.trainName}</span>
+                    </div>
+                  )}
+
+                  <div className="space-y-0.5 border-y border-[#1e2a3d] py-1.5 font-mono text-[10px]">
+                    <div className="text-slate-200">
+                      {arc.sourceFactoryName} -&gt; {arc.targetFactoryName}
+                    </div>
+                    {(arc.sourceStationName || arc.targetStationName) && (
+                      <div className="text-[9.5px] text-slate-400">
+                        Stations: {arc.sourceStationName ?? 'Unknown'} -&gt;{' '}
+                        {arc.targetStationName ?? 'Unknown'}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="font-mono text-[9px] uppercase tracking-wider text-slate-400">
+                      Cargo Flow ({arc.items.length}{' '}
+                      {arc.items.length === 1 ? 'item' : 'items'})
+                    </div>
+                    <div className="space-y-1">
+                      {arc.items.map((item) => {
+                        const iconCached =
+                          cachedIconClasses.has(item.itemClass) ||
+                          Boolean(itemIconCacheRef.current.get(item.itemClass)?.ready);
+                        return (
+                          <div
+                            key={`${arc.id}-${item.itemClass}`}
+                            className="flex items-center justify-between gap-2 font-mono text-[11px]"
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5 text-slate-100">
+                              <TooltipItemIcon
+                                itemClass={item.itemClass}
+                                itemName={item.itemName}
+                                color={item.color}
+                                isCached={iconCached}
+                              />
+                              <span className="truncate">{item.itemName}</span>
+                            </span>
+                            <span
+                              className={`cad-num shrink-0 ${
+                                isIncoming ? 'text-sky-300' : 'text-emerald-300'
+                              }`}
+                            >
+                              {formatRate(item.ratePerMin, item.unit)}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="font-mono text-[10px] text-slate-400">
+                    {resolvedTrainId
+                      ? 'Click to inspect train'
+                      : 'Click to focus peer factory'}
+                  </div>
+                </div>
+              );
+            })()}
+
             {hovered.entity.kind === 'factory' && (() => {
               const fac: HoverFactoryFootprint = hovered.entity.data;
+              const effStyle = getEfficiencyBandStyle(
+                fac.avg_efficiency,
+                fac.health_status,
+                fac.is_legacy,
+              );
               const missingInputs = fac.missing_inputs ?? [];
               const blockedOutputs = fac.blocked_outputs ?? [];
               const unpoweredMachines = fac.unpowered_machines ?? 0;
@@ -2458,8 +3553,16 @@ export function MapCanvas() {
                   <div className="grid grid-cols-3 gap-1.5 border-y border-[#1e2a3d] py-1.5 font-mono text-[10px]">
                     <div>
                       <div className="text-slate-400">Eff</div>
-                      <div className="cad-num text-slate-100">
-                        {formatNumber(fac.avg_efficiency, 1)}%
+                      <div className="mt-0.5">
+                        <span
+                          className={`cad-num inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none ${effStyle.badgeClass}`}
+                        >
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: effStyle.hex }}
+                          />
+                          {formatNumber(fac.avg_efficiency, 1)}%
+                        </span>
                       </div>
                     </div>
                     <div>

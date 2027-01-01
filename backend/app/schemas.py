@@ -1500,7 +1500,10 @@ class MacroGraphEdge(BaseModel):
     source: str
     target: str
     transport_mode: Literal["train", "belt", "pipe", "drone"]
+    train_id: str | None = None
     train_name: str | None = None
+    source_station_name: str | None = None
+    target_station_name: str | None = None
     item_class: str
     item_name: str
     color: str = "#94a3b8"

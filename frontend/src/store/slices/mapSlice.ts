@@ -10,6 +10,7 @@ export interface MapLayerVisibility {
   trains: boolean;
   stations: boolean;
   factories: boolean;
+  factoryFlowLines: boolean;
   powerCircuits: boolean;
   resourceNodes: boolean;
 }
@@ -165,6 +166,7 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
     trains: false,
     stations: false,
     factories: true,
+    factoryFlowLines: true,
     powerCircuits: false,
     resourceNodes: false,
   },
