@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Compass,
   Database,
+  Download,
   Eye,
   EyeOff,
   FileJson,
@@ -18,6 +19,7 @@ import {
   Server,
   Settings,
   ShieldCheck,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import {
@@ -25,6 +27,7 @@ import {
   getStoredApiKey,
   setStoredApiKey,
   type AppSettings,
+  type ItemIconsStatusResponse,
   type ServerStateResponse,
   type TerrainCalibration,
 } from '../../api/client';
@@ -113,6 +116,11 @@ export function SettingsView() {
   const [resourceFeedback, setResourceFeedback] = useState<UploadFeedback | null>(null);
   const [planFeedback, setPlanFeedback] = useState<UploadFeedback | null>(null);
 
+  // Satisfactory Item Icons cache state
+  const [itemIconsStatus, setItemIconsStatus] = useState<ItemIconsStatusResponse | null>(null);
+  const [fetchingIcons, setFetchingIcons] = useState(false);
+  const [iconsFeedback, setIconsFeedback] = useState<UploadFeedback | null>(null);
+
   // Trigger Server Save (explicit confirmation required)
   const [manualSaveName, setManualSaveName] = useState(defaultManualSaveName);
   const [confirmServerWrite, setConfirmServerWrite] = useState(false);
@@ -132,15 +140,17 @@ export function SettingsView() {
     setLoading(true);
     setError(null);
     try {
-      const [settingsRes, serverRes, healthRes] = await Promise.all([
+      const [settingsRes, serverRes, healthRes, iconsRes] = await Promise.all([
         api.getSettings(signal),
         api.getServerState(signal).catch(() => null),
         api.getHealth(signal).catch(() => null),
+        api.getItemIconsStatus(signal).catch(() => null),
       ]);
       setSettings(settingsRes);
       syncFormFromSettings(settingsRes);
       if (serverRes) setServerState(serverRes);
       if (healthRes) setApiKeyRequired(healthRes.api_key_required);
+      if (iconsRes) setItemIconsStatus(iconsRes);
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         setError((err as Error).message || 'Failed to load application settings');
@@ -327,6 +337,35 @@ export function SettingsView() {
       });
     } finally {
       setUploadingSlot(null);
+    }
+  };
+
+  const handleFetchItemIcons = async () => {
+    setFetchingIcons(true);
+    setIconsFeedback(null);
+    try {
+      const res = await api.fetchItemIcons();
+      setItemIconsStatus((prev) => ({
+        cached_count: res.total_cached,
+        total_catalog_items: Math.max(prev?.total_catalog_items ?? 0, res.total_cached),
+        cached_item_classes: res.cached_item_classes,
+      }));
+      setIconsFeedback({
+        kind: res.total_cached > 0 || res.failed === 0 ? 'success' : 'error',
+        message: `Downloaded ${res.downloaded}, skipped ${res.skipped}, failed ${res.failed} (${res.total_cached} cached).`,
+      });
+      api
+        .getItemIconsStatus()
+        .then((status) => setItemIconsStatus(status))
+        .catch(() => {});
+      bumpDataVersion();
+    } catch (err) {
+      setIconsFeedback({
+        kind: 'error',
+        message: (err as Error).message || 'Failed to download Satisfactory item icons',
+      });
+    } finally {
+      setFetchingIcons(false);
     }
   };
 
@@ -587,8 +626,54 @@ export function SettingsView() {
               </div>
             </div>
 
-            {/* Row 2: Custom Data & Asset Uploads */}
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+            {/* Row 2: Custom Data, Item Icons & Asset Uploads */}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Satisfactory Item Icons Cache */}
+              <div className="cad-surface rounded-md p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-4 w-4 text-cyan-400" />
+                    <h3 className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-200">
+                      Satisfactory Item Icons
+                    </h3>
+                  </div>
+                  <span
+                    className={`cad-num rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                      (itemIconsStatus?.cached_count ?? 0) > 0
+                        ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-200'
+                        : 'border-slate-600/50 bg-slate-700/30 text-slate-400'
+                    }`}
+                  >
+                    {itemIconsStatus
+                      ? `${itemIconsStatus.cached_count} / ${itemIconsStatus.total_catalog_items} cached`
+                      : '0 / 0 cached'}
+                  </span>
+                </div>
+                <p className="mt-2 text-xs text-slate-400">
+                  Cache official Satisfactory item sprites for compact circular factory tokens on the
+                  2D world map. Unraid persists downloaded icons in{' '}
+                  <code className="font-mono text-slate-300">/data/item-icons/</code>.
+                </p>
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={fetchingIcons}
+                    onClick={() => void handleFetchItemIcons()}
+                    className="inline-flex items-center gap-1.5 rounded border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 font-mono text-xs text-cyan-200 transition hover:bg-cyan-500/25 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {fetchingIcons ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5" />
+                    )}
+                    {fetchingIcons
+                      ? 'Downloading Item Icons...'
+                      : 'Download Satisfactory Item Icons'}
+                  </button>
+                </div>
+                {renderFeedback(iconsFeedback)}
+              </div>
+
               {/* Custom Docs.json */}
               <div className="cad-surface rounded-md p-4">
                 <div className="flex items-center justify-between gap-2">

@@ -9,6 +9,7 @@ import {
   Minus,
   Plus,
   RefreshCw,
+  Tag,
   TrainFront,
   Upload,
   X,
@@ -156,6 +157,99 @@ function computeScaleBar(zoom: number): { meters: number; pixels: number; label:
   return { meters: best, pixels: best * zoom, label };
 }
 
+const FACTORY_NOISE_WORDS = new Set([
+  'factory',
+  'plant',
+  'facility',
+  'hub',
+  'depot',
+  'works',
+  'site',
+  'outpost',
+  'complex',
+  'legacy',
+  'the',
+  'and',
+  'of',
+]);
+
+function deriveItemMonogram(
+  itemName: string | null | undefined,
+  factoryName: string,
+  isPowerPlant: boolean,
+  maxLen = 3,
+): string {
+  if (isPowerPlant && !itemName) {
+    return maxLen >= 3 ? 'PWR' : 'PW';
+  }
+  const hasItemName = Boolean(itemName && itemName.trim().length > 0);
+  const raw = (hasItemName ? itemName! : factoryName)
+    .replace(/\([^)]*\)/g, ' ')
+    .trim();
+  let words = raw
+    .split(/[\s\-_/&]+/)
+    .map((w) => w.replace(/[^a-zA-Z0-9]/g, ''))
+    .filter((w) => w.length > 0);
+
+  if (!hasItemName && words.length > 1) {
+    const filtered = words.filter((w) => !FACTORY_NOISE_WORDS.has(w.toLowerCase()));
+    if (filtered.length > 0) words = filtered;
+  }
+
+  if (words.length === 0) return maxLen >= 3 ? 'FAC' : 'FA';
+  if (words.length >= maxLen) {
+    return words
+      .slice(0, maxLen)
+      .map((w) => w[0])
+      .join('')
+      .toUpperCase();
+  }
+  if (words.length === 2 && maxLen >= 3) {
+    return `${words[0].slice(0, 2)}${words[1][0]}`.toUpperCase();
+  }
+  if (words.length === 2 && maxLen === 2) {
+    return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  return words[0].slice(0, maxLen).toUpperCase();
+}
+
+function drawLightningBolt(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  scale: number,
+): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.beginPath();
+  ctx.moveTo(scale * 0.14, -scale * 0.92);
+  ctx.lineTo(-scale * 0.56, scale * 0.08);
+  ctx.lineTo(-scale * 0.04, scale * 0.08);
+  ctx.lineTo(-scale * 0.2, scale * 0.92);
+  ctx.lineTo(scale * 0.56, -scale * 0.12);
+  ctx.lineTo(scale * 0.04, -scale * 0.12);
+  ctx.closePath();
+  ctx.fillStyle = '#facc15';
+  ctx.fill();
+  ctx.strokeStyle = '#fef08a';
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function formatCompactRate(ratePerMin: number, unit: string): string {
+  const isFluid = unit === 'm3/min';
+  let valueStr: string;
+  if (ratePerMin >= 1000) {
+    valueStr = `${(ratePerMin / 1000).toFixed(1)}k`;
+  } else if (ratePerMin >= 10) {
+    valueStr = String(Math.round(ratePerMin));
+  } else {
+    valueStr = ratePerMin.toFixed(1);
+  }
+  return isFluid ? `${valueStr}m3/m` : `${valueStr}/m`;
+}
+
 const LAYER_ITEMS: Array<{ key: keyof MapLayerVisibility; label: string; accent: string }> = [
   { key: 'terrain', label: 'Terrain Backdrop', accent: 'bg-emerald-500/70' },
   { key: 'railTracks', label: 'Rail Tracks', accent: 'bg-slate-400' },
@@ -175,6 +269,8 @@ export function MapCanvas() {
   const planOnly = useAppStore((s) => s.planOnly);
   const setInPlanFactoryCount = useAppStore((s) => s.setInPlanFactoryCount);
   const showRawStationNames = useAppStore((s) => s.showRawStationNames);
+  const factoryLabelMode = useAppStore((s) => s.factoryLabelMode);
+  const setFactoryLabelMode = useAppStore((s) => s.setFactoryLabelMode);
   const layers = useAppStore((s) => s.layers);
   const toggleLayer = useAppStore((s) => s.toggleLayer);
   const setLayerVisibility = useAppStore((s) => s.setLayerVisibility);
@@ -203,26 +299,41 @@ export function MapCanvas() {
   const initializedBoundsRef = useRef(false);
   const syncedTerrainDefaultRef = useRef(false);
 
-  const dragRef = useRef<{
-    active: boolean;
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const wasPinchRef = useRef(false);
+  const gestureRef = useRef<{
+    singleStartX: number;
+    singleStartY: number;
+    singleCamStartX: number;
+    singleCamStartY: number;
     moved: boolean;
-    startX: number;
-    startY: number;
-    camStartX: number;
-    camStartY: number;
+    pinchStartDist: number;
+    pinchStartZoom: number;
+    pinchWorldAnchorX: number;
+    pinchWorldAnchorY: number;
   }>({
-    active: false,
+    singleStartX: 0,
+    singleStartY: 0,
+    singleCamStartX: 0,
+    singleCamStartY: 0,
     moved: false,
-    startX: 0,
-    startY: 0,
-    camStartX: 0,
-    camStartY: 0,
+    pinchStartDist: 1,
+    pinchStartZoom: 0.14,
+    pinchWorldAnchorX: 0,
+    pinchWorldAnchorY: 0,
   });
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const itemIconCacheRef = useRef<Map<string, { img: HTMLImageElement; ready: boolean }>>(
+    new Map(),
+  );
 
   const [worldMap, setWorldMap] = useState<WorldMapResponse | null>(null);
+  const [cachedIconClasses, setCachedIconClasses] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [layerPanelOpen, setLayerPanelOpen] = useState(true);
+  const [layerPanelOpen, setLayerPanelOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1100 : true,
+  );
   const [hovered, setHovered] = useState<{
     entity: HoveredEntity;
     clientX: number;
@@ -270,6 +381,54 @@ export function MapCanvas() {
     fetchWorldMap(ctrl.signal);
     return () => ctrl.abort();
   }, [fetchWorldMap, dataVersion]);
+
+  // Fetch cached item icon manifest on mount and dataVersion changes (never request uncached classes)
+  useEffect(() => {
+    const ctrl = new AbortController();
+    api
+      .getItemIconsStatus(ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setCachedIconClasses(new Set(res.cached_item_classes ?? []));
+      })
+      .catch(() => {
+        // Gracefully fall back to CAD monograms if item icons endpoint is unavailable
+      });
+    return () => ctrl.abort();
+  }, [dataVersion]);
+
+  // Pre-cache HTMLImageElements strictly for cached_item_classes referenced by map factories (ZERO 404s)
+  useEffect(() => {
+    if (cachedIconClasses.size === 0) return;
+    const factories = worldMap?.factories ?? [];
+    const needed = new Set<string>();
+    for (const fac of factories) {
+      const primary = fac.primary_output_item_class ?? fac.primary_outputs?.[0]?.item_class;
+      if (primary && cachedIconClasses.has(primary)) {
+        needed.add(primary);
+      }
+      if (
+        fac.secondary_output_item_class &&
+        cachedIconClasses.has(fac.secondary_output_item_class)
+      ) {
+        needed.add(fac.secondary_output_item_class);
+      }
+    }
+    for (const itemClass of needed) {
+      if (itemIconCacheRef.current.has(itemClass)) continue;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      const entry = { img, ready: false };
+      itemIconCacheRef.current.set(itemClass, entry);
+      img.onload = () => {
+        entry.ready = true;
+      };
+      img.onerror = () => {
+        itemIconCacheRef.current.delete(itemClass);
+      };
+      img.src = `/api/assets/item-icons/${encodeURIComponent(itemClass)}.png`;
+    }
+  }, [cachedIconClasses, worldMap?.factories]);
 
   // Load 2-point calibrated terrain backdrop image if configured
   useEffect(() => {
@@ -443,6 +602,22 @@ export function MapCanvas() {
     [stations, selectedStationId],
   );
 
+  // Factories whose attached stations are visited by the currently selected train
+  const selectedTrainFactoryIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (!selectedTrainId) return ids;
+    for (const st of stations) {
+      if (!st.parent_factory_id) continue;
+      const visited =
+        selectedTrainStationIds.has(st.station_id) ||
+        (st.visiting_trains ?? []).some((vt) => vt.train_id === selectedTrainId);
+      if (visited) {
+        ids.add(st.parent_factory_id);
+      }
+    }
+    return ids;
+  }, [stations, selectedTrainId, selectedTrainStationIds]);
+
   // World <-> Screen conversions (Y-flipped north-up: Unreal -Y is North at top of canvas, +Y is South at bottom)
   const screenToWorld = useCallback((sx: number, sy: number) => {
     const cam = cameraRef.current;
@@ -473,24 +648,30 @@ export function MapCanvas() {
         }
       }
 
-      // 2. Stations
-      if (layers.stations) {
-        for (const station of stations) {
-          const p = toScreen(station.pos_m.x, station.pos_m.y);
-          if (Math.hypot(p.x - sx, p.y - sy) <= 13) {
-            return { kind: 'station', data: station };
-          }
+      // 2. Stations (visible when stations layer is on or revealed by factory/train/station selection)
+      for (const station of stations) {
+        const isVisibleStation =
+          layers.stations ||
+          station.station_id === selectedStationId ||
+          (Boolean(selectedFactoryId) && station.parent_factory_id === selectedFactoryId) ||
+          (Boolean(selectedTrainId) &&
+            (selectedTrainStationIds.has(station.station_id) ||
+              (station.visiting_trains ?? []).some((vt) => vt.train_id === selectedTrainId)));
+        if (!isVisibleStation) continue;
+        const p = toScreen(station.pos_m.x, station.pos_m.y);
+        if (Math.hypot(p.x - sx, p.y - sy) <= 13) {
+          return { kind: 'station', data: station };
         }
       }
 
-      // 3. Factories (centroid badges first by nearest screen distance, then smallest containing polygon)
+      // 3. Factories (centroid circular icon tokens first by nearest screen distance, then smallest containing polygon)
       if (layers.factories) {
         let bestBadgeFac: MapFactoryFootprint | null = null;
         let bestBadgeDist = Number.POSITIVE_INFINITY;
         for (const fac of visibleFactories) {
           const c = toScreen(fac.centroid_m.x, fac.centroid_m.y);
           const dist = Math.hypot(c.x - sx, c.y - sy);
-          if (dist <= 22 && dist < bestBadgeDist) {
+          if (dist <= 20 && dist < bestBadgeDist) {
             bestBadgeDist = dist;
             bestBadgeFac = fac;
           }
@@ -567,6 +748,10 @@ export function MapCanvas() {
       railSignals,
       powerCircuits,
       resourceNodes,
+      selectedFactoryId,
+      selectedTrainId,
+      selectedStationId,
+      selectedTrainStationIds,
       screenToWorld,
     ],
   );
@@ -835,90 +1020,216 @@ export function MapCanvas() {
             ctx.setLineDash([]);
           }
 
-          // Centroid health badge & label
+          // Centroid circular dark-CAD Item Icon Token (31px default, 33px hovered, 34px selected)
           const cx = wxToSx(fac.centroid_m.x);
           const cy = wyToSy(fac.centroid_m.y);
+          const tokenR = isSelected ? 17 : isHovered ? 16.5 : 15.5;
+          const innerR = tokenR - 2.2;
+
+          const primaryClass =
+            fac.primary_output_item_class ?? fac.primary_outputs?.[0]?.item_class ?? null;
+          const primaryName =
+            fac.primary_output_item_name ?? fac.primary_outputs?.[0]?.display_name ?? null;
+          const primaryColor =
+            fac.primary_output_color ?? fac.primary_outputs?.[0]?.color ?? null;
+          const secondaryClass = fac.secondary_output_item_class ?? null;
+          const secondaryName = fac.secondary_output_item_name ?? null;
+          const secondaryColor = fac.secondary_output_color ?? null;
+          const isPowerPlant = Boolean(fac.is_power_plant);
 
           if (isSelected) {
-            const pulseR = 14 + 4 * Math.sin(now / 280);
+            const pulseR = tokenR + 4 + 2.5 * Math.sin(now / 280);
             ctx.beginPath();
             ctx.arc(cx, cy, pulseR, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = 'rgba(248, 250, 252, 0.5)';
+            ctx.lineWidth = 1.6;
             ctx.stroke();
           }
 
-          // Subtle cyan halo ring for factories in the active plan
-          if (fac.in_plan) {
-            ctx.beginPath();
-            ctx.arc(cx, cy, isSelected ? 11 : 9.5, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
-            ctx.lineWidth = 1.4;
-            ctx.stroke();
+          // Deep dark circular backing (#0a1019) + subtle glow on hover/select
+          ctx.save();
+          if (isSelected || isHovered) {
+            ctx.shadowColor = style.hex;
+            ctx.shadowBlur = isSelected ? 14 : 10;
           }
-
           ctx.beginPath();
-          ctx.arc(cx, cy, isSelected ? 7.5 : 6, 0, Math.PI * 2);
-          ctx.fillStyle = '#0b111b';
+          ctx.arc(cx, cy, tokenR, 0, Math.PI * 2);
+          ctx.fillStyle = '#0a1019';
           ctx.fill();
+          ctx.restore();
+
+          // Clipped inner icon sprite or CAD monogram / lightning-bolt fallback
+          const primaryImgEntry = primaryClass ? itemIconCacheRef.current.get(primaryClass) : null;
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(cx, cy, innerR, 0, Math.PI * 2);
+          ctx.clip();
+
+          if (primaryImgEntry && primaryImgEntry.ready) {
+            const iconDrawSize = innerR * 1.92;
+            ctx.drawImage(
+              primaryImgEntry.img,
+              cx - iconDrawSize / 2,
+              cy - iconDrawSize / 2,
+              iconDrawSize,
+              iconDrawSize,
+            );
+          } else if (isPowerPlant) {
+            ctx.fillStyle = 'rgba(250, 204, 21, 0.14)';
+            ctx.fillRect(cx - innerR, cy - innerR, innerR * 2, innerR * 2);
+            drawLightningBolt(ctx, cx, cy, innerR * 0.68);
+          } else {
+            if (primaryColor) {
+              ctx.save();
+              ctx.globalAlpha = 0.2;
+              ctx.fillStyle = primaryColor;
+              ctx.fillRect(cx - innerR, cy - innerR, innerR * 2, innerR * 2);
+              ctx.restore();
+
+              ctx.beginPath();
+              ctx.arc(cx, cy, innerR - 1, 0, Math.PI * 2);
+              ctx.strokeStyle = primaryColor;
+              ctx.globalAlpha = 0.55;
+              ctx.lineWidth = 1;
+              ctx.stroke();
+              ctx.globalAlpha = 1;
+            }
+            const mono = deriveItemMonogram(primaryName, fac.name, isPowerPlant, 3);
+            ctx.fillStyle = '#f8fafc';
+            ctx.font = '700 9.5px JetBrains Mono, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(mono, cx, cy + 0.5);
+          }
+          ctx.restore();
+
+          // Crisp 2.5px health-status ring
+          ctx.beginPath();
+          ctx.arc(cx, cy, tokenR - 1.25, 0, Math.PI * 2);
           ctx.strokeStyle = style.hex;
-          ctx.lineWidth = 2.2;
+          ctx.lineWidth = 2.5;
           ctx.stroke();
 
-          ctx.beginPath();
-          ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
-          ctx.fillStyle = style.hex;
-          ctx.fill();
-
-          // Alert pip on factory badge
-          if (fac.alert_count > 0) {
+          if (isSelected) {
             ctx.beginPath();
-            ctx.arc(cx + 7, cy - 7, 5, 0, Math.PI * 2);
+            ctx.arc(cx, cy, tokenR + 1, 0, Math.PI * 2);
+            ctx.strokeStyle = 'rgba(248, 250, 252, 0.85)';
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
+          }
+
+          // Top-right 6px cyan dot for factories in the active plan
+          if (fac.in_plan) {
+            const dotX = cx + tokenR * 0.72;
+            const dotY = cy - tokenR * 0.72;
+            ctx.beginPath();
+            ctx.arc(dotX, dotY, 3, 0, Math.PI * 2);
+            ctx.fillStyle = '#22d3ee';
+            ctx.fill();
+            ctx.strokeStyle = '#0a1019';
+            ctx.lineWidth = 1.3;
+            ctx.stroke();
+          }
+
+          // Top-left alert pip on factory token
+          if (fac.alert_count > 0) {
+            const ax = cx - tokenR * 0.74;
+            const ay = cy - tokenR * 0.74;
+            ctx.beginPath();
+            ctx.arc(ax, ay, 5.5, 0, Math.PI * 2);
             ctx.fillStyle = '#f43f5e';
             ctx.fill();
+            ctx.strokeStyle = '#0a1019';
+            ctx.lineWidth = 1.2;
+            ctx.stroke();
             ctx.fillStyle = '#ffffff';
             ctx.font = '700 8px JetBrains Mono, monospace';
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillText(String(fac.alert_count), cx + 7, cy - 6.5);
+            ctx.fillText(String(fac.alert_count), ax, ay + 0.5);
           }
 
-          if (cam.zoom >= 0.1 || isSelected || isHovered) {
-            const effText = `${Math.round(fac.avg_efficiency)}%`;
-            const title = fac.name;
-            const stnCount = stationCountByFactoryId.get(fac.factory_id) ?? 0;
-            const stnText = stnCount > 0 ? `${stnCount} stn` : '';
-            const isInPlan = Boolean(fac.in_plan);
-            const showPlanTag = isInPlan && (cam.zoom >= 0.22 || isSelected || isHovered);
+          // Bottom-right 16px mini circular badge for secondary output (e.g. Rubber & Plastic)
+          if (secondaryClass) {
+            const secR = 8;
+            const secX = cx + tokenR * 0.72;
+            const secY = cy + tokenR * 0.72;
+            const secImgEntry = itemIconCacheRef.current.get(secondaryClass);
 
-            ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+            ctx.beginPath();
+            ctx.arc(secX, secY, secR, 0, Math.PI * 2);
+            ctx.fillStyle = '#0a1019';
+            ctx.fill();
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(secX, secY, secR - 1.3, 0, Math.PI * 2);
+            ctx.clip();
+            if (secImgEntry && secImgEntry.ready) {
+              const secDraw = (secR - 1.3) * 1.9;
+              ctx.drawImage(secImgEntry.img, secX - secDraw / 2, secY - secDraw / 2, secDraw, secDraw);
+            } else {
+              if (secondaryColor) {
+                ctx.save();
+                ctx.globalAlpha = 0.25;
+                ctx.fillStyle = secondaryColor;
+                ctx.fillRect(secX - secR, secY - secR, secR * 2, secR * 2);
+                ctx.restore();
+              }
+              const secMono = deriveItemMonogram(secondaryName, secondaryClass, false, 2);
+              ctx.fillStyle = '#f8fafc';
+              ctx.font = '700 7px JetBrains Mono, monospace';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(secMono, secX, secY + 0.5);
+            }
+            ctx.restore();
+
+            ctx.beginPath();
+            ctx.arc(secX, secY, secR - 0.75, 0, Math.PI * 2);
+            ctx.strokeStyle = secondaryColor || '#94a3b8';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
+
+          // Progressive compact label pill and station-gated station count pill
+          const stnCount = stationCountByFactoryId.get(fac.factory_id) ?? 0;
+          const factoryHasSelectedTrain = selectedTrainFactoryIds.has(fac.factory_id);
+          const showFactoryStationPill =
+            stnCount > 0 && (layers.stations || isSelected || factoryHasSelectedTrain);
+          const showLabelPill =
+            factoryLabelMode === 'icons_names' || cam.zoom >= 0.36 || isSelected || isHovered;
+
+          if (showLabelPill) {
+            const firstOut = fac.primary_outputs?.[0];
+            const metricText =
+              firstOut && firstOut.rate_per_min > 0
+                ? formatCompactRate(firstOut.rate_per_min, firstOut.unit)
+                : `${Math.round(fac.avg_efficiency)}%`;
+            const title = fac.name;
             const clippedTitle =
-              title.length > 24 && !isSelected && !isHovered ? `${title.slice(0, 22)}..` : title;
+              title.length > 20 && !isSelected && !isHovered ? `${title.slice(0, 18)}..` : title;
+            const stnText = showFactoryStationPill ? `${stnCount} stn` : '';
+
+            ctx.font = '600 10px Inter, system-ui, sans-serif';
             const titleW = ctx.measureText(clippedTitle).width;
 
-            ctx.font = '700 8px JetBrains Mono, monospace';
-            const planTagW = showPlanTag
-              ? ctx.measureText('IN PLAN').width + 10
-              : isInPlan
-                ? 8
-                : 0;
+            ctx.font = '600 9px JetBrains Mono, monospace';
+            const stnW = stnText ? ctx.measureText(stnText).width + 8 : 0;
 
             ctx.font = '600 9.5px JetBrains Mono, monospace';
-            const stnW = stnText ? ctx.measureText(stnText).width + 10 : 0;
+            const metricW = ctx.measureText(metricText).width;
 
-            ctx.font = '600 10px JetBrains Mono, monospace';
-            const effW = ctx.measureText(effText).width;
-
-            const gapCount = (stnText ? 2 : 1) + (isInPlan ? 1 : 0);
-            const boxW = Math.min(titleW + planTagW + stnW + effW + 14 + gapCount * 6, 310);
-            const boxH = 20;
+            const gapCount = stnText ? 2 : 1;
+            const boxW = Math.min(titleW + stnW + metricW + 12 + gapCount * 5, 270);
+            const boxH = 18;
             const bx = cx - boxW / 2;
-            const by = cy + 12;
+            const by = cy + tokenR + 5;
 
-            ctx.fillStyle = 'rgba(11, 17, 27, 0.9)';
+            ctx.fillStyle = 'rgba(10, 16, 25, 0.92)';
             ctx.strokeStyle = isSelected
               ? '#f59e0b'
-              : isInPlan
+              : fac.in_plan
                 ? 'rgba(34, 211, 238, 0.5)'
                 : 'rgba(51, 65, 85, 0.85)';
             ctx.lineWidth = 1;
@@ -927,28 +1238,16 @@ export function MapCanvas() {
             ctx.fill();
             ctx.stroke();
 
-            let textStartX = bx + 6;
-            if (isInPlan) {
-              // Subtle cyan accent dot on in-plan factory badges
-              ctx.beginPath();
-              ctx.arc(bx + 8.5, by + boxH / 2, 2.5, 0, Math.PI * 2);
-              ctx.fillStyle = '#22d3ee';
-              ctx.fill();
-              textStartX = bx + 15;
-            }
-
             ctx.fillStyle = '#e2e8f0';
-            ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+            ctx.font = '600 10px Inter, system-ui, sans-serif';
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
-            ctx.fillText(clippedTitle, textStartX, by + boxH / 2);
-
-            let rightCursor = bx + boxW - effW - 12;
+            ctx.fillText(clippedTitle, bx + 6, by + boxH / 2);
 
             if (stnText) {
               const badgeW = stnW;
-              const badgeH = 14;
-              const badgeX = rightCursor - badgeW;
+              const badgeH = 13;
+              const badgeX = bx + boxW - metricW - 11 - badgeW;
               const badgeY = by + (boxH - badgeH) / 2;
               ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
               ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
@@ -959,40 +1258,38 @@ export function MapCanvas() {
               ctx.stroke();
 
               ctx.fillStyle = '#7dd3fc';
-              ctx.font = '600 9px JetBrains Mono, monospace';
+              ctx.font = '600 8.5px JetBrains Mono, monospace';
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
               ctx.fillText(stnText, badgeX + badgeW / 2, by + boxH / 2);
-              rightCursor = badgeX - 5;
-            }
-
-            if (showPlanTag) {
-              const tagW = planTagW - 2;
-              const tagH = 13;
-              const tagX = rightCursor - tagW;
-              const tagY = by + (boxH - tagH) / 2;
-              if (tagX > textStartX + Math.min(titleW, 60) + 4) {
-                ctx.fillStyle = 'rgba(6, 182, 212, 0.18)';
-                ctx.strokeStyle = 'rgba(34, 211, 238, 0.5)';
-                ctx.lineWidth = 0.8;
-                ctx.beginPath();
-                ctx.roundRect(tagX, tagY, tagW, tagH, 3);
-                ctx.fill();
-                ctx.stroke();
-
-                ctx.fillStyle = '#67e8f9';
-                ctx.font = '700 8px JetBrains Mono, monospace';
-                ctx.textAlign = 'center';
-                ctx.textBaseline = 'middle';
-                ctx.fillText('IN PLAN', tagX + tagW / 2, by + boxH / 2);
-              }
             }
 
             ctx.fillStyle = style.hex;
-            ctx.font = '600 10px JetBrains Mono, monospace';
+            ctx.font = '600 9.5px JetBrains Mono, monospace';
             ctx.textAlign = 'right';
             ctx.textBaseline = 'middle';
-            ctx.fillText(effText, bx + boxW - 6, by + boxH / 2);
+            ctx.fillText(metricText, bx + boxW - 6, by + boxH / 2);
+          } else if (showFactoryStationPill) {
+            // Compact station count micro-pill only when stations layer is active (or selected)
+            const stnText = `${stnCount} stn`;
+            ctx.font = '600 8.5px JetBrains Mono, monospace';
+            const pillW = ctx.measureText(stnText).width + 10;
+            const pillH = 14;
+            const px = cx - pillW / 2;
+            const py = cy + tokenR + 4;
+
+            ctx.fillStyle = 'rgba(10, 16, 25, 0.9)';
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+            ctx.lineWidth = 0.9;
+            ctx.beginPath();
+            ctx.roundRect(px, py, pillW, pillH, 3);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = '#7dd3fc';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(stnText, cx, py + pillH / 2);
           }
           ctx.restore();
         }
@@ -1127,150 +1424,150 @@ export function MapCanvas() {
         }
       }
 
-      // 9. Stations layer with semantic zoom (compact dock ticks when zoomed out, crisp concise pills when zoomed in or selected)
-      if (layers.stations) {
-        for (const st of stations) {
-          const sx = wxToSx(st.pos_m.x);
-          const sy = wyToSy(st.pos_m.y);
-          if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
+      // 9. Stations layer with semantic zoom (shown only when layers.stations is ON, or for selected factory/train/station)
+      for (const st of stations) {
+        const isSelected = st.station_id === selectedStationId;
+        const parentSelected =
+          Boolean(selectedFactoryId) && st.parent_factory_id === selectedFactoryId;
+        const trainSelected =
+          Boolean(selectedTrainId) &&
+          (selectedTrainStationIds.has(st.station_id) ||
+            (st.visiting_trains ?? []).some((vt) => vt.train_id === selectedTrainId));
+        if (!layers.stations && !isSelected && !parentSelected && !trainSelected) continue;
 
-          const isSelected = st.station_id === selectedStationId;
-          const isHovered =
-            hovered?.entity.kind === 'station' &&
-            hovered.entity.data.station_id === st.station_id;
-          const parentSelected =
-            Boolean(selectedFactoryId) && st.parent_factory_id === selectedFactoryId;
-          const trainSelected =
-            Boolean(selectedTrainId) &&
-            (selectedTrainStationIds.has(st.station_id) ||
-              (st.visiting_trains ?? []).some((vt) => vt.train_id === selectedTrainId));
-          const isExpanded =
-            cam.zoom >= 0.32 || isSelected || parentSelected || trainSelected;
+        const sx = wxToSx(st.pos_m.x);
+        const sy = wyToSy(st.pos_m.y);
+        if (sx < -60 || sx > width + 60 || sy < -60 || sy > height + 60) continue;
 
-          const dir = getStationDirection(st);
-          const dirStyle = getDirectionStyle(dir);
-          const hasMismatch = Boolean(st.direction_mismatch);
-          const rad = (st.heading_deg * Math.PI) / 180;
+        const isHovered =
+          hovered?.entity.kind === 'station' &&
+          hovered.entity.data.station_id === st.station_id;
+        const isExpanded =
+          cam.zoom >= 0.32 || isSelected || parentSelected || trainSelected;
 
-          ctx.save();
-          ctx.translate(sx, sy);
-          ctx.rotate(rad);
+        const dir = getStationDirection(st);
+        const dirStyle = getDirectionStyle(dir);
+        const hasMismatch = Boolean(st.direction_mismatch);
+        const rad = (st.heading_deg * Math.PI) / 180;
 
-          if (st.is_docked) {
-            const pulse = 0.4 + 0.5 * Math.sin(now / 300);
-            ctx.beginPath();
-            ctx.arc(0, 0, isExpanded ? 12 : 8.5, 0, Math.PI * 2);
-            ctx.strokeStyle = `rgba(56, 189, 248, ${pulse})`;
-            ctx.lineWidth = 1.6;
-            ctx.stroke();
-          }
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.rotate(rad);
 
-          if (!isExpanded) {
-            // Compact color-coded dock tick around the factory footprint
-            const tickW = 9;
-            const tickH = 4.5;
-            if (hasMismatch) {
-              ctx.beginPath();
-              ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
-              ctx.strokeStyle = '#f59e0b';
-              ctx.lineWidth = 1.4;
-              ctx.stroke();
-            }
-            ctx.fillStyle = dirStyle.hex;
-            ctx.strokeStyle = isHovered ? '#f8fafc' : '#080c12';
-            ctx.lineWidth = isHovered ? 1.5 : 1;
-            ctx.beginPath();
-            ctx.roundRect(-tickW / 2, -tickH / 2, tickW, tickH, 1.5);
-            ctx.fill();
-            ctx.stroke();
-            ctx.restore();
-            continue;
-          }
+        if (st.is_docked) {
+          const pulse = 0.4 + 0.5 * Math.sin(now / 300);
+          ctx.beginPath();
+          ctx.arc(0, 0, isExpanded ? 12 : 8.5, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(56, 189, 248, ${pulse})`;
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        }
 
-          // Expanded station marker
+        if (!isExpanded) {
+          // Compact color-coded dock tick around the factory footprint
+          const tickW = 9;
+          const tickH = 4.5;
           if (hasMismatch) {
             ctx.beginPath();
-            ctx.arc(0, 0, 14, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
-            ctx.setLineDash([3, 2]);
-            ctx.lineWidth = 1.5;
+            ctx.arc(0, 0, 7.5, 0, Math.PI * 2);
+            ctx.strokeStyle = '#f59e0b';
+            ctx.lineWidth = 1.4;
             ctx.stroke();
-            ctx.setLineDash([]);
           }
-
-          const len = Math.min(24, 10 + st.platform_count * 3);
-          ctx.fillStyle = isSelected ? dirStyle.hex : '#131d2d';
-          ctx.strokeStyle = hasMismatch
-            ? '#f59e0b'
-            : st.direction_ambiguous
-              ? '#f59e0b'
-              : isSelected
-                ? '#f8fafc'
-                : dirStyle.hex;
-          ctx.lineWidth = isSelected ? 2.1 : 1.6;
+          ctx.fillStyle = dirStyle.hex;
+          ctx.strokeStyle = isHovered ? '#f8fafc' : '#080c12';
+          ctx.lineWidth = isHovered ? 1.5 : 1;
           ctx.beginPath();
-          ctx.roundRect(-len / 2, -4.5, len, 9, 2);
+          ctx.roundRect(-tickW / 2, -tickH / 2, tickW, tickH, 1.5);
           ctx.fill();
           ctx.stroke();
-
-          // Forward head nose indicator
-          ctx.fillStyle = isSelected ? '#ffffff' : dirStyle.hex;
-          ctx.beginPath();
-          ctx.moveTo(len / 2 + 4, 0);
-          ctx.lineTo(len / 2 - 1, 3.5);
-          ctx.lineTo(len / 2 - 1, -3.5);
-          ctx.closePath();
-          ctx.fill();
-
           ctx.restore();
+          continue;
+        }
 
-          // Expanded concise canvas pill above station
-          const rawLabel = formatCanvasStationLabel(st, showRawStationNames);
-          const clippedLabel =
-            rawLabel.length > 30 && !isSelected && !isHovered
-              ? `${rawLabel.slice(0, 28)}..`
-              : rawLabel;
+        // Expanded station marker
+        if (hasMismatch) {
+          ctx.beginPath();
+          ctx.arc(0, 0, 14, 0, Math.PI * 2);
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
+          ctx.setLineDash([3, 2]);
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
 
-          ctx.save();
-          ctx.font = '600 9.5px JetBrains Mono, monospace';
-          const textW = ctx.measureText(clippedLabel).width;
-          const warnW = hasMismatch ? 12 : 0;
-          const pillW = Math.min(textW + warnW + 14, 240);
-          const pillH = 17;
-          const px = sx - pillW / 2;
-          const py = sy - 27;
-
-          ctx.fillStyle = 'rgba(11, 17, 27, 0.92)';
-          ctx.strokeStyle = hasMismatch
+        const len = Math.min(24, 10 + st.platform_count * 3);
+        ctx.fillStyle = isSelected ? dirStyle.hex : '#131d2d';
+        ctx.strokeStyle = hasMismatch
+          ? '#f59e0b'
+          : st.direction_ambiguous
             ? '#f59e0b'
             : isSelected
               ? '#f8fafc'
-              : dirStyle.borderRgba;
-          ctx.lineWidth = hasMismatch || isSelected ? 1.4 : 1;
-          ctx.beginPath();
-          ctx.roundRect(px, py, pillW, pillH, 4);
-          ctx.fill();
-          ctx.stroke();
+              : dirStyle.hex;
+        ctx.lineWidth = isSelected ? 2.1 : 1.6;
+        ctx.beginPath();
+        ctx.roundRect(-len / 2, -4.5, len, 9, 2);
+        ctx.fill();
+        ctx.stroke();
 
-          // Left accent bar in direction color
-          ctx.fillStyle = dirStyle.hex;
-          ctx.beginPath();
-          ctx.roundRect(px + 1, py + 2, 2.5, pillH - 4, 1.5);
-          ctx.fill();
+        // Forward head nose indicator
+        ctx.fillStyle = isSelected ? '#ffffff' : dirStyle.hex;
+        ctx.beginPath();
+        ctx.moveTo(len / 2 + 4, 0);
+        ctx.lineTo(len / 2 - 1, 3.5);
+        ctx.lineTo(len / 2 - 1, -3.5);
+        ctx.closePath();
+        ctx.fill();
 
-          ctx.fillStyle = isSelected ? '#ffffff' : '#e2e8f0';
-          ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(clippedLabel, px + 7, py + pillH / 2);
+        ctx.restore();
 
-          if (hasMismatch) {
-            ctx.fillStyle = '#fbbf24';
-            ctx.font = '700 10px JetBrains Mono, monospace';
-            ctx.textAlign = 'right';
-            ctx.fillText('!', px + pillW - 5, py + pillH / 2);
-          }
-          ctx.restore();
+        // Expanded concise canvas pill above station
+        const rawLabel = formatCanvasStationLabel(st, showRawStationNames);
+        const clippedLabel =
+          rawLabel.length > 30 && !isSelected && !isHovered
+            ? `${rawLabel.slice(0, 28)}..`
+            : rawLabel;
+
+        ctx.save();
+        ctx.font = '600 9.5px JetBrains Mono, monospace';
+        const textW = ctx.measureText(clippedLabel).width;
+        const warnW = hasMismatch ? 12 : 0;
+        const pillW = Math.min(textW + warnW + 14, 240);
+        const pillH = 17;
+        const px = sx - pillW / 2;
+        const py = sy - 27;
+
+        ctx.fillStyle = 'rgba(11, 17, 27, 0.92)';
+        ctx.strokeStyle = hasMismatch
+          ? '#f59e0b'
+          : isSelected
+            ? '#f8fafc'
+            : dirStyle.borderRgba;
+        ctx.lineWidth = hasMismatch || isSelected ? 1.4 : 1;
+        ctx.beginPath();
+        ctx.roundRect(px, py, pillW, pillH, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        // Left accent bar in direction color
+        ctx.fillStyle = dirStyle.hex;
+        ctx.beginPath();
+        ctx.roundRect(px + 1, py + 2, 2.5, pillH - 4, 1.5);
+        ctx.fill();
+
+        ctx.fillStyle = isSelected ? '#ffffff' : '#e2e8f0';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(clippedLabel, px + 7, py + pillH / 2);
+
+        if (hasMismatch) {
+          ctx.fillStyle = '#fbbf24';
+          ctx.font = '700 10px JetBrains Mono, monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText('!', px + pillW - 5, py + pillH / 2);
         }
+        ctx.restore();
       }
 
       // 10. Active trains layer
@@ -1380,8 +1677,10 @@ export function MapCanvas() {
     selectedTrainId,
     selectedStationId,
     selectedTrainStationIds,
+    selectedTrainFactoryIds,
     stationCountByFactoryId,
     showRawStationNames,
+    factoryLabelMode,
     highlightedRoutePolyline,
     hovered,
   ]);
@@ -1415,17 +1714,42 @@ export function MapCanvas() {
   }, [screenToWorld]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.button !== 0) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     animRef.current = null;
-    e.currentTarget.setPointerCapture(e.pointerId);
-    dragRef.current = {
-      active: true,
-      moved: false,
-      startX: e.clientX,
-      startY: e.clientY,
-      camStartX: cameraRef.current.x,
-      camStartY: cameraRef.current.y,
-    };
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore pointer capture errors on synthetic events
+    }
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const sx = e.clientX - rect.left;
+    const sy = e.clientY - rect.top;
+
+    activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+    if (activePointersRef.current.size === 1) {
+      wasPinchRef.current = false;
+      gestureRef.current.singleStartX = sx;
+      gestureRef.current.singleStartY = sy;
+      gestureRef.current.singleCamStartX = cameraRef.current.x;
+      gestureRef.current.singleCamStartY = cameraRef.current.y;
+      gestureRef.current.moved = false;
+    } else if (activePointersRef.current.size === 2) {
+      wasPinchRef.current = true;
+      gestureRef.current.moved = true;
+      lastTapRef.current = null;
+      setHovered(null);
+      const [p1, p2] = Array.from(activePointersRef.current.values());
+      const midX = (p1.x + p2.x) / 2;
+      const midY = (p1.y + p2.y) / 2;
+      const dist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      const anchor = screenToWorld(midX, midY);
+      gestureRef.current.pinchStartDist = dist;
+      gestureRef.current.pinchStartZoom = cameraRef.current.zoom;
+      gestureRef.current.pinchWorldAnchorX = anchor.x;
+      gestureRef.current.pinchWorldAnchorY = anchor.y;
+    }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1433,22 +1757,48 @@ export function MapCanvas() {
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
-    if (dragRef.current.active) {
-      const dx = e.clientX - dragRef.current.startX;
-      const dy = e.clientY - dragRef.current.startY;
-      if (Math.hypot(dx, dy) > 4) {
-        dragRef.current.moved = true;
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+      if (activePointersRef.current.size >= 2) {
+        const [p1, p2] = Array.from(activePointersRef.current.values());
+        const midX = (p1.x + p2.x) / 2;
+        const midY = (p1.y + p2.y) / 2;
+        const dist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+        const g = gestureRef.current;
+        const scale = dist / Math.max(1, g.pinchStartDist);
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, g.pinchStartZoom * scale));
+        const { width, height } = sizeRef.current;
+
+        cameraRef.current = {
+          x: g.pinchWorldAnchorX - (midX - width / 2) / nextZoom,
+          y: g.pinchWorldAnchorY - (midY - height / 2) / nextZoom,
+          zoom: nextZoom,
+        };
+        setHudZoom(nextZoom);
+        setHovered(null);
+        return;
       }
-      const cam = cameraRef.current;
-      cameraRef.current = {
-        ...cam,
-        x: dragRef.current.camStartX - dx / cam.zoom,
-        y: dragRef.current.camStartY - dy / cam.zoom,
-      };
-      setHovered(null);
-      return;
+
+      if (activePointersRef.current.size === 1) {
+        const g = gestureRef.current;
+        const dx = sx - g.singleStartX;
+        const dy = sy - g.singleStartY;
+        if (Math.hypot(dx, dy) >= 8) {
+          g.moved = true;
+        }
+        const cam = cameraRef.current;
+        cameraRef.current = {
+          ...cam,
+          x: g.singleCamStartX - dx / cam.zoom,
+          y: g.singleCamStartY - dy / cam.zoom,
+        };
+        setHovered(null);
+        return;
+      }
     }
 
+    if (e.pointerType === 'touch') return;
     setCursorWorld(screenToWorld(sx, sy));
     const hit = hitTest(sx, sy);
     if (hit) {
@@ -1458,14 +1808,44 @@ export function MapCanvas() {
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!dragRef.current.active) return;
-    const wasDrag = dragRef.current.moved;
-    dragRef.current.active = false;
+  const handlePointerEnd = (e: React.PointerEvent<HTMLCanvasElement>, isCancel = false) => {
+    if (!activePointersRef.current.has(e.pointerId)) return;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    if (wasDrag) return;
+    activePointersRef.current.delete(e.pointerId);
+
+    const remaining = activePointersRef.current.size;
+    if (remaining === 1) {
+      // Seamlessly hand off to the remaining finger without jumping the camera
+      const [rem] = Array.from(activePointersRef.current.values());
+      gestureRef.current.singleStartX = rem.x;
+      gestureRef.current.singleStartY = rem.y;
+      gestureRef.current.singleCamStartX = cameraRef.current.x;
+      gestureRef.current.singleCamStartY = cameraRef.current.y;
+      gestureRef.current.moved = true;
+      return;
+    }
+
+    if (remaining >= 2) {
+      const [p1, p2] = Array.from(activePointersRef.current.values());
+      const midX = (p1.x + p2.x) / 2;
+      const midY = (p1.y + p2.y) / 2;
+      const dist = Math.max(1, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      const anchor = screenToWorld(midX, midY);
+      gestureRef.current.pinchStartDist = dist;
+      gestureRef.current.pinchStartZoom = cameraRef.current.zoom;
+      gestureRef.current.pinchWorldAnchorX = anchor.x;
+      gestureRef.current.pinchWorldAnchorY = anchor.y;
+      return;
+    }
+
+    const wasPinch = wasPinchRef.current;
+    const wasDrag = gestureRef.current.moved;
+    wasPinchRef.current = false;
+    gestureRef.current.moved = false;
+
+    if (isCancel || wasPinch || wasDrag) return;
 
     const rect = e.currentTarget.getBoundingClientRect();
     const sx = e.clientX - rect.left;
@@ -1473,12 +1853,26 @@ export function MapCanvas() {
     const hit = hitTest(sx, sy);
 
     if (!hit) {
+      const now = performance.now();
+      const prevTap = lastTapRef.current;
+      if (
+        prevTap &&
+        now - prevTap.time <= 300 &&
+        Math.hypot(sx - prevTap.x, sy - prevTap.y) <= 24
+      ) {
+        lastTapRef.current = null;
+        const worldPt = screenToWorld(sx, sy);
+        animateCameraTo(worldPt.x, worldPt.y, cameraRef.current.zoom * 1.8);
+        return;
+      }
+      lastTapRef.current = { time: now, x: sx, y: sy };
       setSelectedFactoryId(null);
       setSelectedTrainId(null);
       setSelectedStationId(null);
       return;
     }
 
+    lastTapRef.current = null;
     if (hit.kind === 'factory') {
       setSelectedFactoryId(hit.data.factory_id);
     } else if (hit.kind === 'train') {
@@ -1502,27 +1896,35 @@ export function MapCanvas() {
         ref={canvasRef}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
+        onPointerUp={(e) => handlePointerEnd(e, false)}
+        onPointerCancel={(e) => handlePointerEnd(e, true)}
         onPointerLeave={() => {
           setHovered(null);
           setCursorWorld(null);
         }}
-        className={`block h-full w-full ${
+        style={{ touchAction: 'none' }}
+        className={`block h-full w-full touch-none ${
           hovered ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
         }`}
       />
 
       {/* Top-Left Collapsible Layer Toggle Panel */}
       <div className="absolute left-3 top-3 z-20 flex flex-col gap-2">
-        <div className="cad-panel w-60 rounded-lg shadow-xl">
+        <div
+          className={`cad-panel rounded-lg shadow-xl ${
+            layerPanelOpen ? 'w-60' : 'w-auto'
+          }`}
+        >
           <button
             type="button"
             onClick={() => setLayerPanelOpen((o) => !o)}
-            className="flex w-full items-center justify-between px-3 py-2 text-left"
+            className={`flex w-full items-center justify-between gap-3 text-left ${
+              layerPanelOpen ? 'px-3 py-2' : 'px-2.5 py-2'
+            }`}
           >
             <span className="flex items-center gap-2 font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
               <Layers className="h-3.5 w-3.5 text-amber-400" />
-              Map Layers
+              {layerPanelOpen ? 'Map Layers' : 'Layers'}
             </span>
             <span className="font-mono text-[10px] text-slate-400">
               {layerPanelOpen ? 'HIDE' : 'SHOW'}
@@ -1587,6 +1989,37 @@ export function MapCanvas() {
                   </div>
                 );
               })}
+
+              <div className="space-y-1.5 border-t border-[#1e2a3d] pt-2">
+                <div className="flex items-center gap-1.5 px-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  <Tag className="h-3 w-3 text-slate-400" />
+                  <span>Factory Labels</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1 rounded border border-[#243349] bg-[#0a1019] p-0.5 font-mono text-[10px]">
+                  <button
+                    type="button"
+                    onClick={() => setFactoryLabelMode('icons')}
+                    className={`rounded py-1 transition ${
+                      factoryLabelMode === 'icons'
+                        ? 'bg-sky-500/20 font-semibold text-sky-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Icons
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFactoryLabelMode('icons_names')}
+                    className={`rounded py-1 transition ${
+                      factoryLabelMode === 'icons_names'
+                        ? 'bg-sky-500/20 font-semibold text-sky-200'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    Icons + Names
+                  </button>
+                </div>
+              </div>
 
               <div className="space-y-1.5 border-t border-[#1e2a3d] pt-2">
                 <div className="flex items-center gap-1.5 px-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">

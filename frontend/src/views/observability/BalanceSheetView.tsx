@@ -6,6 +6,7 @@ import {
   Box,
   ChevronDown,
   ChevronRight,
+  Columns3,
   Crosshair,
   Droplets,
   Factory,
@@ -19,6 +20,7 @@ import {
   Scale,
   Search,
   Sparkles,
+  Table2,
   TrainFront,
   Trash2,
   Warehouse,
@@ -52,6 +54,7 @@ type SortKey =
 type StatusFilter = 'all' | 'deficit' | 'surplus' | 'balanced' | 'unused';
 type FormFilter = 'all' | 'solid' | 'fluid';
 type ViewMode = 'grouped' | 'flat';
+type TableLayoutMode = 'compact' | 'full';
 
 interface TierMeta {
   key: ItemTierKey;
@@ -142,7 +145,9 @@ const ALL_TIER_KEYS: ReadonlyArray<ItemTierKey> = TIER_ORDER.map((t) => t.key);
 const HIGH_LEVEL_TIERS: ReadonlyArray<ItemTierKey> = ['project', 'advanced', 'mid_tier'];
 
 const VIEW_MODE_STORAGE_KEY = 'satisfactory_mapper_balance_view_mode_v1';
+const TABLE_LAYOUT_STORAGE_KEY = 'satisfactory_mapper_balance_table_layout_v1';
 const EXPANDED_TIERS_STORAGE_KEY = 'satisfactory_mapper_balance_expanded_tiers_v1';
+const API_KEY_STORAGE_KEY = 'satisfactory_mapper_api_key';
 
 function defaultExpandedState(): Record<ItemTierKey, boolean> {
   return {
@@ -163,6 +168,41 @@ function readStoredViewMode(): ViewMode {
     // Ignore storage read errors
   }
   return 'grouped';
+}
+
+function readStoredTableLayout(): TableLayoutMode {
+  try {
+    const raw = window.localStorage.getItem(TABLE_LAYOUT_STORAGE_KEY);
+    if (raw === 'full' || raw === 'compact') return raw;
+  } catch {
+    // Ignore storage read errors
+  }
+  return 'compact';
+}
+
+async function fetchCachedItemIconClasses(signal?: AbortSignal): Promise<Set<string>> {
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    try {
+      const apiKey = window.localStorage.getItem(API_KEY_STORAGE_KEY)?.trim();
+      if (apiKey) headers['X-API-Key'] = apiKey;
+    } catch {
+      // Ignore storage read errors
+    }
+    const res = await fetch('/api/settings/item-icons/status', { headers, signal });
+    if (!res.ok) return new Set();
+    const payload = (await res.json()) as { cached_item_classes?: unknown };
+    if (Array.isArray(payload?.cached_item_classes)) {
+      return new Set(
+        payload.cached_item_classes.filter(
+          (val): val is string => typeof val === 'string' && val.length > 0,
+        ),
+      );
+    }
+  } catch {
+    // Fail silently so missing icon cache never breaks the balance sheet
+  }
+  return new Set();
 }
 
 function readStoredExpandedTiers(): Record<ItemTierKey, boolean> {
@@ -200,6 +240,80 @@ function isFluidRow(row: ItemBalanceRow): boolean {
 function formatStored(value: number, isFluid: boolean): string {
   const unit = isFluid ? 'm3' : 'items';
   return `${formatNumber(value, isFluid ? 1 : 0)} ${unit}`;
+}
+
+function formatCompactBuffer(value: number, isFluid: boolean): string {
+  const suffix = isFluid ? ' m3' : '';
+  if (!Number.isFinite(value) || value <= 0) {
+    return `0${suffix}`;
+  }
+  if (value >= 1_000_000) {
+    return `${(value / 1_000_000).toFixed(1)}M${suffix}`;
+  }
+  if (value >= 1_000) {
+    return `${(value / 1_000).toFixed(1)}k${suffix}`;
+  }
+  return `${formatNumber(value, isFluid ? 1 : 0)}${suffix}`;
+}
+
+function formatCompactRate(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  if (Math.abs(value) >= 10_000) {
+    return `${(value / 1_000).toFixed(1)}k`;
+  }
+  return formatNumber(value, 1);
+}
+
+function ItemIconBadge({
+  itemClass,
+  displayName,
+  color,
+  size,
+  cachedIcons,
+  failedIcons,
+  onIconError,
+}: {
+  itemClass: string;
+  displayName: string;
+  color: string;
+  size: 20 | 24;
+  cachedIcons: Set<string>;
+  failedIcons: Set<string>;
+  onIconError: (itemClass: string) => void;
+}) {
+  const showImage = cachedIcons.has(itemClass) && !failedIcons.has(itemClass);
+  const boxClass = size === 24 ? 'h-6 w-6' : 'h-5 w-5';
+  const dotClass = size === 24 ? 'h-3 w-3' : 'h-2.5 w-2.5';
+
+  if (showImage) {
+    return (
+      <span
+        className={`inline-flex ${boxClass} shrink-0 items-center justify-center overflow-hidden rounded bg-[#0a1019] ring-1 ring-white/10`}
+        title={displayName}
+      >
+        <img
+          src={`/api/assets/item-icons/${encodeURIComponent(itemClass)}.png`}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          onError={() => onIconError(itemClass)}
+          className="h-full w-full object-contain p-0.5"
+        />
+      </span>
+    );
+  }
+
+  return (
+    <span
+      className={`inline-flex ${boxClass} shrink-0 items-center justify-center rounded-full border border-white/15 bg-[#0a1019]`}
+      title={displayName}
+    >
+      <span
+        className={`${dotClass} rounded-full`}
+        style={{ backgroundColor: color || '#64748b' }}
+      />
+    </span>
+  );
 }
 
 function statusPillClass(status: ItemBalanceRow['status']): string {
@@ -288,11 +402,15 @@ export function BalanceSheetView() {
   const [error, setError] = useState<string | null>(null);
 
   const [viewMode, setViewMode] = useState<ViewMode>(readStoredViewMode);
+  const [tableLayout, setTableLayout] = useState<TableLayoutMode>(readStoredTableLayout);
   const [expandedTiers, setExpandedTiers] =
     useState<Record<ItemTierKey, boolean>>(readStoredExpandedTiers);
   const [selectedTiers, setSelectedTiers] = useState<Set<ItemTierKey>>(
     () => new Set(ALL_TIER_KEYS),
   );
+
+  const [cachedIcons, setCachedIcons] = useState<Set<string>>(() => new Set());
+  const [failedIcons, setFailedIcons] = useState<Set<string>>(() => new Set());
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [formFilter, setFormFilter] = useState<FormFilter>('all');
@@ -313,11 +431,50 @@ export function BalanceSheetView() {
 
   useEffect(() => {
     try {
+      window.localStorage.setItem(TABLE_LAYOUT_STORAGE_KEY, tableLayout);
+    } catch {
+      // Ignore storage write errors
+    }
+  }, [tableLayout]);
+
+  useEffect(() => {
+    try {
       window.localStorage.setItem(EXPANDED_TIERS_STORAGE_KEY, JSON.stringify(expandedTiers));
     } catch {
       // Ignore storage write errors
     }
   }, [expandedTiers]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setFailedIcons(new Set());
+    void fetchCachedItemIconClasses(ctrl.signal).then((iconSet) => {
+      if (!ctrl.signal.aborted) {
+        setCachedIcons(iconSet);
+      }
+    });
+    return () => ctrl.abort();
+  }, [dataVersion]);
+
+  useEffect(() => {
+    if (!selectedItemClass) return;
+    const onKeyDown = (evt: KeyboardEvent) => {
+      if (evt.key === 'Escape') {
+        setSelectedItemClass(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selectedItemClass, setSelectedItemClass]);
+
+  const handleIconError = useCallback((itemClass: string) => {
+    setFailedIcons((prev) => {
+      if (prev.has(itemClass)) return prev;
+      const next = new Set(prev);
+      next.add(itemClass);
+      return next;
+    });
+  }, []);
 
   const fetchBalance = useCallback(
     async (signal?: AbortSignal) => {
@@ -593,6 +750,191 @@ export function BalanceSheetView() {
     const netPrefix = row.net_live > 0.05 ? '+' : '';
     const unitSuffix = fluid ? ' m3/m' : '/m';
 
+    if (tableLayout === 'compact') {
+      const prodPct =
+        row.max_prod > 0 ? Math.max(0, Math.min(100, (row.live_prod / row.max_prod) * 100)) : null;
+      const consPct =
+        row.max_cons > 0 ? Math.max(0, Math.min(100, (row.live_cons / row.max_cons) * 100)) : null;
+
+      const prodRateTone =
+        row.max_prod <= 0 && row.live_prod <= 0
+          ? 'text-slate-500'
+          : prodPct !== null && prodPct < 50
+            ? 'text-rose-300'
+            : prodPct !== null && prodPct < 90
+              ? 'text-amber-300'
+              : 'text-emerald-300';
+
+      const prodBarTone =
+        prodPct !== null && prodPct < 50
+          ? 'bg-rose-400/80'
+          : prodPct !== null && prodPct < 90
+            ? 'bg-amber-400/80'
+            : 'bg-emerald-400/80';
+
+      const netPillClass =
+        row.net_live > 0.05
+          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+          : row.net_live < -0.05
+            ? 'border-rose-500/45 bg-rose-500/15 text-rose-300'
+            : 'border-slate-600/50 bg-slate-700/35 text-slate-300';
+
+      const netDisplay =
+        Math.abs(row.net_live) <= 0.05
+          ? '0.0'
+          : `${netPrefix}${formatCompactRate(row.net_live)}`;
+
+      return (
+        <tr
+          key={row.item_class}
+          onClick={() => setSelectedItemClass(isSelected ? null : row.item_class)}
+          className={`cursor-pointer transition ${
+            isSelected ? 'bg-sky-500/15' : 'hover:bg-[#101826]'
+          }`}
+        >
+          {/* 1. Item */}
+          <td className="px-3.5 py-2.5">
+            <div className="flex items-center gap-2.5">
+              <ItemIconBadge
+                itemClass={row.item_class}
+                displayName={row.display_name}
+                color={row.color}
+                size={20}
+                cachedIcons={cachedIcons}
+                failedIcons={failedIcons}
+                onIconError={handleIconError}
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    title={row.tier_label || tierMeta.label}
+                    className={`inline-flex shrink-0 rounded border px-1.5 py-0.25 font-mono text-[9px] font-semibold uppercase tracking-wider ${tierMeta.pillClass}`}
+                  >
+                    {row.tier_code || tierMeta.code}
+                  </span>
+                  <span className="truncate font-medium text-slate-100">{row.display_name}</span>
+                  {fluid && (
+                    <span
+                      title="Fluid / Gas (measured in m3/min)"
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded border border-cyan-500/35 bg-cyan-500/10 px-1 py-0.25 font-mono text-[9px] text-cyan-300"
+                    >
+                      <Droplets className="h-2.5 w-2.5" />
+                      m3
+                    </span>
+                  )}
+                </div>
+                <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-slate-500">
+                  <span>
+                    {row.producer_count}P / {row.consumer_count}C
+                  </span>
+                  {!fluid && <span>stack {row.stack_size}</span>}
+                </div>
+              </div>
+            </div>
+          </td>
+
+          {/* 2. Prod /m */}
+          <td
+            className="cad-num whitespace-nowrap px-3 py-2.5 text-right"
+            title={
+              prodPct !== null
+                ? `Live production: ${formatNumber(row.live_prod, 1)} / ${formatNumber(row.max_prod, 1)} max (${Math.round(prodPct)}%)`
+                : 'No production'
+            }
+          >
+            <div className={`font-semibold leading-tight ${prodRateTone}`}>
+              {formatCompactRate(row.live_prod)}
+            </div>
+            <div className="mt-0.5 font-mono text-[10px] leading-tight text-slate-500">
+              / {formatCompactRate(row.max_prod)} max
+            </div>
+            {prodPct !== null && (
+              <div className="ml-auto mt-1 h-1 w-14 overflow-hidden rounded-full bg-slate-800/90">
+                <div
+                  className={`h-full rounded-full transition-all ${prodBarTone}`}
+                  style={{ width: `${prodPct}%` }}
+                />
+              </div>
+            )}
+          </td>
+
+          {/* 3. Cons /m */}
+          <td
+            className="cad-num whitespace-nowrap px-3 py-2.5 text-right"
+            title={
+              consPct !== null
+                ? `Live consumption: ${formatNumber(row.live_cons, 1)} / ${formatNumber(row.max_cons, 1)} max (${Math.round(consPct)}%)`
+                : 'No consumption'
+            }
+          >
+            <div
+              className={`font-semibold leading-tight ${
+                row.live_cons > 0 ? 'text-sky-300' : 'text-slate-500'
+              }`}
+            >
+              {formatCompactRate(row.live_cons)}
+            </div>
+            <div className="mt-0.5 font-mono text-[10px] leading-tight text-slate-500">
+              / {formatCompactRate(row.max_cons)} max
+            </div>
+            {consPct !== null && (
+              <div className="ml-auto mt-1 h-1 w-14 overflow-hidden rounded-full bg-slate-800/90">
+                <div
+                  className="h-full rounded-full bg-sky-400/75 transition-all"
+                  style={{ width: `${consPct}%` }}
+                />
+              </div>
+            )}
+          </td>
+
+          {/* 4. Net /m */}
+          <td className="cad-num whitespace-nowrap px-3 py-2.5 text-right">
+            <div className="flex justify-end">
+              <span
+                className={`inline-flex rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold leading-none ${netPillClass}`}
+              >
+                {netDisplay}
+              </span>
+            </div>
+            <div className="mt-1 font-mono text-[10px] leading-tight text-slate-500">
+              max {row.net_max > 0.05 ? '+' : ''}
+              {formatCompactRate(row.net_max)}
+            </div>
+          </td>
+
+          {/* 5. Rail / Buffer */}
+          <td className="cad-num whitespace-nowrap px-3.5 py-2.5 text-right">
+            <div className="font-mono text-[11px] leading-tight">
+              {row.rail_capacity > 0 ? (
+                <span className="text-slate-300">
+                  Rail{' '}
+                  <strong className="font-medium text-sky-200">
+                    {formatCompactRate(row.rail_capacity)}
+                    {fluid ? ' m3/m' : '/m'}
+                  </strong>
+                </span>
+              ) : (
+                <span className="text-slate-500">Rail -</span>
+              )}
+            </div>
+            <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5 font-mono text-[10px] leading-tight">
+              <span className="text-slate-400">
+                Buf{' '}
+                <span className="text-slate-200">
+                  {formatCompactBuffer(row.stored_total, fluid)}
+                </span>
+              </span>
+              {row.sink_rate > 0 && (
+                <span className="inline-flex rounded border border-amber-500/40 bg-amber-500/15 px-1 py-0.25 text-[9px] font-medium text-amber-300">
+                  Sink {formatCompactRate(row.sink_rate)}/m
+                </span>
+              )}
+            </div>
+          </td>
+        </tr>
+      );
+    }
+
     return (
       <tr
         key={row.item_class}
@@ -603,9 +945,14 @@ export function BalanceSheetView() {
       >
         <td className="px-4 py-2.5">
           <div className="flex items-center gap-2.5">
-            <span
-              className="h-3 w-3 shrink-0 rounded-sm border border-white/10"
-              style={{ backgroundColor: row.color }}
+            <ItemIconBadge
+              itemClass={row.item_class}
+              displayName={row.display_name}
+              color={row.color}
+              size={20}
+              cachedIcons={cachedIcons}
+              failedIcons={failedIcons}
+              onIconError={handleIconError}
             />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
@@ -719,6 +1066,36 @@ export function BalanceSheetView() {
               <span className="text-amber-300">
                 Sinking <strong className="cad-num">{summary.sinking}</strong>
               </span>
+            </div>
+
+            {/* Compact vs Full Table Density Toggle */}
+            <div className="flex items-center gap-0.5 rounded border border-[#1e2a3d] bg-[#0a1019] p-0.5 font-mono text-[11px]">
+              <button
+                type="button"
+                onClick={() => setTableLayout('compact')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                  tableLayout === 'compact'
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+                title="5-column scannable stacked layout"
+              >
+                <Columns3 className="h-3 w-3" />
+                Compact
+              </button>
+              <button
+                type="button"
+                onClick={() => setTableLayout('full')}
+                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                  tableLayout === 'full'
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+                title="Full 10-column desktop table"
+              >
+                <Table2 className="h-3 w-3" />
+                Full
+              </button>
             </div>
 
             {/* Grouped vs Flat View Mode Toggle */}
@@ -901,8 +1278,8 @@ export function BalanceSheetView() {
       </div>
 
       {/* Main Split Workspace */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Table Area */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {/* Table Area (100% full width when nothing is selected) */}
         <div className="min-w-0 flex-1 overflow-auto">
           {error ? (
             <div className="m-5 rounded border border-rose-500/40 bg-rose-500/10 p-4 font-mono text-xs text-rose-300">
@@ -921,102 +1298,176 @@ export function BalanceSheetView() {
           ) : (
             <table className="w-full border-collapse text-left text-xs">
               <thead className="sticky top-0 z-10 border-b border-[#1e2a3d] bg-[#0e1522] font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                <tr>
-                  <th className="px-4 py-2.5">
-                    <div className="inline-flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => toggleSort('display_name')}
-                        className="inline-flex items-center gap-1 hover:text-slate-200"
-                      >
-                        Item {renderSortIcon('display_name')}
-                      </button>
-                      {viewMode === 'flat' && (
+                {tableLayout === 'compact' ? (
+                  <tr>
+                    <th className="px-3.5 py-2.5">
+                      <div className="inline-flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => toggleSort('tier_rank')}
-                          className="inline-flex items-center gap-0.5 text-[9px] text-slate-500 hover:text-slate-200"
-                          title="Sort by Tier"
+                          onClick={() => toggleSort('display_name')}
+                          className="inline-flex items-center gap-1 hover:text-slate-200"
                         >
-                          Tier {renderSortIcon('tier_rank')}
+                          Item {renderSortIcon('display_name')}
                         </button>
-                      )}
-                    </div>
-                  </th>
-                  <th className="px-3 py-2.5">Status</th>
-                  <th className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('max_prod')}
-                      className="inline-flex items-center gap-1 hover:text-slate-200"
-                    >
-                      Max Prod/m {renderSortIcon('max_prod')}
-                    </button>
-                  </th>
-                  <th className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('live_prod')}
-                      className="inline-flex items-center gap-1 hover:text-slate-200"
-                    >
-                      Live Prod/m {renderSortIcon('live_prod')}
-                    </button>
-                  </th>
-                  <th className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('max_cons')}
-                      className="inline-flex items-center gap-1 hover:text-slate-200"
-                    >
-                      Max Cons/m {renderSortIcon('max_cons')}
-                    </button>
-                  </th>
-                  <th className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('live_cons')}
-                      className="inline-flex items-center gap-1 hover:text-slate-200"
-                    >
-                      Live Cons/m {renderSortIcon('live_cons')}
-                    </button>
-                  </th>
-                  <th className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('net_live')}
-                      className="inline-flex items-center gap-1 hover:text-slate-200"
-                    >
-                      Net Balance {renderSortIcon('net_live')}
-                    </button>
-                  </th>
-                  <th className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('rail_capacity')}
-                      className="inline-flex items-center gap-1 hover:text-slate-200"
-                    >
-                      Rail Cap/m {renderSortIcon('rail_capacity')}
-                    </button>
-                  </th>
-                  <th className="px-3 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('sink_rate')}
-                      className="inline-flex items-center gap-1 hover:text-slate-200"
-                    >
-                      Sunk/m {renderSortIcon('sink_rate')}
-                    </button>
-                  </th>
-                  <th className="px-4 py-2.5 text-right">
-                    <button
-                      type="button"
-                      onClick={() => toggleSort('stored_total')}
-                      className="inline-flex items-center gap-1 hover:text-slate-200"
-                    >
-                      Stored {renderSortIcon('stored_total')}
-                    </button>
-                  </th>
-                </tr>
+                        {viewMode === 'flat' && (
+                          <button
+                            type="button"
+                            onClick={() => toggleSort('tier_rank')}
+                            className="inline-flex items-center gap-0.5 text-[9px] text-slate-500 hover:text-slate-200"
+                            title="Sort by Tier"
+                          >
+                            Tier {renderSortIcon('tier_rank')}
+                          </button>
+                        )}
+                      </div>
+                    </th>
+                    <th className="w-[112px] whitespace-nowrap px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('live_prod')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Prod /m {renderSortIcon('live_prod')}
+                      </button>
+                    </th>
+                    <th className="w-[112px] whitespace-nowrap px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('live_cons')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Cons /m {renderSortIcon('live_cons')}
+                      </button>
+                    </th>
+                    <th className="w-[116px] whitespace-nowrap px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('net_live')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Net /m {renderSortIcon('net_live')}
+                      </button>
+                    </th>
+                    <th className="w-[164px] whitespace-nowrap px-3.5 py-2.5 text-right">
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => toggleSort('rail_capacity')}
+                          className="inline-flex items-center gap-0.5 hover:text-slate-200"
+                          title="Sort by Rail Capacity"
+                        >
+                          Rail {renderSortIcon('rail_capacity')}
+                        </button>
+                        <span className="text-slate-600">/</span>
+                        <button
+                          type="button"
+                          onClick={() => toggleSort('stored_total')}
+                          className="inline-flex items-center gap-0.5 hover:text-slate-200"
+                          title="Sort by Buffered / Stored"
+                        >
+                          Buffer {renderSortIcon('stored_total')}
+                        </button>
+                      </div>
+                    </th>
+                  </tr>
+                ) : (
+                  <tr>
+                    <th className="px-4 py-2.5">
+                      <div className="inline-flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => toggleSort('display_name')}
+                          className="inline-flex items-center gap-1 hover:text-slate-200"
+                        >
+                          Item {renderSortIcon('display_name')}
+                        </button>
+                        {viewMode === 'flat' && (
+                          <button
+                            type="button"
+                            onClick={() => toggleSort('tier_rank')}
+                            className="inline-flex items-center gap-0.5 text-[9px] text-slate-500 hover:text-slate-200"
+                            title="Sort by Tier"
+                          >
+                            Tier {renderSortIcon('tier_rank')}
+                          </button>
+                        )}
+                      </div>
+                    </th>
+                    <th className="px-3 py-2.5">Status</th>
+                    <th className="px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('max_prod')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Max Prod/m {renderSortIcon('max_prod')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('live_prod')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Live Prod/m {renderSortIcon('live_prod')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('max_cons')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Max Cons/m {renderSortIcon('max_cons')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('live_cons')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Live Cons/m {renderSortIcon('live_cons')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('net_live')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Net Balance {renderSortIcon('net_live')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('rail_capacity')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Rail Cap/m {renderSortIcon('rail_capacity')}
+                      </button>
+                    </th>
+                    <th className="px-3 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('sink_rate')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Sunk/m {renderSortIcon('sink_rate')}
+                      </button>
+                    </th>
+                    <th className="px-4 py-2.5 text-right">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort('stored_total')}
+                        className="inline-flex items-center gap-1 hover:text-slate-200"
+                      >
+                        Stored {renderSortIcon('stored_total')}
+                      </button>
+                    </th>
+                  </tr>
+                )}
               </thead>
               <tbody className="divide-y divide-[#162030]">
                 {viewMode === 'flat'
@@ -1029,7 +1480,7 @@ export function BalanceSheetView() {
                             onClick={() => toggleTierExpanded(meta.key)}
                             className={`cursor-pointer border-l-2 bg-[#0c1421] transition hover:bg-[#111c2e] ${meta.headerAccentClass}`}
                           >
-                            <td colSpan={10} className="px-4 py-2">
+                            <td colSpan={tableLayout === 'compact' ? 5 : 10} className="px-4 py-2">
                               <div className="flex flex-wrap items-center justify-between gap-2">
                                 <div className="flex items-center gap-2">
                                   {isExpanded ? (
@@ -1074,167 +1525,196 @@ export function BalanceSheetView() {
           )}
         </div>
 
-        {/* Item Locations Drill-Down Panel */}
+        {/* On-Demand Item Locations Drill-Down: slide-over drawer below xl, docked panel on xl+ */}
         {selectedItemClass && (
-          <aside className="flex w-[400px] shrink-0 flex-col border-l border-[#1e2a3d] bg-[#0b111b]">
-            <div className="flex items-start justify-between gap-2 border-b border-[#1e2a3d] px-4 py-3">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  {selectedRow && (
-                    <span
-                      className="h-3 w-3 shrink-0 rounded-sm"
-                      style={{ backgroundColor: selectedRow.color }}
-                    />
-                  )}
-                  <h2 className="truncate text-sm font-semibold text-slate-100">
-                    {locations?.display_name ?? selectedRow?.display_name ?? selectedItemClass}
-                  </h2>
-                  {selectedRow && selectedTierMeta && (
-                    <span
-                      title={selectedRow.tier_label || selectedTierMeta.label}
-                      className={`inline-flex shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider ${selectedTierMeta.pillClass}`}
-                    >
-                      {selectedRow.tier_code || selectedTierMeta.code}
-                    </span>
-                  )}
+          <>
+            <div
+              onClick={() => setSelectedItemClass(null)}
+              className="fixed inset-0 z-30 bg-black/60 backdrop-blur-[1px] xl:hidden"
+              aria-hidden="true"
+            />
+            <aside
+              aria-label="Item world locations"
+              className="fixed inset-y-0 right-0 z-40 flex w-[min(420px,92vw)] flex-col border-l border-[#1e2a3d] bg-[#0b111b] shadow-2xl xl:static xl:z-auto xl:w-[380px] xl:shrink-0 xl:shadow-none 2xl:w-[420px]"
+            >
+              <div className="flex items-start justify-between gap-2 border-b border-[#1e2a3d] px-4 py-3">
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <ItemIconBadge
+                    itemClass={selectedItemClass}
+                    displayName={
+                      locations?.display_name ?? selectedRow?.display_name ?? selectedItemClass
+                    }
+                    color={selectedRow?.color ?? '#38bdf8'}
+                    size={24}
+                    cachedIcons={cachedIcons}
+                    failedIcons={failedIcons}
+                    onIconError={handleIconError}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <h2 className="truncate text-sm font-semibold text-slate-100">
+                        {locations?.display_name ?? selectedRow?.display_name ?? selectedItemClass}
+                      </h2>
+                      {selectedRow && selectedTierMeta && (
+                        <span
+                          title={selectedRow.tier_label || selectedTierMeta.label}
+                          className={`inline-flex shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider ${selectedTierMeta.pillClass}`}
+                        >
+                          {selectedRow.tier_code || selectedTierMeta.code}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 flex items-center gap-2 truncate font-mono text-[10px] text-slate-500">
+                      <span className="truncate">{selectedItemClass}</span>
+                      {selectedRow && (
+                        <span className="shrink-0 text-slate-400">
+                          ({selectedRow.tier_label || selectedTierMeta?.label})
+                        </span>
+                      )}
+                    </div>
+                  </div>
                 </div>
-                <div className="mt-0.5 flex items-center gap-2 truncate font-mono text-[10px] text-slate-500">
-                  <span className="truncate">{selectedItemClass}</span>
-                  {selectedRow && (
-                    <span className="shrink-0 text-slate-400">
-                      ({selectedRow.tier_label || selectedTierMeta?.label})
-                    </span>
-                  )}
-                </div>
+                <button
+                  type="button"
+                  onClick={() => setSelectedItemClass(null)}
+                  className="shrink-0 rounded border border-transparent p-1 text-slate-400 transition hover:border-[#243349] hover:bg-slate-800 hover:text-slate-100"
+                  aria-label="Close item locations panel"
+                  title="Close (Esc)"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedItemClass(null)}
-                className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
-                aria-label="Close item locations panel"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
 
-            {selectedRow && (
-              <div className="grid grid-cols-3 gap-2 border-b border-[#1e2a3d] bg-[#0e1522] px-4 py-2.5 font-mono text-[11px]">
-                <div>
-                  <div className="text-[10px] text-slate-500">Live Prod</div>
-                  <div className="cad-num text-emerald-300">
-                    {formatNumber(selectedRow.live_prod, 1)}
+              {selectedRow && (
+                <div className="grid grid-cols-3 gap-2 border-b border-[#1e2a3d] bg-[#0e1522] px-4 py-2.5 font-mono text-[11px]">
+                  <div>
+                    <div className="text-[10px] text-slate-500">Live Prod</div>
+                    <div className="cad-num text-emerald-300">
+                      {formatNumber(selectedRow.live_prod, 1)}
+                    </div>
+                    <div className="cad-num text-[10px] text-slate-500">
+                      / {formatNumber(selectedRow.max_prod, 1)} max
+                    </div>
                   </div>
-                </div>
-                <div>
-                  <div className="text-[10px] text-slate-500">Live Cons</div>
-                  <div className="cad-num text-sky-300">
-                    {formatNumber(selectedRow.live_cons, 1)}
+                  <div>
+                    <div className="text-[10px] text-slate-500">Live Cons</div>
+                    <div className="cad-num text-sky-300">
+                      {formatNumber(selectedRow.live_cons, 1)}
+                    </div>
+                    <div className="cad-num text-[10px] text-slate-500">
+                      / {formatNumber(selectedRow.max_cons, 1)} max
+                    </div>
                   </div>
-                </div>
-                <div>
-                  <div className="text-[10px] text-slate-500">Stored</div>
-                  <div className="cad-num text-slate-200">
-                    {formatStored(selectedRow.stored_total, isFluidRow(selectedRow))}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            <div className="min-h-0 flex-1 overflow-y-auto p-4">
-              {locationsLoading ? (
-                <div className="flex items-center justify-center gap-2 py-12 font-mono text-xs text-slate-400">
-                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
-                  Loading producers, consumers, stations, and trains...
-                </div>
-              ) : locationsError ? (
-                <div className="rounded border border-rose-500/40 bg-rose-500/10 p-3 font-mono text-xs text-rose-300">
-                  {locationsError}
-                </div>
-              ) : !locations || (locations.locations ?? []).length === 0 ? (
-                <div className="rounded border border-dashed border-[#1e2a3d] p-4 text-center font-mono text-xs text-slate-500">
-                  No world locations reported for this item in the active snapshot.
-                </div>
-              ) : (
-                <div className="space-y-2.5">
-                  <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                    World Locations ({(locations.locations ?? []).length})
-                  </div>
-                  {(locations.locations ?? []).map((loc, idx) => {
-                    const meta = locationKindMeta(loc.kind);
-                    const Icon = meta.icon;
-                    return (
-                      <div
-                        key={`${loc.kind}-${loc.entity_id}-${idx}`}
-                        className="cad-surface space-y-2 rounded p-3"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="truncate text-xs font-medium text-slate-100">
-                              {loc.label}
-                            </div>
-                            {loc.factory_name && loc.factory_name !== loc.label && (
-                              <div className="truncate font-mono text-[10px] text-slate-400">
-                                Factory: {loc.factory_name}
-                              </div>
-                            )}
-                          </div>
-                          <span
-                            className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${meta.cls}`}
-                          >
-                            <Icon className="h-2.5 w-2.5" />
-                            {meta.label}
-                          </span>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-300">
-                          <span>
-                            Rate:{' '}
-                            <strong className="cad-num text-sky-300">
-                              {formatNumber(loc.rate_per_min, 1)}{' '}
-                              {loc.unit === 'm3' ? 'm3/min' : '/min'}
-                            </strong>
-                          </span>
-                          <span>
-                            Stored:{' '}
-                            <strong className="cad-num text-slate-100">
-                              {formatNumber(loc.stored_units, loc.unit === 'm3' ? 1 : 0)}{' '}
-                              {loc.unit}
-                            </strong>
-                          </span>
-                        </div>
-
-                        <div className="font-mono text-[10px] text-slate-500">
-                          Coords: ({Math.round(loc.pos_m.x)}, {Math.round(loc.pos_m.y)},{' '}
-                          {Math.round(loc.pos_m.z)} m)
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 pt-1">
-                          <button
-                            type="button"
-                            onClick={() => handleHighlightOnMap(loc)}
-                            className="inline-flex items-center gap-1.5 rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-300 transition hover:bg-sky-500/20"
-                          >
-                            <Crosshair className="h-3 w-3" />
-                            Highlight on Map
-                          </button>
-                          {loc.factory_id && (
-                            <button
-                              type="button"
-                              onClick={() => handleInspectFactory(loc)}
-                              className="inline-flex items-center gap-1.5 rounded border border-[#2a3b55] bg-[#141f30] px-2.5 py-1 font-mono text-[11px] text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
-                            >
-                              <Factory className="h-3 w-3" />
-                              Inspect Factory
-                            </button>
-                          )}
-                        </div>
+                  <div>
+                    <div className="text-[10px] text-slate-500">Stored</div>
+                    <div className="cad-num text-slate-200">
+                      {formatStored(selectedRow.stored_total, isFluidRow(selectedRow))}
+                    </div>
+                    {selectedRow.sink_rate > 0 && (
+                      <div className="cad-num text-[10px] text-amber-300">
+                        Sink {formatCompactRate(selectedRow.sink_rate)}/m
                       </div>
-                    );
-                  })}
+                    )}
+                  </div>
                 </div>
               )}
-            </div>
-          </aside>
+
+              <div className="min-h-0 flex-1 overflow-y-auto p-4">
+                {locationsLoading ? (
+                  <div className="flex items-center justify-center gap-2 py-12 font-mono text-xs text-slate-400">
+                    <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                    Loading producers, consumers, stations, and trains...
+                  </div>
+                ) : locationsError ? (
+                  <div className="rounded border border-rose-500/40 bg-rose-500/10 p-3 font-mono text-xs text-rose-300">
+                    {locationsError}
+                  </div>
+                ) : !locations || (locations.locations ?? []).length === 0 ? (
+                  <div className="rounded border border-dashed border-[#1e2a3d] p-4 text-center font-mono text-xs text-slate-500">
+                    No world locations reported for this item in the active snapshot.
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                      World Locations ({(locations.locations ?? []).length})
+                    </div>
+                    {(locations.locations ?? []).map((loc, idx) => {
+                      const meta = locationKindMeta(loc.kind);
+                      const Icon = meta.icon;
+                      return (
+                        <div
+                          key={`${loc.kind}-${loc.entity_id}-${idx}`}
+                          className="cad-surface space-y-2 rounded p-3"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="truncate text-xs font-medium text-slate-100">
+                                {loc.label}
+                              </div>
+                              {loc.factory_name && loc.factory_name !== loc.label && (
+                                <div className="truncate font-mono text-[10px] text-slate-400">
+                                  Factory: {loc.factory_name}
+                                </div>
+                              )}
+                            </div>
+                            <span
+                              className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${meta.cls}`}
+                            >
+                              <Icon className="h-2.5 w-2.5" />
+                              {meta.label}
+                            </span>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[11px] text-slate-300">
+                            <span>
+                              Rate:{' '}
+                              <strong className="cad-num text-sky-300">
+                                {formatNumber(loc.rate_per_min, 1)}{' '}
+                                {loc.unit === 'm3' ? 'm3/min' : '/min'}
+                              </strong>
+                            </span>
+                            <span>
+                              Stored:{' '}
+                              <strong className="cad-num text-slate-100">
+                                {formatNumber(loc.stored_units, loc.unit === 'm3' ? 1 : 0)}{' '}
+                                {loc.unit}
+                              </strong>
+                            </span>
+                          </div>
+
+                          <div className="font-mono text-[10px] text-slate-500">
+                            Coords: ({Math.round(loc.pos_m.x)}, {Math.round(loc.pos_m.y)},{' '}
+                            {Math.round(loc.pos_m.z)} m)
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 pt-1">
+                            <button
+                              type="button"
+                              onClick={() => handleHighlightOnMap(loc)}
+                              className="inline-flex items-center gap-1.5 rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 font-mono text-[11px] text-sky-300 transition hover:bg-sky-500/20"
+                            >
+                              <Crosshair className="h-3 w-3" />
+                              Highlight on Map
+                            </button>
+                            {loc.factory_id && (
+                              <button
+                                type="button"
+                                onClick={() => handleInspectFactory(loc)}
+                                className="inline-flex items-center gap-1.5 rounded border border-[#2a3b55] bg-[#141f30] px-2.5 py-1 font-mono text-[11px] text-slate-200 transition hover:border-emerald-500/50 hover:text-emerald-300"
+                              >
+                                <Factory className="h-3 w-3" />
+                                Inspect Factory
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </aside>
+          </>
         )}
       </div>
     </div>

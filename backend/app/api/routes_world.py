@@ -22,6 +22,12 @@ from app.infra.auth import require_api_key
 from app.infra.catalog import set_catalog
 from app.infra.plan_loader import PlanValidationError, load_plan_bytes
 from app.infra.server_api import DedicatedServerAPIError, SaveNameCollisionError
+from app.infra.wiki_icons import (
+    detect_image_mime_from_file,
+    fetch_wiki_icons,
+    list_cached_item_icons,
+    resolve_icon_path,
+)
 from app.parser.domain_extract import (
     extract_rail_signals,
     extract_rail_tracks,
@@ -30,6 +36,7 @@ from app.parser.domain_extract import (
     heading_deg_from_xy,
     local_to_world_unreal,
     quat_rotate_vec,
+    short_class_name,
     unreal_to_map_2d,
 )
 from app.runtime import get_runtime
@@ -40,6 +47,8 @@ from app.schemas import (
     CatalogUploadResponse,
     EventPayload,
     HealthResponse,
+    ItemIconsFetchResponse,
+    ItemIconsStatusResponse,
     MapActiveTrain,
     MapFactoryFootprint,
     MapPowerCircuitSummary,
@@ -64,6 +73,178 @@ from app.schemas import (
 )
 
 router = APIRouter(prefix="/api", tags=["world"])
+
+_POWER_GENERATOR_TOKENS: tuple[str, ...] = (
+    "GeneratorFuel",
+    "GeneratorCoal",
+    "GeneratorNuclear",
+    "GeneratorGeoThermal",
+    "GeneratorBiomass",
+    "GeneratorIntegratedBiomass",
+)
+
+
+def _is_power_generator_class(building_class: str) -> bool:
+    return any(tok in building_class for tok in _POWER_GENERATOR_TOKENS)
+
+
+def _item_icons_dir(rt: object) -> Path:
+    return Path(rt.settings.data_dir) / "item-icons"  # type: ignore[attr-defined]
+
+
+def _resolve_factory_map_icon_fields(
+    summary: object,
+    detail: object | None,
+    catalog: object,
+) -> dict[str, object]:
+    """Resolve primary/secondary output icon metadata and is_power_plant for a map factory."""
+    items_map = getattr(catalog, "items", {}) or {}
+    recipes_map = getattr(catalog, "recipes", {}) or {}
+    classify_tier = getattr(catalog, "classify_item_tier", None)
+
+    def _item_info(item_class: str, fallback_name: str = "", fallback_color: str = "#94a3b8") -> tuple[str, str, str, int, int, bool, str]:
+        meta = items_map.get(item_class) or {}
+        name = str(meta.get("display_name") or fallback_name or item_class)
+        color = str(meta.get("color") or fallback_color or "#94a3b8")
+        pts = int(meta.get("sink_points", 0) or 0)
+        is_fluid = bool(meta.get("is_fluid")) or meta.get("form") in ("RF_LIQUID", "RF_GAS")
+        if callable(classify_tier):
+            tier_info = classify_tier(item_class)
+            tier_key = str(getattr(tier_info, "tier", "basic"))
+            tier_rank = int(getattr(tier_info, "rank", 3))
+        else:
+            tier_key = "basic"
+            tier_rank = 3
+        return item_class, name, color, pts, tier_rank, is_fluid, tier_key
+
+    def _filter_output_pool(
+        entries: list[tuple[str, str, str, int, int, bool, str, float]]
+    ) -> list[tuple[str, str, str, int, int, bool, str, float]]:
+        non_byproduct = [e for e in entries if (not e[5]) and e[6] not in ("raw", "fuel")]
+        if non_byproduct:
+            return non_byproduct
+        non_raw_solid = [e for e in entries if (not e[5]) and e[6] != "raw"]
+        if non_raw_solid:
+            return non_raw_solid
+        solids = [e for e in entries if not e[5]]
+        if solids:
+            return solids
+        return entries
+
+    # Evaluate generator predominance for is_power_plant
+    machines = getattr(detail, "machines", None) or [] if detail is not None else []
+    total_machines = len(machines)
+    gen_count = sum(
+        1 for m in machines if _is_power_generator_class(str(getattr(m, "building_class", "")))
+    )
+
+    raw_outputs = getattr(summary, "outputs", None) or []
+    net_entries: list[tuple[str, str, str, int, int, bool, str, float]] = []
+    for out in raw_outputs:
+        ic = short_class_name(str(getattr(out, "item_class", "")))
+        if not ic:
+            continue
+        max_r = getattr(out, "max_rate_per_min", None)
+        live_r = float(getattr(out, "rate_per_min", 0.0) or 0.0)
+        eff_rate = float(max_r) if (max_r is not None and float(max_r) > 0.0) else live_r
+        info = _item_info(
+            ic,
+            fallback_name=str(getattr(out, "display_name", "") or ""),
+            fallback_color=str(getattr(out, "color", "") or "#94a3b8"),
+        )
+        net_entries.append((*info, eff_rate))
+
+    has_manufactured_net_output = any(
+        (not e[5]) and e[6] not in ("raw", "fuel") for e in net_entries
+    )
+    is_power_plant = False
+    if total_machines > 0 and gen_count > 0:
+        gen_ratio = gen_count / total_machines
+        if gen_ratio >= 0.75 or (not has_manufactured_net_output and gen_ratio > 0.5):
+            is_power_plant = True
+
+    primary_cls: str | None = None
+    primary_name: str | None = None
+    primary_color: str | None = None
+    secondary_cls: str | None = None
+    secondary_name: str | None = None
+    secondary_color: str | None = None
+
+    if net_entries:
+        pool = _filter_output_pool(net_entries)
+        ranked = sorted(
+            pool,
+            key=lambda e: (e[3], e[4], e[7], e[0]),
+            reverse=True,
+        )
+        top1 = ranked[0]
+        primary_cls, primary_name, primary_color = top1[0], top1[1], top1[2]
+
+        if len(ranked) >= 2:
+            top1_pts = top1[3]
+            top1_rate = top1[7]
+            runner_up = max(
+                ranked[1:],
+                key=lambda e: (e[3] * e[7], e[3], e[7], e[0]),
+            )
+            top2_pts = runner_up[3]
+            top2_rate = runner_up[7]
+            is_coprimary = False
+            if top1_pts > 0 and top2_pts > 0:
+                top1_val = top1_pts * top1_rate
+                top2_val = top2_pts * top2_rate
+                if (
+                    top2_pts >= top1_pts * 0.5
+                    and top2_rate >= top1_rate * 0.35
+                    and top2_val >= top1_val * 0.25
+                ):
+                    is_coprimary = True
+            elif top1_pts == 0 and top2_pts == 0 and top2_rate >= top1_rate * 0.35:
+                is_coprimary = True
+
+            if is_coprimary:
+                secondary_cls, secondary_name, secondary_color = (
+                    runner_up[0],
+                    runner_up[1],
+                    runner_up[2],
+                )
+    elif machines:
+        # Fallback to top machine recipe output when net outputs are empty
+        recipe_rates: dict[str, float] = {}
+        for m in machines:
+            rc = getattr(m, "recipe_class", None)
+            if not rc:
+                continue
+            rec = recipes_map.get(short_class_name(str(rc)))
+            if not rec:
+                continue
+            clock_ratio = max(0.01, float(getattr(m, "clock_pct", 100.0) or 100.0) / 100.0)
+            for prod in rec.get("products", []):
+                ic = short_class_name(str(prod.get("item_class", "")))
+                per_min = float(prod.get("per_min", 0.0) or 0.0)
+                if ic and per_min > 0.0:
+                    recipe_rates[ic] = recipe_rates.get(ic, 0.0) + (per_min * clock_ratio)
+
+        if recipe_rates:
+            rec_entries = [(*_item_info(ic), rate) for ic, rate in recipe_rates.items()]
+            pool = _filter_output_pool(rec_entries)
+            ranked = sorted(
+                pool,
+                key=lambda e: (e[3], e[4], e[7], e[0]),
+                reverse=True,
+            )
+            top1 = ranked[0]
+            primary_cls, primary_name, primary_color = top1[0], top1[1], top1[2]
+
+    return {
+        "primary_output_item_class": primary_cls,
+        "primary_output_item_name": primary_name,
+        "primary_output_color": primary_color,
+        "secondary_output_item_class": secondary_cls,
+        "secondary_output_item_name": secondary_name,
+        "secondary_output_color": secondary_color,
+        "is_power_plant": is_power_plant,
+    }
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -409,6 +590,7 @@ async def get_world_map(
             cx = summary.centroid_m.x
             cy = summary.centroid_m.y
             centroid = _track_pt(cx, cy)
+            detail = details_by_id.get(summary.factory_id)
             # Prefer precomputed convex-hull polygon from factories.py when present
             pre_poly = polygons_by_id.get(summary.factory_id)
             if pre_poly:
@@ -419,7 +601,6 @@ async def get_world_map(
                     for p in pre_poly
                 ]
             else:
-                detail = details_by_id.get(summary.factory_id)
                 if detail is not None and getattr(detail, "machines", None):
                     mxs = [m.pos_m.x for m in detail.machines]
                     mys = [m.pos_m.y for m in detail.machines]
@@ -436,6 +617,7 @@ async def get_world_map(
                     Vec2M(x=round(max_x, 2), y=round(max_y, 2)),
                     Vec2M(x=round(min_x, 2), y=round(max_y, 2)),
                 ]
+            icon_fields = _resolve_factory_map_icon_fields(summary, detail, rt.catalog)
             map_factories.append(
                 MapFactoryFootprint(
                     factory_id=summary.factory_id,
@@ -451,6 +633,13 @@ async def get_world_map(
                     in_plan=is_in_plan,
                     power_mw=summary.power_mw,
                     primary_outputs=summary.outputs[:3],
+                    primary_output_item_class=icon_fields["primary_output_item_class"],
+                    primary_output_item_name=icon_fields["primary_output_item_name"],
+                    primary_output_color=icon_fields["primary_output_color"],
+                    secondary_output_item_class=icon_fields["secondary_output_item_class"],
+                    secondary_output_item_name=icon_fields["secondary_output_item_name"],
+                    secondary_output_color=icon_fields["secondary_output_color"],
+                    is_power_plant=bool(icon_fields["is_power_plant"]),
                     alert_count=summary.alert_count,
                     station_count=summary.station_count,
                     attached_station_ids=list(summary.attached_station_ids),
@@ -553,6 +742,7 @@ def _build_app_settings() -> AppSettings:
         resource_lookup_count=len(rt.resource_node_lookup),
         plan_loaded=rt.plan is not None,
         plan_name=rt.plan.plan_name if rt.plan else None,
+        item_icons_count=len(list_cached_item_icons(_item_icons_dir(rt))),
     )
 
 
@@ -696,6 +886,71 @@ async def get_terrain_map_image() -> FileResponse:
         str(rt.terrain_image_path),
         media_type=_detect_image_media_type(rt.terrain_image_path),
         headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/assets/item-icons/{item_class}.png")
+async def get_item_icon_asset(item_class: str) -> FileResponse:
+    rt = get_runtime()
+    icons_dir = _item_icons_dir(rt)
+    try:
+        icon_path = resolve_icon_path(icons_dir, item_class)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if not icon_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Item icon not cached for {item_class!r}.",
+        )
+    mime = detect_image_mime_from_file(icon_path)
+    if mime is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Cached item icon for {item_class!r} is not a valid image.",
+        )
+    return FileResponse(
+        str(icon_path),
+        media_type=mime,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@router.get("/settings/item-icons/status", response_model=ItemIconsStatusResponse)
+async def get_item_icons_status() -> ItemIconsStatusResponse:
+    rt = get_runtime()
+    cached = list_cached_item_icons(_item_icons_dir(rt))
+    return ItemIconsStatusResponse(
+        cached_count=len(cached),
+        total_catalog_items=len(rt.catalog.items),
+        cached_item_classes=cached,
+    )
+
+
+@router.post(
+    "/settings/item-icons/fetch",
+    response_model=ItemIconsFetchResponse,
+    dependencies=[Depends(require_api_key)],
+)
+async def fetch_item_icons_endpoint(
+    force: bool = Query(default=False),
+) -> ItemIconsFetchResponse:
+    rt = get_runtime()
+    icons_dir = _item_icons_dir(rt)
+    summary = await asyncio.to_thread(
+        fetch_wiki_icons,
+        rt.catalog.items,
+        icons_dir,
+        force=force,
+    )
+    return ItemIconsFetchResponse(
+        downloaded=summary.downloaded,
+        skipped=summary.skipped,
+        failed=summary.failed,
+        total_cached=summary.total_cached,
+        cached_item_classes=summary.cached_item_classes,
     )
 
 

@@ -198,6 +198,7 @@ class AppSettings(BaseModel):
     resource_lookup_count: int = 0
     plan_loaded: bool = False
     plan_name: str | None = None
+    item_icons_count: int = 0
 
 
 class AppSettingsUpdate(BaseModel):
@@ -226,6 +227,20 @@ class TerrainMapUploadResponse(BaseModel):
 class ResourceLookupUploadResponse(BaseModel):
     status: Literal["ok"] = "ok"
     entries_loaded: int
+
+
+class ItemIconsStatusResponse(BaseModel):
+    cached_count: int
+    total_catalog_items: int
+    cached_item_classes: list[str] = Field(default_factory=list)
+
+
+class ItemIconsFetchResponse(BaseModel):
+    downloaded: int
+    skipped: int
+    failed: int
+    total_cached: int
+    cached_item_classes: list[str] = Field(default_factory=list)
 
 
 class PlanUploadResponse(BaseModel):
@@ -404,6 +419,13 @@ class MapFactoryFootprint(BaseModel):
     in_plan: bool = False
     power_mw: float = 0.0
     primary_outputs: list[ItemRate] = Field(default_factory=list)
+    primary_output_item_class: str | None = None
+    primary_output_item_name: str | None = None
+    primary_output_color: str | None = None
+    secondary_output_item_class: str | None = None
+    secondary_output_item_name: str | None = None
+    secondary_output_color: str | None = None
+    is_power_plant: bool = False
     alert_count: int = 0
     station_count: int = 0
     attached_station_ids: list[str] = Field(default_factory=list)

@@ -1184,7 +1184,10 @@ export function Factory3DModal() {
           <FactoryFlow2D factoryId={factoryId} factoryDetail={activeDetail} />
         ) : (
           <>
-            <div className="relative min-w-0 flex-1">
+            <div
+              className="relative min-w-0 flex-1 touch-none"
+              style={{ touchAction: 'none' }}
+            >
               {loading && (
                 <div className="cad-grid-bg flex h-full w-full flex-col items-center justify-center gap-3">
                   <RefreshCw className="h-6 w-6 animate-spin text-amber-400" />

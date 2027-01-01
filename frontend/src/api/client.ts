@@ -35,6 +35,9 @@ export interface FactoryStationFields {
   attached_station_ids?: string[];
 }
 
+export type ItemIconsStatusResponse = Schemas['ItemIconsStatusResponse'];
+export type ItemIconsFetchResponse = Schemas['ItemIconsFetchResponse'];
+
 export interface PlanScopeFactoryFields {
   in_plan?: boolean;
 }
@@ -416,6 +419,15 @@ export const api = {
     requestJson<PlanUploadResponse>('/api/settings/plan-file', {
       method: 'POST',
       formData: makeFileFormData(file),
+      signal,
+    }),
+
+  getItemIconsStatus: (signal?: AbortSignal) =>
+    requestJson<ItemIconsStatusResponse>('/api/settings/item-icons/status', { signal }),
+
+  fetchItemIcons: (signal?: AbortSignal) =>
+    requestJson<ItemIconsFetchResponse>('/api/settings/item-icons/fetch', {
+      method: 'POST',
       signal,
     }),
 

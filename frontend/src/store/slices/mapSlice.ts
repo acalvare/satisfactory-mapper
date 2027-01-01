@@ -32,6 +32,8 @@ export interface MapAlertCounts {
 
 export type ViewScope = 'all' | 'active' | 'plan_only';
 
+export type FactoryLabelMode = 'icons' | 'icons_names';
+
 export interface MapSlice {
   activeView: ViewId;
   viewScope: ViewScope;
@@ -39,6 +41,7 @@ export interface MapSlice {
   planOnly: boolean;
   inPlanFactoryCount: number;
   showRawStationNames: boolean;
+  factoryLabelMode: FactoryLabelMode;
   selectedFactoryId: string | null;
   selectedTrainId: string | null;
   selectedStationId: string | null;
@@ -58,6 +61,7 @@ export interface MapSlice {
   setInPlanFactoryCount: (count: number) => void;
   setShowRawStationNames: (show: boolean) => void;
   toggleShowRawStationNames: () => void;
+  setFactoryLabelMode: (mode: FactoryLabelMode) => void;
   setSelectedFactoryId: (id: string | null) => void;
   setSelectedTrainId: (id: string | null) => void;
   setSelectedStationId: (id: string | null) => void;
@@ -80,6 +84,27 @@ let focusNonceCounter = 0;
 
 const SHOW_RAW_STATION_NAMES_KEY = 'satisfactory_mapper_show_raw_station_names';
 const VIEW_SCOPE_KEY = 'satisfactory_mapper_view_scope';
+const FACTORY_LABEL_MODE_KEY = 'satisfactory_mapper_factory_label_mode';
+
+function loadFactoryLabelMode(): FactoryLabelMode {
+  try {
+    const raw = window.localStorage.getItem(FACTORY_LABEL_MODE_KEY);
+    if (raw === 'icons' || raw === 'icons_names') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage errors in private mode
+  }
+  return 'icons';
+}
+
+function saveFactoryLabelMode(mode: FactoryLabelMode): void {
+  try {
+    window.localStorage.setItem(FACTORY_LABEL_MODE_KEY, mode);
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
 
 function loadViewScope(): ViewScope {
   try {
@@ -126,6 +151,7 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
   planOnly: initialViewScope === 'plan_only',
   inPlanFactoryCount: 0,
   showRawStationNames: loadShowRawStationNames(),
+  factoryLabelMode: loadFactoryLabelMode(),
   selectedFactoryId: null,
   selectedTrainId: null,
   selectedStationId: null,
@@ -134,10 +160,10 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
   layers: {
     terrain: true,
     railTracks: true,
-    railSignals: true,
+    railSignals: false,
     trafficHeatmap: false,
-    trains: true,
-    stations: true,
+    trains: false,
+    stations: false,
     factories: true,
     powerCircuits: false,
     resourceNodes: false,
@@ -182,6 +208,10 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
       saveShowRawStationNames(next);
       return { showRawStationNames: next };
     }),
+  setFactoryLabelMode: (factoryLabelMode) => {
+    saveFactoryLabelMode(factoryLabelMode);
+    set({ factoryLabelMode });
+  },
   setSelectedFactoryId: (selectedFactoryId) =>
     set((state) => ({
       selectedFactoryId,

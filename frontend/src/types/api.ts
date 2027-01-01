@@ -259,6 +259,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/plan/schema": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Plan Schema */
+        get: operations["get_plan_schema_api_plan_schema_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/plan/compare": {
         parameters: {
             query?: never;
@@ -653,6 +670,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/assets/item-icons/{item_class}.png": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Item Icon Asset */
+        get: operations["get_item_icon_asset_api_assets_item_icons__item_class__png_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/item-icons/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Item Icons Status */
+        get: operations["get_item_icons_status_api_settings_item_icons_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/item-icons/fetch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Fetch Item Icons Endpoint */
+        post: operations["fetch_item_icons_endpoint_api_settings_item_icons_fetch_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/settings/resource-lookup": {
         parameters: {
             query?: never;
@@ -906,6 +974,11 @@ export interface components {
             plan_loaded: boolean;
             /** Plan Name */
             plan_name?: string | null;
+            /**
+             * Item Icons Count
+             * @default 0
+             */
+            item_icons_count: number;
         };
         /** AppSettingsUpdate */
         AppSettingsUpdate: {
@@ -2030,6 +2103,28 @@ export interface components {
              */
             stored_delta: number;
         };
+        /** ItemIconsFetchResponse */
+        ItemIconsFetchResponse: {
+            /** Downloaded */
+            downloaded: number;
+            /** Skipped */
+            skipped: number;
+            /** Failed */
+            failed: number;
+            /** Total Cached */
+            total_cached: number;
+            /** Cached Item Classes */
+            cached_item_classes?: string[];
+        };
+        /** ItemIconsStatusResponse */
+        ItemIconsStatusResponse: {
+            /** Cached Count */
+            cached_count: number;
+            /** Total Catalog Items */
+            total_catalog_items: number;
+            /** Cached Item Classes */
+            cached_item_classes?: string[];
+        };
         /** ItemLocationEntry */
         ItemLocationEntry: {
             /**
@@ -2420,6 +2515,23 @@ export interface components {
             power_mw: number;
             /** Primary Outputs */
             primary_outputs?: components["schemas"]["ItemRate"][];
+            /** Primary Output Item Class */
+            primary_output_item_class?: string | null;
+            /** Primary Output Item Name */
+            primary_output_item_name?: string | null;
+            /** Primary Output Color */
+            primary_output_color?: string | null;
+            /** Secondary Output Item Class */
+            secondary_output_item_class?: string | null;
+            /** Secondary Output Item Name */
+            secondary_output_item_name?: string | null;
+            /** Secondary Output Color */
+            secondary_output_color?: string | null;
+            /**
+             * Is Power Plant
+             * @default false
+             */
+            is_power_plant: boolean;
             /**
              * Alert Count
              * @default 0
@@ -5054,6 +5166,28 @@ export interface operations {
             };
         };
     };
+    get_plan_schema_api_plan_schema_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     get_plan_compare_api_plan_compare_get: {
         parameters: {
             query?: never;
@@ -5838,6 +5972,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    get_item_icon_asset_api_assets_item_icons__item_class__png_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                item_class: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_item_icons_status_api_settings_item_icons_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ItemIconsStatusResponse"];
+                };
+            };
+        };
+    };
+    fetch_item_icons_endpoint_api_settings_item_icons_fetch_post: {
+        parameters: {
+            query?: {
+                force?: boolean;
+            };
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ItemIconsFetchResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
