@@ -10,8 +10,6 @@ import {
 import {
   Activity,
   Bell,
-  ChevronLeft,
-  ChevronRight,
   ClipboardCheck,
   Database,
   Factory,
@@ -22,6 +20,8 @@ import {
   MapPin,
   Menu,
   Package,
+  PanelLeftClose,
+  PanelLeftOpen,
   Radio,
   RefreshCw,
   Scale,
@@ -69,6 +69,30 @@ const GROUP_ORDER: ReadonlyArray<ViewGroup> = [
   'observability',
   'system',
 ];
+
+const SIDEBAR_COLLAPSED_KEY = 'satmapper_sidebar_collapsed';
+
+function loadInitialSidebarCollapsed(): boolean {
+  try {
+    const raw = window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+  } catch {
+    // Ignore storage errors in private mode
+  }
+  if (typeof window !== 'undefined') {
+    return window.innerWidth < 1280;
+  }
+  return false;
+}
+
+function saveSidebarCollapsed(collapsed: boolean): void {
+  try {
+    window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
 
 function getViewIcon(view: ViewDefinition): ComponentType<{ className?: string }> {
   const key = view.icon ?? view.id;
@@ -138,8 +162,32 @@ export function Layout({ children }: { children: ReactNode }) {
   const setSelectedStationId = useAppStore((s) => s.setSelectedStationId);
   const setBalanceSearchQuery = useAppStore((s) => s.setBalanceSearchQuery);
 
-  const [railCollapsed, setRailCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadInitialSidebarCollapsed);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const toggleSidebarCollapsed = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      saveSidebarCollapsed(next);
+      return next;
+    });
+  }, []);
+
+  // Auto-adapt sidebar default across tablet/desktop breakpoints until the user saves a preference
+  useEffect(() => {
+    const onResize = () => {
+      try {
+        if (window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) !== null) return;
+      } catch {
+        // Ignore storage errors in private mode
+      }
+      if (window.innerWidth >= 768) {
+        setSidebarCollapsed(window.innerWidth < 1280);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]);
   const [rescanning, setRescanning] = useState(false);
   const [apiKeyRequired, setApiKeyRequired] = useState(false);
@@ -940,20 +988,22 @@ export function Layout({ children }: { children: ReactNode }) {
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {/* Desktop Permanent Docked Navigation Rail (md+) */}
         <aside
-          className={`hidden shrink-0 flex-col border-r border-[#1e2a3d] bg-[#0b1019] transition-[width] duration-150 md:flex ${
-            railCollapsed ? 'w-14' : 'w-52'
+          className={`hidden shrink-0 flex-col overflow-hidden border-r border-[#1e2a3d] bg-[#0b1019] transition-[width] duration-200 ease-out md:flex ${
+            sidebarCollapsed ? 'w-14' : 'w-52'
           }`}
         >
-          <nav className="flex-1 space-y-4 overflow-y-auto px-2 py-3">
-            {GROUP_ORDER.map((group) => {
+          <nav className="flex-1 space-y-3 overflow-y-auto px-2 py-3">
+            {GROUP_ORDER.map((group, groupIdx) => {
               const items = viewsByGroup.get(group) ?? [];
               if (items.length === 0) return null;
               return (
                 <div key={group} className="space-y-1">
-                  {!railCollapsed && (
+                  {!sidebarCollapsed ? (
                     <div className="px-2 font-mono text-[9px] font-semibold uppercase tracking-widest text-slate-500">
                       {GROUP_LABELS[group]}
                     </div>
+                  ) : (
+                    groupIdx > 0 && <div className="mx-1.5 my-1.5 border-t border-[#1e2a3d]/70" />
                   )}
                   {items.map((view) => {
                     const Icon = getViewIcon(view);
@@ -964,14 +1014,17 @@ export function Layout({ children }: { children: ReactNode }) {
                         type="button"
                         onClick={() => setActiveView(view.id as ViewId)}
                         title={view.label}
-                        className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-xs transition ${
+                        aria-label={view.label}
+                        className={`flex w-full items-center rounded-md py-2 text-xs transition ${
+                          sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                        } ${
                           isActive
                             ? 'border border-amber-500/40 bg-amber-500/15 font-medium text-amber-200'
                             : 'border border-transparent text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
                         }`}
                       >
                         <Icon className="h-4 w-4 shrink-0" />
-                        {!railCollapsed && <span className="truncate">{view.label}</span>}
+                        {!sidebarCollapsed && <span className="truncate">{view.label}</span>}
                       </button>
                     );
                   })}
@@ -980,13 +1033,20 @@ export function Layout({ children }: { children: ReactNode }) {
             })}
           </nav>
 
-          {/* Dedicated Alert Center Trigger with Live Critical / Warning Badge */}
+          {/* Dedicated Alert Center Trigger + Sidebar Collapse/Expand Toggle */}
           <div className="space-y-1.5 border-t border-[#1e2a3d] p-2">
             <button
               type="button"
               onClick={() => setAlertDrawerOpen(!alertDrawerOpen)}
-              title="Open Alert Center"
-              className={`flex w-full items-center justify-between rounded-md border px-2.5 py-2 text-xs transition ${
+              title={
+                alertCounts.critical > 0 || alertCounts.warning > 0
+                  ? `Open Alert Center (${alertCounts.critical} critical, ${alertCounts.warning} warning)`
+                  : 'Open Alert Center'
+              }
+              aria-label="Open Alert Center"
+              className={`flex w-full items-center rounded-md border py-2 text-xs transition ${
+                sidebarCollapsed ? 'justify-center px-0' : 'justify-between px-2.5'
+              } ${
                 alertDrawerOpen
                   ? 'border-rose-500/50 bg-rose-500/15 text-rose-200'
                   : alertCounts.critical > 0
@@ -996,11 +1056,22 @@ export function Layout({ children }: { children: ReactNode }) {
                       : 'border-transparent text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
               }`}
             >
-              <span className="flex items-center gap-2.5">
+              <span
+                className={`relative flex items-center ${
+                  sidebarCollapsed ? 'justify-center' : 'gap-2.5'
+                }`}
+              >
                 <Bell className="h-4 w-4 shrink-0" />
-                {!railCollapsed && <span>Alerts</span>}
+                {sidebarCollapsed && (alertCounts.critical > 0 || alertCounts.warning > 0) && (
+                  <span
+                    className={`absolute -right-1 -top-1 h-2 w-2 rounded-full border border-[#0b1019] ${
+                      alertCounts.critical > 0 ? 'bg-rose-500' : 'bg-amber-400'
+                    }`}
+                  />
+                )}
+                {!sidebarCollapsed && <span>Alerts</span>}
               </span>
-              {!railCollapsed && (
+              {!sidebarCollapsed && (
                 <span className="flex items-center gap-1 font-mono text-[10px]">
                   {alertCounts.critical > 0 && (
                     <span className="cad-num rounded bg-rose-500 px-1.5 py-0.5 font-semibold text-white">
@@ -1021,14 +1092,21 @@ export function Layout({ children }: { children: ReactNode }) {
 
             <button
               type="button"
-              onClick={() => setRailCollapsed((c) => !c)}
-              className="flex w-full items-center justify-center rounded-md py-1.5 text-slate-500 hover:bg-slate-800/60 hover:text-slate-200"
-              title={railCollapsed ? 'Expand navigation rail' : 'Collapse navigation rail'}
+              onClick={toggleSidebarCollapsed}
+              className={`flex w-full items-center rounded-md border border-transparent py-1.5 text-xs text-slate-400 transition hover:border-[#243349] hover:bg-slate-800/60 hover:text-slate-100 ${
+                sidebarCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+              }`}
+              title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+              aria-expanded={!sidebarCollapsed}
             >
-              {railCollapsed ? (
-                <ChevronRight className="h-4 w-4" />
+              {sidebarCollapsed ? (
+                <PanelLeftOpen className="h-4 w-4 shrink-0" />
               ) : (
-                <ChevronLeft className="h-4 w-4" />
+                <>
+                  <PanelLeftClose className="h-4 w-4 shrink-0" />
+                  <span className="truncate font-mono text-[11px]">Collapse</span>
+                </>
               )}
             </button>
           </div>

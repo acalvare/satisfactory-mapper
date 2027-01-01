@@ -43,6 +43,7 @@ export interface MapSlice {
   inPlanFactoryCount: number;
   showRawStationNames: boolean;
   factoryLabelMode: FactoryLabelMode;
+  factoryDrawerWidth: number;
   selectedFactoryId: string | null;
   selectedTrainId: string | null;
   selectedStationId: string | null;
@@ -63,6 +64,7 @@ export interface MapSlice {
   setShowRawStationNames: (show: boolean) => void;
   toggleShowRawStationNames: () => void;
   setFactoryLabelMode: (mode: FactoryLabelMode) => void;
+  setFactoryDrawerWidth: (width: number) => void;
   setSelectedFactoryId: (id: string | null) => void;
   setSelectedTrainId: (id: string | null) => void;
   setSelectedStationId: (id: string | null) => void;
@@ -83,9 +85,45 @@ export interface MapSlice {
 
 let focusNonceCounter = 0;
 
+export const FACTORY_DRAWER_MIN_WIDTH = 280;
+export const FACTORY_DRAWER_MAX_WIDTH = 560;
+export const FACTORY_DRAWER_DEFAULT_WIDTH = 380;
+
 const SHOW_RAW_STATION_NAMES_KEY = 'satisfactory_mapper_show_raw_station_names';
 const VIEW_SCOPE_KEY = 'satisfactory_mapper_view_scope';
 const FACTORY_LABEL_MODE_KEY = 'satisfactory_mapper_factory_label_mode';
+const FACTORY_DRAWER_WIDTH_KEY = 'satmapper_drawer_width';
+
+function clampFactoryDrawerWidth(width: number): number {
+  if (!Number.isFinite(width)) return FACTORY_DRAWER_DEFAULT_WIDTH;
+  return Math.max(
+    FACTORY_DRAWER_MIN_WIDTH,
+    Math.min(FACTORY_DRAWER_MAX_WIDTH, Math.round(width)),
+  );
+}
+
+function loadFactoryDrawerWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(FACTORY_DRAWER_WIDTH_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        return clampFactoryDrawerWidth(parsed);
+      }
+    }
+  } catch {
+    // Ignore storage errors in private mode
+  }
+  return FACTORY_DRAWER_DEFAULT_WIDTH;
+}
+
+function saveFactoryDrawerWidth(width: number): void {
+  try {
+    window.localStorage.setItem(FACTORY_DRAWER_WIDTH_KEY, String(width));
+  } catch {
+    // Ignore storage errors in private mode
+  }
+}
 
 function loadFactoryLabelMode(): FactoryLabelMode {
   try {
@@ -153,6 +191,7 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
   inPlanFactoryCount: 0,
   showRawStationNames: loadShowRawStationNames(),
   factoryLabelMode: loadFactoryLabelMode(),
+  factoryDrawerWidth: loadFactoryDrawerWidth(),
   selectedFactoryId: null,
   selectedTrainId: null,
   selectedStationId: null,
@@ -213,6 +252,11 @@ export const createMapSlice: StateCreator<MapSlice, [], [], MapSlice> = (set) =>
   setFactoryLabelMode: (factoryLabelMode) => {
     saveFactoryLabelMode(factoryLabelMode);
     set({ factoryLabelMode });
+  },
+  setFactoryDrawerWidth: (width) => {
+    const clamped = clampFactoryDrawerWidth(width);
+    saveFactoryDrawerWidth(clamped);
+    set({ factoryDrawerWidth: clamped });
   },
   setSelectedFactoryId: (selectedFactoryId) =>
     set((state) => ({

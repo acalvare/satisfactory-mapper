@@ -579,6 +579,7 @@ export function MapCanvas() {
   const setTerrainOpacity = useAppStore((s) => s.setTerrainOpacity);
   const selectedFactoryId = useAppStore((s) => s.selectedFactoryId);
   const setSelectedFactoryId = useAppStore((s) => s.setSelectedFactoryId);
+  const factoryDrawerWidth = useAppStore((s) => s.factoryDrawerWidth);
   const selectedTrainId = useAppStore((s) => s.selectedTrainId);
   const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
   const selectedStationId = useAppStore((s) => s.selectedStationId);
@@ -647,7 +648,11 @@ export function MapCanvas() {
     const el = tooltipRef.current;
     if (!hovered || !el) return;
     const { width: viewW, height: viewH } = sizeRef.current;
-    const drawerInset = selectedFactoryId && viewW > 520 ? 434 : 0;
+    const clampedDrawerW = Math.min(
+      factoryDrawerWidth,
+      Math.max(280, typeof window !== 'undefined' ? window.innerWidth - 80 : factoryDrawerWidth),
+    );
+    const drawerInset = selectedFactoryId && viewW > 520 ? clampedDrawerW + 6 : 0;
     const effectiveViewW = Math.max(280, viewW - drawerInset);
     const w = el.offsetWidth || 284;
     const h = el.offsetHeight || 200;
@@ -661,7 +666,7 @@ export function MapCanvas() {
     );
     el.style.left = `${pos.left}px`;
     el.style.top = `${pos.top}px`;
-  }, [hovered, selectedFactoryId]);
+  }, [hovered, selectedFactoryId, factoryDrawerWidth]);
   const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number } | null>(null);
   const [hudZoom, setHudZoom] = useState(0.14);
   const [selectedTrainStationIds, setSelectedTrainStationIds] = useState<Set<string>>(
@@ -1433,7 +1438,7 @@ export function MapCanvas() {
     ],
   );
 
-  // ResizeObserver for crisp HiDPI canvas sizing
+  // ResizeObserver tracks container dimensions cleanly across sidebar collapse/expand transitions
   useEffect(() => {
     const container = containerRef.current;
     const canvas = canvasRef.current;
@@ -1441,12 +1446,14 @@ export function MapCanvas() {
 
     const updateSize = () => {
       const rect = container.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      sizeRef.current = { width: Math.max(rect.width, 1), height: Math.max(rect.height, 1) };
-      canvas.width = Math.floor(rect.width * dpr);
-      canvas.height = Math.floor(rect.height * dpr);
-      canvas.style.width = `${rect.width}px`;
-      canvas.style.height = `${rect.height}px`;
+      const cssW = Math.max(rect.width, 1);
+      const cssH = Math.max(rect.height, 1);
+      sizeRef.current = { width: cssW, height: cssH };
+      if (canvas.width === 0 || canvas.height === 0) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        canvas.width = Math.max(1, Math.round(cssW * dpr));
+        canvas.height = Math.max(1, Math.round(cssH * dpr));
+      }
     };
 
     updateSize();
@@ -1468,6 +1475,22 @@ export function MapCanvas() {
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
 
+      // Sync backing buffer right before painting so CSS width transitions never stretch or flicker
+      const container = containerRef.current;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        const cssW = Math.max(rect.width, 1);
+        const cssH = Math.max(rect.height, 1);
+        sizeRef.current = { width: cssW, height: cssH };
+        const targetW = Math.max(1, Math.round(cssW * dpr));
+        const targetH = Math.max(1, Math.round(cssH * dpr));
+        if (canvas.width !== targetW || canvas.height !== targetH) {
+          canvas.width = targetW;
+          canvas.height = targetH;
+        }
+      }
+
       // Advance camera animation if active
       const anim = animRef.current;
       if (anim) {
@@ -1485,12 +1508,13 @@ export function MapCanvas() {
         }
       }
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const { width, height } = sizeRef.current;
+      const scaleX = canvas.width / Math.max(width, 1);
+      const scaleY = canvas.height / Math.max(height, 1);
       const cam = cameraRef.current;
 
       ctx.save();
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
 
       // Deep dark CAD background
       ctx.fillStyle = '#070b11';
@@ -3581,8 +3605,12 @@ export function MapCanvas() {
           const hasStations = Boolean(arc.sourceStationName || arc.targetStationName);
           estHeight = 128 + (hasStations ? 20 : 0) + Math.min(8, arc.items.length) * 20;
         }
+        const clampedDrawerW = Math.min(
+          factoryDrawerWidth,
+          Math.max(280, typeof window !== 'undefined' ? window.innerWidth - 80 : factoryDrawerWidth),
+        );
         const drawerInset =
-          selectedFactoryId && sizeRef.current.width > 520 ? 434 : 0;
+          selectedFactoryId && sizeRef.current.width > 520 ? clampedDrawerW + 6 : 0;
         const effectiveViewW = Math.max(280, sizeRef.current.width - drawerInset);
         const initialPos = clampTooltipPosition(
           hovered.clientX,

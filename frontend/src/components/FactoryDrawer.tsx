@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -39,6 +39,11 @@ import {
   type StationDetail,
 } from '../api/client';
 import { useAppStore } from '../store';
+import {
+  FACTORY_DRAWER_DEFAULT_WIDTH,
+  FACTORY_DRAWER_MAX_WIDTH,
+  FACTORY_DRAWER_MIN_WIDTH,
+} from '../store/slices/mapSlice';
 import { getViewById } from '../views/registry';
 import { Sparkline, type SparklineMarker } from './Sparkline';
 import {
@@ -378,19 +383,24 @@ function FlowList({
           {items.map((item) => (
             <div
               key={`${title}-${item.item_class}`}
-              className="cad-surface flex items-center justify-between gap-2 rounded px-2.5 py-1.5"
+              className="cad-surface flex min-w-0 items-center justify-between gap-2 rounded px-2.5 py-1.5"
             >
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
                 <span
                   className="h-2.5 w-2.5 shrink-0 rounded-sm"
                   style={{ backgroundColor: item.color }}
                 />
-                <span className="truncate text-xs text-slate-200">{item.display_name}</span>
+                <span
+                  className="truncate text-xs text-slate-200"
+                  title={item.display_name}
+                >
+                  {item.display_name}
+                </span>
                 {item.inferred && (
                   <QuietEstimateHint title="Estimated from machine recipes and clock speeds" />
                 )}
               </div>
-              <div className="cad-num shrink-0 text-[11px]">
+              <div className="cad-num shrink-0 whitespace-nowrap text-[11px]">
                 <span className={tone === 'output' ? 'text-emerald-300' : 'text-sky-300'}>
                   {formatRate(item.rate_per_min, item.unit)}
                 </span>
@@ -420,13 +430,15 @@ function MachineRow({ machine }: { machine: MachineDetail }) {
   return (
     <div className="cad-surface space-y-1.5 rounded p-2.5 text-xs">
       <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <div className="truncate font-medium text-slate-200">{machine.building_name}</div>
           <div className="truncate font-mono text-[10px] text-slate-400">
             {machine.recipe_name ?? 'No recipe selected'}
           </div>
         </div>
-        <HealthBadge status={machine.health_status} compact />
+        <div className="shrink-0">
+          <HealthBadge status={machine.health_status} compact />
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-slate-400">
@@ -479,6 +491,24 @@ export function FactoryDrawer() {
   const focusMapOn = useAppStore((s) => s.focusMapOn);
   const dataVersion = useAppStore((s) => s.dataVersion);
   const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
+  const factoryDrawerWidth = useAppStore((s) => s.factoryDrawerWidth);
+  const setFactoryDrawerWidth = useAppStore((s) => s.setFactoryDrawerWidth);
+
+  const [viewportW, setViewportW] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1280,
+  );
+  const [isResizing, setIsResizing] = useState(false);
+  const resizeDragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+
+  useEffect(() => {
+    const onResize = () => setViewportW(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const [detail, setDetail] = useState<FactoryDetail | null>(null);
   const [factoryHistory, setFactoryHistory] = useState<FactoryHistoryResponse | null>(null);
@@ -899,15 +929,105 @@ export function FactoryDrawer() {
     Boolean(factoryHistory?.last_edit_event) ||
     (factoryHistory?.recent_fixes ?? []).length > 0;
 
+  const isPhone = viewportW < 640;
+  const clampedDrawerWidth = Math.min(
+    factoryDrawerWidth,
+    Math.max(FACTORY_DRAWER_MIN_WIDTH, viewportW - 80),
+  );
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    resizeDragRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startWidth: clampedDrawerWidth,
+    };
+    setIsResizing(true);
+  };
+
+  const handleResizePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    const maxAllowed = Math.min(
+      FACTORY_DRAWER_MAX_WIDTH,
+      Math.max(FACTORY_DRAWER_MIN_WIDTH, window.innerWidth - 80),
+    );
+    const rawWidth = drag.startWidth + (drag.startX - e.clientX);
+    const nextWidth = Math.max(
+      FACTORY_DRAWER_MIN_WIDTH,
+      Math.min(maxAllowed, Math.round(rawWidth)),
+    );
+    setFactoryDrawerWidth(nextWidth);
+  };
+
+  const finishResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = resizeDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // Ignore if capture was already released
+      }
+    }
+    resizeDragRef.current = null;
+    setIsResizing(false);
+  };
+
+  const handleResizeDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setFactoryDrawerWidth(FACTORY_DRAWER_DEFAULT_WIDTH);
+  };
+
   return (
     <aside
-      className="cad-panel absolute bottom-0 right-0 top-0 z-30 flex w-full max-w-[430px] flex-col border-l border-[#1e2a3d] shadow-2xl"
+      className={`cad-panel absolute bottom-0 right-0 top-0 z-30 flex w-full flex-col border-l border-[#1e2a3d] shadow-2xl ${
+        isResizing ? 'select-none' : ''
+      }`}
+      style={isPhone ? undefined : { width: `${clampedDrawerWidth}px` }}
       aria-label="Factory Inspector Drawer"
     >
+      {/* Left-edge vertical resize handle (desktop / tablet >= 640px) */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize factory drawer"
+        aria-valuemin={FACTORY_DRAWER_MIN_WIDTH}
+        aria-valuemax={FACTORY_DRAWER_MAX_WIDTH}
+        aria-valuenow={clampedDrawerWidth}
+        title="Drag to resize drawer (double-click to reset)"
+        onPointerDown={handleResizePointerDown}
+        onPointerMove={handleResizePointerMove}
+        onPointerUp={finishResize}
+        onPointerCancel={finishResize}
+        onLostPointerCapture={finishResize}
+        onDoubleClick={handleResizeDoubleClick}
+        className={`group absolute bottom-0 left-0 top-0 z-40 -ml-1 hidden w-2.5 cursor-col-resize touch-none select-none items-center justify-center transition-colors sm:flex ${
+          isResizing ? 'bg-cyan-400/25' : 'hover:bg-cyan-400/15'
+        }`}
+      >
+        <span
+          className={`pointer-events-none absolute bottom-0 left-1 top-0 w-px transition-colors ${
+            isResizing ? 'bg-cyan-400/90' : 'bg-transparent group-hover:bg-cyan-400/60'
+          }`}
+        />
+        <span
+          className={`pointer-events-none relative h-10 w-1 rounded-full transition-colors ${
+            isResizing
+              ? 'bg-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.75)]'
+              : 'bg-slate-600/80 group-hover:bg-cyan-300'
+          }`}
+        />
+      </div>
+
       {/* Header */}
-      <div className="border-b border-[#1e2a3d] bg-[#0b1019] px-4 py-3">
+      <div className="border-b border-[#1e2a3d] bg-[#0b1019] px-3.5 py-3">
         <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-1.5">
               <h2
                 className="truncate text-sm font-semibold text-slate-100"
@@ -972,7 +1092,7 @@ export function FactoryDrawer() {
           <button
             type="button"
             onClick={() => setSelectedFactoryId(null)}
-            className="rounded border border-[#1e2a3d] p-1 text-slate-400 hover:border-slate-600 hover:text-slate-100"
+            className="shrink-0 rounded border border-[#1e2a3d] p-1 text-slate-400 hover:border-slate-600 hover:text-slate-100"
             aria-label="Close factory inspector"
           >
             <X className="h-4 w-4" />
@@ -980,29 +1100,29 @@ export function FactoryDrawer() {
         </div>
 
         {/* Prominent Inspect 3D Layout CTA */}
-        <div className="mt-3 flex gap-2">
+        <div className="mt-3 flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => openFactory3D(selectedFactoryId, '3d')}
-            className="flex flex-1 items-center justify-center gap-2 rounded-md border border-amber-400/50 bg-amber-500/20 px-3 py-2 font-mono text-xs font-semibold text-amber-200 shadow-sm transition hover:bg-amber-500/30"
+            className="flex min-w-[140px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-amber-400/50 bg-amber-500/20 px-2.5 py-2 font-mono text-xs font-semibold text-amber-200 shadow-sm transition hover:bg-amber-500/30"
           >
-            <Box className="h-4 w-4" />
-            Inspect 3D Layout
+            <Box className="h-4 w-4 shrink-0" />
+            <span className="truncate">Inspect 3D Layout</span>
           </button>
           <button
             type="button"
             onClick={() => openFactory3D(selectedFactoryId, 'flow2d')}
-            className="flex items-center justify-center gap-1.5 rounded-md border border-[#2c3e59] bg-[#131d2d] px-3 py-2 font-mono text-xs text-slate-200 transition hover:border-slate-500 hover:text-white"
+            className="flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-[#2c3e59] bg-[#131d2d] px-2.5 py-2 font-mono text-xs text-slate-200 transition hover:border-slate-500 hover:text-white"
             title="Open 2D Logical Flow DAG"
           >
-            <GitBranch className="h-3.5 w-3.5" />
+            <GitBranch className="h-3.5 w-3.5 shrink-0" />
             2D Flow
           </button>
         </div>
       </div>
 
       {/* Body */}
-      <div className="flex-1 space-y-4 overflow-y-auto p-4">
+      <div className="flex-1 space-y-4 overflow-x-hidden overflow-y-auto p-3.5">
         {loading && !activeDetail && (
           <div className="flex items-center gap-2 py-8 font-mono text-xs text-slate-400">
             <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-400" />
@@ -1034,12 +1154,15 @@ export function FactoryDrawer() {
                 </span>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
-                <div className="cad-surface rounded p-2.5">
-                  <div className="font-mono text-[10px] uppercase text-slate-400">Efficiency</div>
+              <div className="grid grid-cols-3 gap-1.5">
+                <div className="cad-surface min-w-0 rounded p-2">
+                  <div className="truncate font-mono text-[9.5px] uppercase text-slate-400">
+                    Efficiency
+                  </div>
                   <div
-                    className="cad-num mt-0.5 text-sm font-semibold"
+                    className="cad-num mt-0.5 truncate text-[13px] font-semibold"
                     style={{ color: effBandStyle?.hex ?? '#10b981' }}
+                    title={`${formatNumber(detail.avg_efficiency, 1)}%`}
                   >
                     {formatNumber(detail.avg_efficiency, 1)}%
                   </div>
@@ -1053,16 +1176,23 @@ export function FactoryDrawer() {
                     />
                   </div>
                 </div>
-                <div className="cad-surface rounded p-2.5">
-                  <div className="font-mono text-[10px] uppercase text-slate-400">Power Draw</div>
-                  <div className="cad-num mt-0.5 text-sm font-semibold text-sky-300">
+                <div className="cad-surface min-w-0 rounded p-2">
+                  <div className="truncate font-mono text-[9.5px] uppercase text-slate-400">
+                    Power Draw
+                  </div>
+                  <div
+                    className="cad-num mt-0.5 truncate text-[13px] font-semibold text-sky-300"
+                    title={formatMw(detail.power_mw)}
+                  >
                     {formatMw(detail.power_mw)}
                   </div>
                 </div>
-                <div className="cad-surface rounded p-2.5">
-                  <div className="font-mono text-[10px] uppercase text-slate-400">Alerts</div>
+                <div className="cad-surface min-w-0 rounded p-2">
+                  <div className="truncate font-mono text-[9.5px] uppercase text-slate-400">
+                    Alerts
+                  </div>
                   <div
-                    className={`cad-num mt-0.5 text-sm font-semibold ${
+                    className={`cad-num mt-0.5 truncate text-[13px] font-semibold ${
                       detail.alert_count > 0 ? 'text-amber-300' : 'text-slate-300'
                     }`}
                   >
@@ -1076,11 +1206,11 @@ export function FactoryDrawer() {
             {fixOverlays.length > 0 && (
               <div className="space-y-2 rounded-md border border-indigo-400/35 bg-[#0c1222] p-3">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
-                    <Sparkles className="h-3.5 w-3.5 text-indigo-300" />
-                    Diagnostic Fix Overlays
+                  <div className="flex min-w-0 items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+                    <Sparkles className="h-3.5 w-3.5 shrink-0 text-indigo-300" />
+                    <span className="truncate">Diagnostic Fix Overlays</span>
                   </div>
-                  <span className="cad-num rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-200">
+                  <span className="cad-num shrink-0 rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-200">
                     {fixOverlays.length}
                   </span>
                 </div>
@@ -1108,10 +1238,12 @@ export function FactoryDrawer() {
                           )}
                         </div>
 
-                        <div>
-                          <div className="text-xs font-semibold text-slate-100">{ov.title}</div>
+                        <div className="min-w-0">
+                          <div className="break-words text-xs font-semibold text-slate-100">
+                            {ov.title}
+                          </div>
                           {ov.summary && (
-                            <p className="mt-0.5 text-[11px] leading-relaxed text-slate-400">
+                            <p className="mt-0.5 break-words text-[11px] leading-relaxed text-slate-400">
                               {ov.summary}
                             </p>
                           )}
@@ -1343,7 +1475,7 @@ export function FactoryDrawer() {
 
                       <div className="grid grid-cols-2 gap-2">
                         {/* Avg Efficiency % Sparkline */}
-                        <div className="cad-surface rounded p-2">
+                        <div className="cad-surface min-w-0 rounded p-2">
                           <div className="flex items-center justify-between gap-1 font-mono text-[9px] uppercase text-slate-400">
                             <span className="truncate">Avg Efficiency</span>
                             {Math.abs(effDelta) >= 0.1 && (
@@ -1381,7 +1513,7 @@ export function FactoryDrawer() {
                         </div>
 
                         {/* Primary Output /min (or Power Draw MW fallback) Sparkline */}
-                        <div className="cad-surface rounded p-2">
+                        <div className="cad-surface min-w-0 rounded p-2">
                           <div className="flex items-center justify-between gap-1 font-mono text-[9px] uppercase text-slate-400">
                             <span className="truncate" title={historySeries.primaryOutputName}>
                               {historySeries.hasOutputSeries
@@ -1464,15 +1596,15 @@ export function FactoryDrawer() {
             {/* Related Alerts */}
             {alerts.length > 0 && (
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                  <span className="flex items-center gap-1.5">
-                    <AlertTriangle className="h-3 w-3 text-amber-400" />
-                    Related Alerts ({alerts.length})
+                <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <AlertTriangle className="h-3 w-3 shrink-0 text-amber-400" />
+                    <span className="truncate">Related Alerts ({alerts.length})</span>
                   </span>
                   <button
                     type="button"
                     onClick={() => setAlertDrawerOpen(true)}
-                    className="text-amber-300 hover:underline"
+                    className="shrink-0 text-amber-300 hover:underline"
                   >
                     Open Alert Center
                   </button>
@@ -1481,9 +1613,9 @@ export function FactoryDrawer() {
                   {alerts.map((al) => (
                     <div
                       key={al.fingerprint}
-                      className="cad-surface flex items-start justify-between gap-2 rounded p-2.5 text-xs"
+                      className="cad-surface flex min-w-0 items-start justify-between gap-2 rounded p-2.5 text-xs"
                     >
-                      <div className="space-y-1">
+                      <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <SeverityBadge severity={al.severity} />
                           <span
@@ -1496,7 +1628,7 @@ export function FactoryDrawer() {
                             <QuietEstimateHint title="Estimated from save telemetry" />
                           )}
                         </div>
-                        <div className="text-slate-200">{al.title}</div>
+                        <div className="break-words text-slate-200">{al.title}</div>
                       </div>
                     </div>
                   ))}
@@ -1543,13 +1675,16 @@ export function FactoryDrawer() {
                     {recipes.map((r, idx) => (
                       <div
                         key={r.recipe_class ?? `recipe-${idx}`}
-                        className="cad-surface flex items-center justify-between gap-2 rounded px-2.5 py-2 text-xs"
+                        className="cad-surface flex min-w-0 items-center justify-between gap-2 rounded px-2.5 py-2 text-xs"
                       >
-                        <div className="min-w-0">
-                          <div className="truncate font-medium text-slate-200">
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className="truncate font-medium text-slate-200"
+                            title={r.recipe_name ?? r.recipe_class ?? 'Unknown Recipe'}
+                          >
                             {r.recipe_name ?? r.recipe_class ?? 'Unknown Recipe'}
                           </div>
-                          <div className="font-mono text-[10px] text-slate-400">
+                          <div className="truncate font-mono text-[10px] text-slate-400">
                             <Cpu className="mr-1 inline h-3 w-3" />
                             {r.building_name ?? 'Building'} x{r.machine_count ?? 0}
                           </div>
@@ -1577,17 +1712,17 @@ export function FactoryDrawer() {
             {/* Local Raw Extraction: Miners, Oil Extractors, Water Extractors, Resource Wells */}
             <div className="space-y-2.5 rounded-md border border-[#1e2a3d] bg-[#0b1019] p-3">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Pickaxe className="h-3.5 w-3.5 text-teal-400" />
-                  <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+                <div className="flex min-w-0 items-center gap-2">
+                  <Pickaxe className="h-3.5 w-3.5 shrink-0 text-teal-400" />
+                  <span className="truncate font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
                     Local Raw Extraction
                   </span>
-                  <span className="cad-num rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  <span className="cad-num shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                     {extractors.length}
                   </span>
                 </div>
                 {extractors.length > 0 && (
-                  <span className="cad-num font-mono text-[10px] text-sky-300">
+                  <span className="cad-num shrink-0 font-mono text-[10px] text-sky-300">
                     {formatMw(totalExtractorPowerMw)}
                   </span>
                 )}
@@ -1735,13 +1870,13 @@ export function FactoryDrawer() {
 
             {/* Rail Terminal: Attached Stations grouped by Import / Export / Mixed */}
             <div className="space-y-2.5 rounded-md border border-[#1e2a3d] bg-[#0b1019] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <TrainFront className="h-3.5 w-3.5 text-sky-400" />
-                  <span className="font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <TrainFront className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                  <span className="truncate font-mono text-[11px] font-semibold uppercase tracking-wider text-slate-200">
                     Rail Terminal
                   </span>
-                  <span className="cad-num rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  <span className="cad-num shrink-0 rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
                     {attachedStations.length}
                   </span>
                 </div>
@@ -1749,7 +1884,7 @@ export function FactoryDrawer() {
                 <button
                   type="button"
                   onClick={() => setAttachPickerOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 font-mono text-[10px] text-sky-200 transition hover:bg-sky-500/25"
+                  className="inline-flex shrink-0 items-center gap-1 rounded border border-sky-500/40 bg-sky-500/15 px-2 py-1 font-mono text-[10px] text-sky-200 transition hover:bg-sky-500/25"
                 >
                   <Plus className="h-3 w-3" />
                   Attach Station...
@@ -1990,15 +2125,19 @@ export function FactoryDrawer() {
                     />
                   </label>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <div>
-                      <label className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+                  <div
+                    className={`grid gap-2 ${
+                      !isPhone && clampedDrawerWidth < 330 ? 'grid-cols-1' : 'grid-cols-2'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <label className="mb-1 block truncate font-mono text-[10px] uppercase text-slate-400">
                         Merge Into Factory
                       </label>
                       <select
                         value={mergedIntoKey}
                         onChange={(e) => setMergedIntoKey(e.target.value)}
-                        className="w-full rounded border border-[#243349] bg-[#080c12] px-2 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
+                        className="w-full min-w-0 rounded border border-[#243349] bg-[#080c12] px-2 py-1.5 text-xs text-slate-100 focus:border-amber-400 focus:outline-none"
                       >
                         <option value="">None (Standalone)</option>
                         {mergeCandidates.map((cand) => (
@@ -2009,8 +2148,8 @@ export function FactoryDrawer() {
                       </select>
                     </div>
 
-                    <div>
-                      <label className="mb-1 block font-mono text-[10px] uppercase text-slate-400">
+                    <div className="min-w-0">
+                      <label className="mb-1 block truncate font-mono text-[10px] uppercase text-slate-400">
                         Link Plan ID
                       </label>
                       <input
@@ -2019,7 +2158,7 @@ export function FactoryDrawer() {
                         value={linkedPlanId}
                         onChange={(e) => setLinkedPlanId(e.target.value)}
                         placeholder="e.g. mf-hmf-main"
-                        className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                        className="w-full min-w-0 rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
                       />
                       {planFactoryOptions.length > 0 && (
                         <datalist id="factory-drawer-plan-id-options">
@@ -2034,7 +2173,7 @@ export function FactoryDrawer() {
                   </div>
 
                   {detail.linked_plan_id && (
-                    <div className="flex items-center justify-between gap-2 rounded border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-cyan-500/30 bg-cyan-500/10 px-2.5 py-2">
                       <div className="min-w-0">
                         <div className="font-mono text-[10px] uppercase text-cyan-200">
                           Linked Plan Membership
@@ -2098,10 +2237,12 @@ export function FactoryDrawer() {
                     <button
                       type="submit"
                       disabled={saving}
-                      className="flex flex-1 items-center justify-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                      className="flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
                     >
-                      <Save className="h-3.5 w-3.5" />
-                      {saving ? 'Saving Overrides...' : 'Save Factory Overrides'}
+                      <Save className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">
+                        {saving ? 'Saving Overrides...' : 'Save Factory Overrides'}
+                      </span>
                     </button>
                     <button
                       type="button"
