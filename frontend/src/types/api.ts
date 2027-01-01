@@ -1870,6 +1870,27 @@ export interface components {
              */
             color: string;
             /**
+             * Tier
+             * @default basic
+             * @enum {string}
+             */
+            tier: "project" | "advanced" | "mid_tier" | "basic" | "raw" | "fuel";
+            /**
+             * Tier Code
+             * @default T2
+             */
+            tier_code: string;
+            /**
+             * Tier Label
+             * @default Basic Parts & Ingots
+             */
+            tier_label: string;
+            /**
+             * Tier Rank
+             * @default 3
+             */
+            tier_rank: number;
+            /**
              * Max Prod
              * @default 0
              */

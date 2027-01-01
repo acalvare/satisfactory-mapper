@@ -112,19 +112,22 @@ docker compose up -d --build
 
 Pushes to `main` automatically build and publish `ghcr.io/acalvare/satisfactory-mapper:latest` (plus `sha-<short>` tags) for `linux/amd64` via GitHub Actions (`.github/workflows/docker.yml`).
 
-1. **One-time appdata ownership setup** (the container runs as non-root `mapper`, UID/GID `1000`):
+Standard Unraid Satisfactory Dedicated Server saves are owned by `nobody:users` (`99:100`) with `drwxrwx---` permissions. Run the container as UID/GID `99:100` via **Extra Parameters** so it can read `/saves:ro` cleanly without loosening save permissions and write to `/data:rw` as standard Unraid appdata:
+
+1. **One-time appdata ownership setup** (matching Unraid's `nobody:users`, UID/GID `99:100`):
    ```bash
    mkdir -p /mnt/user/appdata/satisfactory-mapper
-   chown -R 1000:1000 /mnt/user/appdata/satisfactory-mapper
+   chown -R 99:100 /mnt/user/appdata/satisfactory-mapper
    ```
-2. **Optional calibrated terrain overlay**: Copy `terrain_map.png` into `/mnt/user/appdata/satisfactory-mapper/terrain_map.png` (or upload it later via the Settings UI) and ensure it is readable by UID/GID `1000`.
+2. **Optional calibrated terrain overlay**: Copy `terrain_map.png` into `/mnt/user/appdata/satisfactory-mapper/terrain_map.png` (or upload it later via the Settings UI) and ensure it is readable by UID/GID `99:100`.
 3. **GHCR visibility note**: After the first GitHub Actions run completes, open the `satisfactory-mapper` package in GitHub Packages and change its visibility to **Public** once so Unraid can pull anonymously. If you prefer to keep the package private, run `docker login ghcr.io` once from the Unraid terminal using a GitHub Personal Access Token with `read:packages`.
-4. **Unraid Docker tab -> Add Container**:
+4. **Unraid Docker tab -> Add Container** (toggle **Advanced View** at the top right to set **Extra Parameters**):
 
 | Field | Type | Value |
 | --- | --- | --- |
 | **Name** | Setting | `satisfactory-mapper` |
 | **Repository** | Setting | `ghcr.io/acalvare/satisfactory-mapper:latest` |
+| **Extra Parameters** | Advanced | `--user 99:100 --security-opt no-new-privileges:true` |
 | **Network Type** | Setting | `bridge` (or your custom Docker network) |
 | **WebUI Port** | Port (TCP) | Container `8000` -> Host `8000` |
 | **Saves Directory** | Path | Container `/saves` -> Host `/mnt/user/appdata/satisfactory/.config/Epic/FactoryGame/Saved/SaveGames/server` (Access Mode: **Read Only**) |

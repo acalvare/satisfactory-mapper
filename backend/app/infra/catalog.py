@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -57,6 +58,143 @@ FALLBACK_PIPE_RATES: dict[str, float] = {
     "Build_PipelineMK2_C": 600.0,
     "Build_PipelineMK2_NoIndicator_C": 600.0,
 }
+
+# ---------------------------------------------------------------------------
+# Deterministic 6-Tier Item Classification
+# ---------------------------------------------------------------------------
+
+ItemTierKey = Literal["project", "advanced", "mid_tier", "basic", "raw", "fuel"]
+
+
+@dataclass(frozen=True)
+class ItemTierInfo:
+    tier: ItemTierKey
+    code: str
+    label: str
+    rank: int
+
+
+ITEM_TIER_METADATA: dict[ItemTierKey, ItemTierInfo] = {
+    "project": ItemTierInfo("project", "T5", "Space Elevator / Endgame", 6),
+    "advanced": ItemTierInfo("advanced", "T4", "Advanced Components", 5),
+    "mid_tier": ItemTierInfo("mid_tier", "T3", "Mid-Tier Intermediates", 4),
+    "basic": ItemTierInfo("basic", "T2", "Basic Parts & Ingots", 3),
+    "raw": ItemTierInfo("raw", "T1", "Raw Resources & Fluids", 2),
+    "fuel": ItemTierInfo("fuel", "FUEL", "Fuels, Power & Byproducts", 1),
+}
+
+_FUEL_ITEM_CLASSES: frozenset[str] = frozenset(
+    {
+        # Liquid and gas fuels
+        "Desc_LiquidFuel_C",
+        "Desc_LiquidBiofuel_C",
+        "Desc_LiquidTurboFuel_C",
+        "Desc_RocketFuel_C",
+        "Desc_IonizedFuel_C",
+        # Packaged fuels and packaged fuel oil byproducts
+        "Desc_Fuel_C",
+        "Desc_TurboFuel_C",
+        "Desc_PackagedBiofuel_C",
+        "Desc_PackagedRocketFuel_C",
+        "Desc_PackagedIonizedFuel_C",
+        "Desc_PackagedOilResidue_C",
+        # Refinery oil byproducts and processed solid fuels
+        "Desc_HeavyOilResidue_C",
+        "Desc_PolymerResin_C",
+        "Desc_PetroleumCoke_C",
+        "Desc_CompactedCoal_C",
+        # Nuclear fuel chain and radioactive waste
+        "Desc_NuclearFuelRod_C",
+        "Desc_PlutoniumFuelRod_C",
+        "Desc_FicsoniumFuelRod_C",
+        "Desc_UraniumCell_C",
+        "Desc_PlutoniumCell_C",
+        "Desc_NonFissibleUranium_C",
+        "Desc_PlutoniumPellet_C",
+        "Desc_NuclearWaste_C",
+        "Desc_PlutoniumWaste_C",
+    }
+)
+
+_PROJECT_ITEM_PREFIXES: tuple[str, ...] = (
+    "Desc_SpaceElevatorPart_",
+    "Desc_Ficsonium",
+    "Desc_DarkMatter",
+    "Desc_DarkEnergy",
+    "Desc_SingularityCell",
+    "Desc_TimeCrystal",
+    "Desc_AlienPowerFuel",
+    "Desc_Quantum",
+    "Desc_TemporalProcessor",
+    "Desc_NeuralQuantumProcessor",
+    "Desc_SuperpositionOscillator",
+    "Desc_SAMFluctuator",
+)
+
+_RAW_EXTRA_ITEM_CLASSES: frozenset[str] = frozenset(
+    {
+        "Desc_Leaves_C",
+        "Desc_Wood_C",
+        "Desc_Mycelia_C",
+        "Desc_FlowerPetals_C",
+        "Desc_HogParts_C",
+        "Desc_SpitterParts_C",
+        "Desc_HatcherParts_C",
+        "Desc_StingerParts_C",
+        "Desc_AlienOrgans_C",
+        "Desc_AlienCarapace_C",
+        "Desc_Berry_C",
+        "Desc_Nut_C",
+        "Desc_Shroom_C",
+        "Desc_Crystal_C",
+        "Desc_Crystal_mk2_C",
+        "Desc_Crystal_mk3_C",
+    }
+)
+
+_ADVANCED_OVERRIDE_CLASSES: frozenset[str] = frozenset(
+    {
+        "Desc_PressureConversionCube_C",
+        "Desc_ElectromagneticControlRod_C",
+    }
+)
+
+_MID_TIER_OVERRIDE_CLASSES: frozenset[str] = frozenset(
+    {
+        "Desc_AluminumCasing_C",
+        "Desc_NitricAcid_C",
+    }
+)
+
+_ADVANCED_MACHINES: frozenset[str] = frozenset(
+    {
+        "Build_ManufacturerMk1_C",
+        "Build_Blender_C",
+        "Build_HadronCollider_C",
+        "Build_Converter_C",
+        "Build_QuantumEncoder_C",
+    }
+)
+
+_MID_TIER_MACHINES: frozenset[str] = frozenset(
+    {
+        "Build_AssemblerMk1_C",
+        "Build_OilRefinery_C",
+        "Build_Packager_C",
+    }
+)
+
+_BASIC_MACHINES: frozenset[str] = frozenset(
+    {
+        "Build_SmelterMk1_C",
+        "Build_FoundryMk1_C",
+        "Build_ConstructorMk1_C",
+    }
+)
+
+_AUTOMATED_PRODUCTION_MACHINES: frozenset[str] = (
+    _ADVANCED_MACHINES | _MID_TIER_MACHINES | _BASIC_MACHINES
+)
 
 
 def _load_seed_parser() -> Any:
@@ -166,6 +304,19 @@ class GameCatalog:
                 stripped = dn[len("Alternate:") :].strip()
                 if stripped:
                     self._recipe_alt_stripped_index.setdefault(stripped, []).append(cls_name)
+
+        # Pre-index non-alternate recipes by produced item for O(1) tier classification
+        self._non_alt_recipes_by_product: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+        for rcls, rmeta in self.recipes.items():
+            rdn = str(rmeta.get("display_name", "")).strip()
+            if bool(rmeta.get("is_alternate")) or rdn.startswith("Alternate:"):
+                continue
+            for prod in rmeta.get("products", []):
+                ic = str(prod.get("item_class", "")).strip()
+                if ic:
+                    self._non_alt_recipes_by_product.setdefault(ic, []).append((rcls, rmeta))
+
+        self._item_tier_cache: dict[str, ItemTierInfo] = {}
 
     @classmethod
     def load(
@@ -303,6 +454,81 @@ class GameCatalog:
 
     def get_building(self, key_or_display: str) -> dict[str, Any]:
         return self.buildings[self.resolve_building(key_or_display)]
+
+    # ------------------------------------------------------------------
+    # Deterministic 6-Tier Item Classification
+    # ------------------------------------------------------------------
+
+    def classify_item_tier(self, item_class: str) -> ItemTierInfo:
+        """Deterministically classify an item into one of 6 factory tiers (T5..T1 + FUEL)."""
+        raw = item_class.strip()
+        if not raw:
+            return ITEM_TIER_METADATA["basic"]
+
+        cls_name = _strip_ue_class_path(raw)
+        if cls_name not in self.items:
+            try:
+                cls_name = self.resolve_item(raw)
+            except ValueError:
+                pass
+
+        cached = self._item_tier_cache.get(cls_name)
+        if cached is not None:
+            return cached
+
+        tier_key = self._compute_item_tier_key(cls_name)
+        info = ITEM_TIER_METADATA[tier_key]
+        self._item_tier_cache[cls_name] = info
+        return info
+
+    def _compute_item_tier_key(self, cls_name: str) -> ItemTierKey:
+        meta = self.items.get(cls_name, {})
+        native_class = str(meta.get("native_class", ""))
+        display_name = str(meta.get("display_name", ""))
+
+        # 1. Fuels, nuclear fuel rods/waste, and refinery oil byproducts (excluding raw coal/oil)
+        if cls_name in _FUEL_ITEM_CLASSES or native_class == "FGItemDescriptorNuclearFuel":
+            return "fuel"
+
+        # 2. Space Elevator parts and Tier 9 quantum/ficsonium/singularity/dark-matter endgame
+        if cls_name.startswith(_PROJECT_ITEM_PREFIXES):
+            return "project"
+
+        # 3. Raw resources, fluids, gases, and gathered biomass/remains
+        if native_class == "FGResourceDescriptor" or cls_name in _RAW_EXTRA_ITEM_CLASSES:
+            return "raw"
+
+        # 4. Explicit progression overrides where recipe machine differs from factory tier
+        if cls_name in _ADVANCED_OVERRIDE_CLASSES:
+            return "advanced"
+        if cls_name in _MID_TIER_OVERRIDE_CLASSES or cls_name.startswith("Desc_Packaged"):
+            return "mid_tier"
+
+        # 5. Primary non-alternate recipe production machine
+        candidates: list[tuple[bool, bool, bool, str, set[str]]] = []
+        for rcls, rmeta in self._non_alt_recipes_by_product.get(cls_name, ()):
+            rdn = str(rmeta.get("display_name", "")).strip()
+            if rdn.startswith("Unpackage "):
+                continue
+            prods = rmeta.get("products", [])
+            machines = {str(m) for m in rmeta.get("produced_in", [])}
+            has_auto = bool(machines & _AUTOMATED_PRODUCTION_MACHINES)
+            exact_name = bool(display_name and rdn == display_name)
+            is_primary_product = bool(prods and prods[0].get("item_class") == cls_name)
+            candidates.append((not has_auto, not exact_name, not is_primary_product, rcls, machines))
+
+        if candidates:
+            candidates.sort()
+            machines = candidates[0][4]
+            if machines & _ADVANCED_MACHINES:
+                return "advanced"
+            if machines & _MID_TIER_MACHINES:
+                return "mid_tier"
+            if machines & _BASIC_MACHINES:
+                return "basic"
+
+        # 6. Fallback for remaining solid parts and hand-crafted equipment
+        return "basic"
 
     # ------------------------------------------------------------------
     # Units, Stack Sizes, Belt/Pipe Rates, and Power Formulas

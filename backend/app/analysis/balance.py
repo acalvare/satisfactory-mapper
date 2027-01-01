@@ -513,6 +513,7 @@ def analyze_balance(
         unit = catalog.get_rate_unit(item_cls) if item_cls in catalog.items else "items/min"
         stack_size = catalog.get_stack_size(item_cls) if item_cls in catalog.items else 100
         color = str(meta.get("color", "#94a3b8"))
+        tier_info = catalog.classify_item_tier(item_cls)
 
         net_max = s["max_prod"] - s["max_cons"]
         net_live = s["live_prod"] - s["live_cons"]
@@ -534,6 +535,10 @@ def analyze_balance(
                 unit=unit,
                 stack_size=stack_size,
                 color=color,
+                tier=tier_info.tier,
+                tier_code=tier_info.code,
+                tier_label=tier_info.label,
+                tier_rank=tier_info.rank,
                 max_prod=round(s["max_prod"], 2),
                 live_prod=round(s["live_prod"], 2),
                 max_cons=round(s["max_cons"], 2),

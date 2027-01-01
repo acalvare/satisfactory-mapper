@@ -1115,6 +1115,9 @@ class ExportAuditListResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+ItemTierKey = Literal["project", "advanced", "mid_tier", "basic", "raw", "fuel"]
+
+
 class ItemBalanceRow(BaseModel):
     item_class: str
     display_name: str
@@ -1122,6 +1125,10 @@ class ItemBalanceRow(BaseModel):
     unit: Literal["items/min", "m3/min"] = "items/min"
     stack_size: int = 100
     color: str = "#94a3b8"
+    tier: ItemTierKey = "basic"
+    tier_code: str = "T2"
+    tier_label: str = "Basic Parts & Ingots"
+    tier_rank: int = 3
     max_prod: float = 0.0
     live_prod: float = 0.0
     max_cons: float = 0.0

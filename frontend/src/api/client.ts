@@ -140,6 +140,7 @@ export type BalanceSheetResponse = Schemas['BalanceSheetResponse'] & {
   plan_only?: boolean;
 };
 export type ItemBalanceRow = Schemas['ItemBalanceRow'];
+export type ItemTierKey = ItemBalanceRow['tier'];
 export type ItemLocationsResponse = Schemas['ItemLocationsResponse'];
 export type PowerGridResponse = Schemas['PowerGridResponse'];
 export type RailDiagnosticsResponse = Schemas['RailDiagnosticsResponse'];

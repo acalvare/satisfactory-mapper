@@ -210,6 +210,79 @@ def test_balance_and_macro_graph_real_save(
     assert all(e.transport_mode == "train" for e in macro.edges)
 
 
+def test_item_tier_classifier_and_balance_tiers(
+    latest_world: SaveWorld, catalog: GameCatalog
+) -> None:
+    expected_tiers = [
+        # T5 Space Elevator / Endgame
+        ("Assembly Director System", "project", "T5", 6),
+        ("Desc_SpaceElevatorPart_7_C", "project", "T5", 6),
+        ("Desc_SingularityCell_C", "project", "T5", 6),
+        ("Desc_TimeCrystal_C", "project", "T5", 6),
+        ("Desc_SAMFluctuator_C", "project", "T5", 6),
+        # T4 Advanced Components
+        ("Heavy Modular Frame", "advanced", "T4", 5),
+        ("Computer", "advanced", "T4", 5),
+        ("High-Speed Connector", "advanced", "T4", 5),
+        ("Fused Modular Frame", "advanced", "T4", 5),
+        ("Cooling System", "advanced", "T4", 5),
+        ("Pressure Conversion Cube", "advanced", "T4", 5),
+        ("Electromagnetic Control Rod", "advanced", "T4", 5),
+        # T3 Mid-Tier Intermediates
+        ("Modular Frame", "mid_tier", "T3", 4),
+        ("Motor", "mid_tier", "T3", 4),
+        ("Plastic", "mid_tier", "T3", 4),
+        ("Rubber", "mid_tier", "T3", 4),
+        ("Circuit Board", "mid_tier", "T3", 4),
+        ("Aluminum Casing", "mid_tier", "T3", 4),
+        ("Nitric Acid", "mid_tier", "T3", 4),
+        # T2 Basic Parts & Ingots
+        ("Iron Ingot", "basic", "T2", 3),
+        ("Steel Pipe", "basic", "T2", 3),
+        ("Wire", "basic", "T2", 3),
+        ("Cable", "basic", "T2", 3),
+        ("Concrete", "basic", "T2", 3),
+        ("Silica", "basic", "T2", 3),
+        # T1 Raw Resources & Fluids
+        ("Iron Ore", "raw", "T1", 2),
+        ("Water", "raw", "T1", 2),
+        ("Crude Oil", "raw", "T1", 2),
+        ("Coal", "raw", "T1", 2),
+        # FUEL Fuels, Power & Byproducts
+        ("Fuel", "fuel", "FUEL", 1),
+        ("Heavy Oil Residue", "fuel", "FUEL", 1),
+        ("Polymer Resin", "fuel", "FUEL", 1),
+        ("Petroleum Coke", "fuel", "FUEL", 1),
+        ("Uranium Fuel Rod", "fuel", "FUEL", 1),
+        ("Ficsonium Fuel Rod", "fuel", "FUEL", 1),
+    ]
+    for item_key, exp_tier, exp_code, exp_rank in expected_tiers:
+        info = catalog.classify_item_tier(item_key)
+        assert info.tier == exp_tier, f"{item_key}: got {info.tier}, expected {exp_tier}"
+        assert info.code == exp_code, f"{item_key}: got {info.code}, expected {exp_code}"
+        assert info.rank == exp_rank, f"{item_key}: got {info.rank}, expected {exp_rank}"
+        assert info.label
+
+    # Verify all live balance sheet items in latest.sav have valid tiers across all 6 tiers
+    bal = analyze_balance(
+        latest_world,
+        catalog,
+        snapshot_id=1,
+        save_hash=latest_world.md5_hex,
+        hide_legacy=False,
+    )
+    valid_tiers = {"project", "advanced", "mid_tier", "basic", "raw", "fuel"}
+    valid_codes = {"T5", "T4", "T3", "T2", "T1", "FUEL"}
+    seen_tiers: set[str] = set()
+    for row in bal.response.items:
+        assert row.tier in valid_tiers
+        assert row.tier_code in valid_codes
+        assert 1 <= row.tier_rank <= 6
+        assert len(row.tier_label) > 0
+        seen_tiers.add(row.tier)
+    assert seen_tiers == valid_tiers
+
+
 # ---------------------------------------------------------------------------
 # 3. Resource Node & Extraction Audit
 # ---------------------------------------------------------------------------
