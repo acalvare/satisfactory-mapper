@@ -731,12 +731,15 @@ def test_real_saves_auto_fix_verification_and_backfill(
     client = TestClient(app)
     try:
         # GET /api/history/recent-fixes across real older.sav -> latest.sav
+        # Every alert that disappeared between these two saves was either a factory
+        # health code transition while still unhealthy or flickering GENERATOR_STARVED
+        # while Circuit #28 still has active starved generators + FUEL_SUPPLY_DEFICIT.
         r_rf = client.get("/api/history/recent-fixes?window_snapshots=12&limit=25")
         assert r_rf.status_code == 200, r_rf.text
         rf = RecentFixesResponse.model_validate(r_rf.json())
         assert rf.current_snapshot_id == s_new
         assert rf.compared_snapshots == 2
-        assert len(rf.resolved_fixes) >= 1
+        assert rf.resolved_fixes == []
 
         # GET /api/factories/{id}/history on a real factory present in both saves
         sample_fid = next(iter(topos[s_new].keys()))
@@ -762,3 +765,596 @@ def test_real_saves_auto_fix_verification_and_backfill(
         client.close()
         reset_runtime()
         reset_settings_cache()
+
+
+# ---------------------------------------------------------------------------
+# 5. Noise Suppression, Deduplication & Metric Accuracy Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def _insert_snap(
+    db: Database,
+    idx: int,
+    *,
+    cap_mw: float = 35000.0,
+    cons_mw: float = 24000.0,
+) -> int:
+    sid, _ = db.insert_snapshot(
+        filename=f"autosave_{idx}.sav",
+        save_hash=f"noise_hash_{idx}",
+        save_timestamp=f"2026-06-02T12:{idx:02d}:00+00:00",
+        build_version=588266,
+        play_duration_sec=40000 + idx * 300,
+        total_power_capacity_mw=cap_mw,
+        total_power_consumption_mw=cons_mw,
+        factory_count=3,
+    )
+    return sid
+
+
+def test_suppress_factory_alert_transitions_and_regressions(tmp_path: Path) -> None:
+    db = Database(tmp_path / "transitions.db")
+    s1 = _insert_snap(db, 1)
+    s2 = _insert_snap(db, 2)
+
+    db.save_factory_metrics(
+        s1,
+        [
+            {
+                "factory_key": "fac-fmf",
+                "name": "Fused Modular Frame",
+                "machine_count": 20,
+                "active_machines": 5,
+                "avg_efficiency": 24.8,
+                "health_status": "critical",
+                "power_mw": 300.0,
+                "outputs": [],
+                "inputs": [],
+            },
+            {
+                "factory_key": "fac-steel-beam",
+                "name": "Steel Beam",
+                "machine_count": 10,
+                "active_machines": 7,
+                "avg_efficiency": 72.0,
+                "health_status": "degraded",
+                "power_mw": 150.0,
+                "outputs": [],
+                "inputs": [],
+            },
+            {
+                "factory_key": "fac-regressed",
+                "name": "Wire Mill",
+                "machine_count": 10,
+                "active_machines": 9,
+                "avg_efficiency": 88.0,
+                "health_status": "warning",
+                "power_mw": 96.0,
+                "outputs": [],
+                "inputs": [],
+            },
+        ],
+    )
+    db.save_snapshot_alerts(
+        s1,
+        [
+            {
+                "fingerprint": "factory:factory_critical:fmf",
+                "code": "FACTORY_CRITICAL",
+                "category": "factory",
+                "severity": "critical",
+                "title": "Fused Modular Frame: factory health critical",
+                "entity_type": "factory",
+                "entity_id": "fac-fmf",
+                "related_factory_id": "fac-fmf",
+                "metrics": {},
+            },
+            {
+                "fingerprint": "factory:factory_degraded:steel",
+                "code": "FACTORY_DEGRADED",
+                "category": "factory",
+                "severity": "warning",
+                "title": "Steel Beam: factory health degraded",
+                "entity_type": "factory",
+                "entity_id": "fac-steel-beam",
+                "related_factory_id": "fac-steel-beam",
+                "metrics": {},
+            },
+            {
+                "fingerprint": "factory:factory_warning:wire",
+                "code": "FACTORY_WARNING",
+                "category": "factory",
+                "severity": "warning",
+                "title": "Wire Mill: factory health warning",
+                "entity_type": "factory",
+                "entity_id": "fac-regressed",
+                "related_factory_id": "fac-regressed",
+                "metrics": {},
+            },
+        ],
+    )
+
+    # Snapshot 2:
+    # - FMF transitioned FACTORY_CRITICAL -> FACTORY_UNPOWERED (eff dropped 24.8% -> 2.7%, 300 -> 0 MW)
+    # - Steel Beam bounced FACTORY_DEGRADED -> FACTORY_WARNING (still unhealthy at 81%)
+    # - Wire Mill alert cleared, health_status healthy, but efficiency regressed 88% -> 75%
+    db.save_factory_metrics(
+        s2,
+        [
+            {
+                "factory_key": "fac-fmf",
+                "name": "Fused Modular Frame",
+                "machine_count": 20,
+                "active_machines": 1,
+                "avg_efficiency": 2.7,
+                "health_status": "unpowered",
+                "power_mw": 0.0,
+                "outputs": [],
+                "inputs": [],
+            },
+            {
+                "factory_key": "fac-steel-beam",
+                "name": "Steel Beam",
+                "machine_count": 10,
+                "active_machines": 8,
+                "avg_efficiency": 81.0,
+                "health_status": "warning",
+                "power_mw": 160.0,
+                "outputs": [],
+                "inputs": [],
+            },
+            {
+                "factory_key": "fac-regressed",
+                "name": "Wire Mill",
+                "machine_count": 10,
+                "active_machines": 7,
+                "avg_efficiency": 75.0,
+                "health_status": "healthy",
+                "power_mw": 26.0,
+                "outputs": [],
+                "inputs": [],
+            },
+        ],
+    )
+    db.save_snapshot_alerts(
+        s2,
+        [
+            {
+                "fingerprint": "factory:factory_unpowered:fmf",
+                "code": "FACTORY_UNPOWERED",
+                "category": "factory",
+                "severity": "critical",
+                "title": "Fused Modular Frame: unpowered machines inferred",
+                "entity_type": "factory",
+                "entity_id": "fac-fmf",
+                "related_factory_id": "fac-fmf",
+                "metrics": {},
+            },
+            {
+                "fingerprint": "factory:factory_warning:steel",
+                "code": "FACTORY_WARNING",
+                "category": "factory",
+                "severity": "warning",
+                "title": "Steel Beam: factory health warning",
+                "entity_type": "factory",
+                "entity_id": "fac-steel-beam",
+                "related_factory_id": "fac-steel-beam",
+                "metrics": {},
+            },
+        ],
+    )
+
+    resp = compute_recent_fixes(db, window_snapshots=12, limit=25)
+    assert resp.resolved_fixes == []
+
+
+def test_factory_recovery_dedup_and_active_machines_metric(tmp_path: Path) -> None:
+    db = Database(tmp_path / "recovery_dedup.db")
+    s1 = _insert_snap(db, 1)
+    s2 = _insert_snap(db, 2)
+    s3 = _insert_snap(db, 3)
+
+    # S1: FACTORY_DEGRADED (62%, 6/10 active)
+    # S2: FACTORY_WARNING (81%, 8/10 active, power 96 MW)
+    # S3: healthy (99%, 10/10 active, power dropped to 26 MW due to underclock/rebalance)
+    db.save_factory_metrics(
+        s1,
+        [
+            {
+                "factory_key": "fac-steel-beam",
+                "name": "Steel Beam",
+                "machine_count": 10,
+                "active_machines": 6,
+                "avg_efficiency": 62.0,
+                "health_status": "degraded",
+                "power_mw": 110.0,
+                "outputs": [
+                    {
+                        "item_class": "Desc_SteelPlate_C",
+                        "display_name": "Steel Beam",
+                        "rate_per_min": 120.0,
+                        "max_rate_per_min": 200.0,
+                        "unit": "items/min",
+                    }
+                ],
+                "inputs": [],
+            }
+        ],
+    )
+    db.save_snapshot_alerts(
+        s1,
+        [
+            {
+                "fingerprint": "factory:factory_degraded:steel",
+                "code": "FACTORY_DEGRADED",
+                "category": "factory",
+                "severity": "warning",
+                "title": "Steel Beam: factory health degraded",
+                "entity_type": "factory",
+                "entity_id": "fac-steel-beam",
+                "related_factory_id": "fac-steel-beam",
+                "metrics": {},
+            }
+        ],
+    )
+
+    db.save_factory_metrics(
+        s2,
+        [
+            {
+                "factory_key": "fac-steel-beam",
+                "name": "Steel Beam",
+                "machine_count": 10,
+                "active_machines": 8,
+                "avg_efficiency": 81.0,
+                "health_status": "warning",
+                "power_mw": 96.0,
+                "outputs": [
+                    {
+                        "item_class": "Desc_SteelPlate_C",
+                        "display_name": "Steel Beam",
+                        "rate_per_min": 162.0,
+                        "max_rate_per_min": 200.0,
+                        "unit": "items/min",
+                    }
+                ],
+                "inputs": [],
+            }
+        ],
+    )
+    db.save_snapshot_alerts(
+        s2,
+        [
+            {
+                "fingerprint": "factory:factory_warning:steel",
+                "code": "FACTORY_WARNING",
+                "category": "factory",
+                "severity": "warning",
+                "title": "Steel Beam: factory health warning",
+                "entity_type": "factory",
+                "entity_id": "fac-steel-beam",
+                "related_factory_id": "fac-steel-beam",
+                "metrics": {},
+            }
+        ],
+    )
+
+    db.save_factory_metrics(
+        s3,
+        [
+            {
+                "factory_key": "fac-steel-beam",
+                "name": "Steel Beam",
+                "machine_count": 10,
+                "active_machines": 10,
+                "avg_efficiency": 99.0,
+                "health_status": "healthy",
+                "power_mw": 26.0,
+                "outputs": [
+                    {
+                        "item_class": "Desc_SteelPlate_C",
+                        "display_name": "Steel Beam",
+                        "rate_per_min": 198.0,
+                        "max_rate_per_min": 200.0,
+                        "unit": "items/min",
+                    }
+                ],
+                "inputs": [],
+            }
+        ],
+    )
+    db.save_snapshot_alerts(s3, [])
+
+    resp = compute_recent_fixes(db, window_snapshots=12, limit=25)
+    assert len(resp.resolved_fixes) == 1
+    fix = resp.resolved_fixes[0]
+    assert fix.related_factory_id == "fac-steel-beam"
+    assert fix.resolved_at_snapshot_id == s3
+
+    by_label = {m.label: m for m in fix.metrics}
+    assert "Active Machines" in by_label
+    assert by_label["Active Machines"].before_value == "8/10"
+    assert by_label["Active Machines"].after_value == "10/10"
+    assert by_label["Active Machines"].delta_text == "+2"
+    assert by_label["Active Machines"].improved is True
+
+    # Power dropped from 96 -> 26 MW (-70 MW): must never appear as a green improved metric
+    if "Power" in by_label:
+        assert by_label["Power"].improved is False
+
+
+def test_generator_starved_flicker_suppression_and_dedup(tmp_path: Path) -> None:
+    db = Database(tmp_path / "gen_flicker.db")
+    s1 = _insert_snap(db, 1, cap_mw=34000.0)
+    s2 = _insert_snap(db, 2, cap_mw=34500.0)
+
+    # S1: 3 starved fuel gens on fac-fuel-plant, plus 2 unattached starved coal gens
+    db.save_snapshot_alerts(
+        s1,
+        [
+            {
+                "fingerprint": "power:generator_starved:fuel1",
+                "code": "GENERATOR_STARVED",
+                "category": "power",
+                "severity": "warning",
+                "title": "Fuel-Powered Generator inactive or out of fuel",
+                "entity_type": "generator",
+                "entity_id": "gen_fuel_1",
+                "related_factory_id": "fac-fuel-plant",
+                "metrics": {},
+            },
+            {
+                "fingerprint": "power:generator_starved:fuel2",
+                "code": "GENERATOR_STARVED",
+                "category": "power",
+                "severity": "warning",
+                "title": "Fuel-Powered Generator inactive or out of fuel",
+                "entity_type": "generator",
+                "entity_id": "gen_fuel_2",
+                "related_factory_id": "fac-fuel-plant",
+                "metrics": {},
+            },
+            {
+                "fingerprint": "power:generator_starved:fuel3",
+                "code": "GENERATOR_STARVED",
+                "category": "power",
+                "severity": "warning",
+                "title": "Fuel-Powered Generator inactive or out of fuel",
+                "entity_type": "generator",
+                "entity_id": "gen_fuel_3",
+                "related_factory_id": "fac-fuel-plant",
+                "metrics": {},
+            },
+            {
+                "fingerprint": "power:generator_starved:coal1",
+                "code": "GENERATOR_STARVED",
+                "category": "power",
+                "severity": "warning",
+                "title": "Coal-Powered Generator inactive or out of fuel",
+                "entity_type": "generator",
+                "entity_id": "gen_coal_1",
+                "related_factory_id": None,
+                "metrics": {},
+            },
+            {
+                "fingerprint": "power:generator_starved:coal2",
+                "code": "GENERATOR_STARVED",
+                "category": "power",
+                "severity": "warning",
+                "title": "Coal-Powered Generator inactive or out of fuel",
+                "entity_type": "generator",
+                "entity_id": "gen_coal_2",
+                "related_factory_id": None,
+                "metrics": {},
+            },
+        ],
+    )
+
+    # S2: 2 fuel gens flickered back on, but fuel3 is STILL starved on fac-fuel-plant.
+    # Coal1 flickered back on, but coal2 is STILL starved (related_factory_id=None).
+    db.save_snapshot_alerts(
+        s2,
+        [
+            {
+                "fingerprint": "power:generator_starved:fuel3",
+                "code": "GENERATOR_STARVED",
+                "category": "power",
+                "severity": "warning",
+                "title": "Fuel-Powered Generator inactive or out of fuel",
+                "entity_type": "generator",
+                "entity_id": "gen_fuel_3",
+                "related_factory_id": "fac-fuel-plant",
+                "metrics": {},
+            },
+            {
+                "fingerprint": "power:generator_starved:coal2",
+                "code": "GENERATOR_STARVED",
+                "category": "power",
+                "severity": "warning",
+                "title": "Coal-Powered Generator inactive or out of fuel",
+                "entity_type": "generator",
+                "entity_id": "gen_coal_2",
+                "related_factory_id": None,
+                "metrics": {},
+            },
+        ],
+    )
+
+    resp_s2 = compute_recent_fixes(db, window_snapshots=12, limit=25)
+    assert resp_s2.resolved_fixes == []
+
+    # S3: ALL fuel gens on fac-fuel-plant clear, coal gens clear, EXCEPT FUEL_SUPPLY_DEFICIT stays active
+    # (coal gens with related_factory_id=None stay suppressed while FUEL_SUPPLY_DEFICIT is active,
+    # whereas fac-fuel-plant gens with explicit factory id cleared completely -> 1 deduplicated card).
+    s3 = _insert_snap(db, 3, cap_mw=35250.0)
+    db.save_snapshot_alerts(
+        s3,
+        [
+            {
+                "fingerprint": "power:fuel_supply_deficit:c1",
+                "code": "FUEL_SUPPLY_DEFICIT",
+                "category": "power",
+                "severity": "warning",
+                "title": "Circuit #1 Coal supply shortfall",
+                "entity_type": "power_circuit",
+                "entity_id": "1",
+                "related_factory_id": None,
+                "metrics": {},
+            }
+        ],
+    )
+
+    resp_s3 = compute_recent_fixes(db, window_snapshots=12, limit=25)
+    assert len(resp_s3.resolved_fixes) == 1
+    fuel_fix = resp_s3.resolved_fixes[0]
+    assert fuel_fix.code == "GENERATOR_STARVED"
+    assert fuel_fix.related_factory_id == "fac-fuel-plant"
+    assert fuel_fix.title == "Fuel-Powered Generators recovered (3 gens)"
+
+    # S4: FUEL_SUPPLY_DEFICIT also clears -> coal gens emit ONE deduplicated card + FUEL_SUPPLY_DEFICIT card
+    s4 = _insert_snap(db, 4, cap_mw=35400.0)
+    db.save_snapshot_alerts(s4, [])
+
+    resp_s4 = compute_recent_fixes(db, window_snapshots=12, limit=25)
+    gen_fixes = [f for f in resp_s4.resolved_fixes if f.code == "GENERATOR_STARVED"]
+    assert len(gen_fixes) == 2
+    titles = {f.title for f in gen_fixes}
+    assert "Fuel-Powered Generators recovered (3 gens)" in titles
+    assert "Coal-Powered Generators recovered (2 gens)" in titles
+    assert any(f.code == "FUEL_SUPPLY_DEFICIT" for f in resp_s4.resolved_fixes)
+
+
+def test_true_root_cause_fixes_preserved(tmp_path: Path) -> None:
+    db = Database(tmp_path / "root_cause.db")
+    s1 = _insert_snap(db, 1, cap_mw=35000.0)
+    s2 = _insert_snap(db, 2, cap_mw=36250.0)
+
+    db.save_factory_metrics(
+        s1,
+        [
+            {
+                "factory_key": "fac-oil",
+                "name": "Oil Refinery",
+                "machine_count": 40,
+                "active_machines": 30,
+                "avg_efficiency": 65.0,
+                "health_status": "degraded",
+                "power_mw": 900.0,
+                "outputs": [
+                    {
+                        "item_class": "Desc_LiquidFuel_C",
+                        "display_name": "Fuel",
+                        "rate_per_min": 420.0,
+                        "max_rate_per_min": 600.0,
+                        "unit": "m3/min",
+                    }
+                ],
+                "inputs": [],
+            }
+        ],
+    )
+    db.save_factory_metrics(
+        s2,
+        [
+            {
+                "factory_key": "fac-oil",
+                "name": "Oil Refinery",
+                "machine_count": 40,
+                "active_machines": 40,
+                "avg_efficiency": 99.0,
+                "health_status": "healthy",
+                "power_mw": 1200.0,
+                "outputs": [
+                    {
+                        "item_class": "Desc_LiquidFuel_C",
+                        "display_name": "Fuel",
+                        "rate_per_min": 600.0,
+                        "max_rate_per_min": 600.0,
+                        "unit": "m3/min",
+                    }
+                ],
+                "inputs": [],
+            }
+        ],
+    )
+    db.save_snapshot_alerts(
+        s1,
+        [
+            {
+                "fingerprint": "factory:fluid_manifold_sloshing:net9",
+                "code": "FLUID_MANIFOLD_SLOSHING",
+                "category": "factory",
+                "severity": "critical",
+                "title": "Oil Refinery: Fuel manifold sloshing (Net #9)",
+                "entity_type": "factory",
+                "entity_id": "fac-oil",
+                "related_factory_id": "fac-oil",
+                "metrics": {"min_hop_eff": 30.0},
+            },
+            {
+                "fingerprint": "power:generator_isolated_burning_fuel:oil",
+                "code": "GENERATOR_ISOLATED_BURNING_FUEL",
+                "category": "power",
+                "severity": "critical",
+                "title": "Oil Refinery: 4 isolated generators burning fuel off main grid",
+                "entity_type": "factory",
+                "entity_id": "fac-oil",
+                "related_factory_id": "fac-oil",
+                "metrics": {"wasted_fuel_per_min": 80.0, "isolated_burning_gens": 4},
+            },
+            {
+                "fingerprint": "train:flipped_platform_mode:t1",
+                "code": "FLIPPED_PLATFORM_MODE",
+                "category": "train",
+                "severity": "critical",
+                "title": "Steel Express: station bay mode mismatch",
+                "entity_type": "train",
+                "entity_id": "train-1",
+                "related_factory_id": None,
+                "metrics": {},
+            },
+            {
+                "fingerprint": "train:derailed:t2",
+                "code": "DERAILED",
+                "category": "train",
+                "severity": "critical",
+                "title": "Aluminum Line: train derailed",
+                "entity_type": "train",
+                "entity_id": "train-2",
+                "related_factory_id": None,
+                "metrics": {},
+            },
+            {
+                "fingerprint": "power:power_deficit_inferred:c2",
+                "code": "POWER_DEFICIT_INFERRED",
+                "category": "power",
+                "severity": "critical",
+                "title": "Power Circuit #2 deficit inferred",
+                "entity_type": "power_circuit",
+                "entity_id": "2",
+                "related_factory_id": None,
+                "metrics": {},
+            },
+        ],
+    )
+    db.save_snapshot_alerts(s2, [])
+
+    resp = compute_recent_fixes(db, window_snapshots=12, limit=25)
+    by_code = {f.code: f for f in resp.resolved_fixes}
+    assert {
+        "FLUID_MANIFOLD_SLOSHING",
+        "GENERATOR_ISOLATED_BURNING_FUEL",
+        "FLIPPED_PLATFORM_MODE",
+        "DERAILED",
+        "POWER_DEFICIT_INFERRED",
+    }.issubset(by_code.keys())
+
+    slosh_metrics = {m.label: m for m in by_code["FLUID_MANIFOLD_SLOSHING"].metrics}
+    assert slosh_metrics["Tail Hop Eff"].improved is True
+    assert slosh_metrics["Avg Efficiency"].after_value == "99.0%"
+    assert slosh_metrics["Avg Efficiency"].improved is True
+
+    iso_metrics = {m.label: m for m in by_code["GENERATOR_ISOLATED_BURNING_FUEL"].metrics}
+    assert iso_metrics["Wasted Fuel"].after_value == "0.0"
+    assert iso_metrics["Isolated Gens"].after_value == "0"
+    assert "+1,250 MW" in iso_metrics["Grid Capacity"].delta_text

@@ -31,6 +31,63 @@ from app.schemas import (
 
 BAD_HEALTH_STATES = frozenset({"critical", "unpowered", "warning", "degraded"})
 
+FACTORY_HEALTH_ALERT_CODES = frozenset(
+    {
+        "FACTORY_CRITICAL",
+        "FACTORY_UNPOWERED",
+        "FACTORY_STARVING",
+        "FACTORY_DEGRADED",
+        "FACTORY_WARNING",
+        "FACTORY_BACK_PRESSURED",
+    }
+)
+ACTIVE_UNHEALTHY_FACTORY_ALERT_CODES = FACTORY_HEALTH_ALERT_CODES - {"FACTORY_BACK_PRESSURED"}
+BAD_FACTORY_HEALTH_STATES = frozenset(
+    {
+        "critical",
+        "unpowered",
+        "starving",
+        "degraded",
+        "warning",
+    }
+)
+
+
+def _alert_factory_id(alert_row: dict) -> str | None:
+    """Resolve the factory_id associated with a snapshot alert row."""
+    rel_fid = alert_row.get("related_factory_id")
+    if rel_fid:
+        return str(rel_fid)
+    if str(alert_row.get("entity_type") or "") == "factory" and alert_row.get("entity_id"):
+        return str(alert_row["entity_id"])
+    return None
+
+
+def _extract_generator_class_name(alert_row: dict) -> str:
+    """Extract the generator display class prefix from a GENERATOR_STARVED title."""
+    title = str(alert_row.get("title") or "").strip()
+    lower = title.lower()
+    for sep in (" inactive", " out of fuel", " disconnected", " starved"):
+        idx = lower.find(sep)
+        if idx > 0:
+            return title[:idx].strip()
+    return title or "Generator"
+
+
+def _format_recovered_generators_title(base_name: str, count: int) -> str:
+    """Format a deduplicated recovery title for multiple generators of the same class."""
+    cleaned = base_name.strip() or "Generator"
+    lower = cleaned.lower()
+    if lower.endswith("generators"):
+        plural = cleaned
+    elif lower.endswith("generator"):
+        plural = f"{cleaned}s"
+    elif cleaned.endswith("s"):
+        plural = cleaned
+    else:
+        plural = f"{cleaned}s"
+    return f"{plural} recovered ({count} gens)"
+
 
 def _dict_to_snapshot_summary(
     row: dict, *, active_snapshot_id: int | None = None
@@ -436,10 +493,27 @@ def _build_factory_comparison_metrics(
                 )
                 added_outputs += 1
 
+        active_b = int(fac_before.get("active_machines", 0))
+        active_a = int(fac_after.get("active_machines", 0))
+        total_b = int(fac_before.get("machine_count", 0))
+        total_a = int(fac_after.get("machine_count", 0))
+        active_d = active_a - active_b
+        if active_d != 0 and (total_b > 0 or total_a > 0):
+            _add(
+                FixProofMetric(
+                    label="Active Machines",
+                    before_value=f"{active_b}/{total_b}",
+                    after_value=f"{active_a}/{total_a}",
+                    delta_text=f"{active_d:+d}",
+                    unit="machines",
+                    improved=(active_d >= 0),
+                )
+            )
+
         pow_b = float(fac_before.get("power_mw", 0.0))
         pow_a = float(fac_after.get("power_mw", 0.0))
         pow_d = round(pow_a - pow_b, 1)
-        if abs(pow_d) >= 1.0:
+        if pow_d >= 1.0:
             _add(
                 FixProofMetric(
                     label="Power",
@@ -447,7 +521,18 @@ def _build_factory_comparison_metrics(
                     after_value=f"{pow_a:.0f}",
                     delta_text=f"{pow_d:+.0f} MW",
                     unit="MW",
-                    improved=(eff_delta_val >= 0.0 if abs(eff_delta_val) >= 0.5 else pow_d >= 0.0),
+                    improved=True,
+                )
+            )
+        elif pow_d <= -1.0 and active_d == 0 and eff_delta_val < 0.0:
+            _add(
+                FixProofMetric(
+                    label="Power",
+                    before_value=f"{pow_b:.0f}",
+                    after_value=f"{pow_a:.0f}",
+                    delta_text=f"{pow_d:+.0f} MW",
+                    unit="MW",
+                    improved=False,
                 )
             )
 
@@ -638,7 +723,31 @@ def compute_recent_fixes(
     fac_metrics_by_snap = db.get_factory_metrics_for_snapshots(snap_ids)
 
     # 1. Resolved fixes: present in an earlier snapshot inside the window, absent in S_now
-    now_fps = {str(a["fingerprint"]) for a in alerts_by_snap.get(now_id, [])}
+    now_alerts = alerts_by_snap.get(now_id, [])
+    now_fps = {str(a["fingerprint"]) for a in now_alerts}
+    now_active_unhealthy_fids: set[str] = set()
+    now_starved_gen_fids: set[str] = set()
+    now_starved_gen_titles: set[str] = set()
+    now_starved_gen_classes: set[str] = set()
+    now_has_fuel_supply_deficit = False
+
+    for a in now_alerts:
+        acode = str(a.get("code") or "")
+        afid = _alert_factory_id(a)
+        if acode in ACTIVE_UNHEALTHY_FACTORY_ALERT_CODES and afid:
+            now_active_unhealthy_fids.add(afid)
+        if acode == "GENERATOR_STARVED":
+            if afid:
+                now_starved_gen_fids.add(afid)
+            atitle = str(a.get("title") or "").strip().lower()
+            if atitle:
+                now_starved_gen_titles.add(atitle)
+            gcls = _extract_generator_class_name(a).lower()
+            if gcls:
+                now_starved_gen_classes.add(gcls)
+        elif acode == "FUEL_SUPPLY_DEFICIT":
+            now_has_fuel_supply_deficit = True
+
     last_seen: dict[str, tuple[int, int, dict]] = {}
 
     for idx, snap in enumerate(snaps_asc[:-1]):
@@ -647,19 +756,53 @@ def compute_recent_fixes(
             fp = str(alert_row["fingerprint"])
             if fp in now_fps:
                 continue
-            rel_fid = alert_row.get("related_factory_id")
+            rel_fid = _alert_factory_id(alert_row)
             if factory_id is not None and rel_fid != factory_id:
                 continue
             last_seen[fp] = (idx, sid, alert_row)
 
-    resolved_fixes: list[ResolvedFixProof] = []
+    other_resolved_fixes: list[ResolvedFixProof] = []
+    factory_health_by_fid: dict[str, list[ResolvedFixProof]] = {}
+    gen_starved_groups: dict[tuple[str, str], list[tuple[ResolvedFixProof, str]]] = {}
+
     for idx, last_sid, alert_row in last_seen.values():
         s_last = snap_by_id[last_sid]
         s_resolved = snaps_asc[idx + 1]
-        rel_fid = alert_row.get("related_factory_id")
+        code = str(alert_row.get("code") or "")
+        rel_fid = _alert_factory_id(alert_row)
 
         fac_before = fac_metrics_by_snap.get(last_sid, {}).get(rel_fid) if rel_fid else None
         fac_after = fac_metrics_by_snap.get(now_id, {}).get(rel_fid) if rel_fid else None
+
+        # Suppress false-positive factory health transitions and regressions
+        if code in FACTORY_HEALTH_ALERT_CODES:
+            if rel_fid and rel_fid in now_active_unhealthy_fids:
+                continue
+            if (
+                fac_after is not None
+                and str(fac_after.get("health_status") or "").strip().lower()
+                in BAD_FACTORY_HEALTH_STATES
+            ):
+                continue
+            if fac_before is not None and fac_after is not None:
+                eff_before = float(fac_before.get("avg_efficiency", 0.0))
+                eff_after = float(fac_after.get("avg_efficiency", 0.0))
+                if eff_after < eff_before - 1.0:
+                    continue
+        # Suppress flickering individual GENERATOR_STARVED alerts while starvation persists
+        elif code == "GENERATOR_STARVED":
+            if rel_fid is not None:
+                if rel_fid in now_starved_gen_fids:
+                    continue
+            else:
+                norm_title = str(alert_row.get("title") or "").strip().lower()
+                gen_cls = _extract_generator_class_name(alert_row).lower()
+                if (
+                    now_has_fuel_supply_deficit
+                    or norm_title in now_starved_gen_titles
+                    or (gen_cls and gen_cls in now_starved_gen_classes)
+                ):
+                    continue
 
         factory_name: str | None = None
         if rel_fid:
@@ -688,23 +831,63 @@ def compute_recent_fixes(
         if sev not in ("critical", "warning", "info"):
             sev = "warning"
 
-        resolved_fixes.append(
-            ResolvedFixProof(
-                fingerprint=str(alert_row["fingerprint"]),
-                code=str(alert_row["code"]),
-                category=str(alert_row["category"]),
-                severity=sev,  # type: ignore[arg-type]
-                title=str(alert_row["title"]),
-                related_factory_id=rel_fid,
-                factory_name=factory_name,
-                last_seen_snapshot_id=last_sid,
-                resolved_at_snapshot_id=int(s_resolved["id"]),
-                last_seen_timestamp=str(s_last["save_timestamp"]),
-                resolved_at_timestamp=str(s_resolved["save_timestamp"]),
-                play_duration_delta_sec=play_delta,
-                metrics=proof_metrics,
-            )
+        proof = ResolvedFixProof(
+            fingerprint=str(alert_row["fingerprint"]),
+            code=code,
+            category=str(alert_row["category"]),
+            severity=sev,  # type: ignore[arg-type]
+            title=str(alert_row["title"]),
+            related_factory_id=alert_row.get("related_factory_id"),
+            factory_name=factory_name,
+            last_seen_snapshot_id=last_sid,
+            resolved_at_snapshot_id=int(s_resolved["id"]),
+            last_seen_timestamp=str(s_last["save_timestamp"]),
+            resolved_at_timestamp=str(s_resolved["save_timestamp"]),
+            play_duration_delta_sec=play_delta,
+            metrics=proof_metrics,
         )
+
+        if code in FACTORY_HEALTH_ALERT_CODES and rel_fid is not None:
+            factory_health_by_fid.setdefault(rel_fid, []).append(proof)
+        elif code == "GENERATOR_STARVED":
+            group_key = (code, rel_fid or proof.title)
+            gen_starved_groups.setdefault(group_key, []).append(
+                (proof, _extract_generator_class_name(alert_row))
+            )
+        else:
+            other_resolved_fixes.append(proof)
+
+    resolved_fixes: list[ResolvedFixProof] = list(other_resolved_fixes)
+
+    # Deduplicate factory health recoveries to at most one card per factory
+    for proofs in factory_health_by_fid.values():
+        winner = min(
+            proofs,
+            key=lambda r: (
+                SEVERITY_RANK.get(r.severity, 9),
+                -r.resolved_at_snapshot_id,
+                -r.last_seen_snapshot_id,
+                r.code,
+            ),
+        )
+        resolved_fixes.append(winner)
+
+    # Deduplicate genuinely recovered GENERATOR_STARVED alerts by (code, factory_id or title)
+    for items in gen_starved_groups.values():
+        winner, winner_gen_class = min(
+            items,
+            key=lambda pair: (
+                SEVERITY_RANK.get(pair[0].severity, 9),
+                -pair[0].resolved_at_snapshot_id,
+                -pair[0].last_seen_snapshot_id,
+                pair[0].fingerprint,
+            ),
+        )
+        if len(items) > 1:
+            winner = winner.model_copy(
+                update={"title": _format_recovered_generators_title(winner_gen_class, len(items))}
+            )
+        resolved_fixes.append(winner)
 
     resolved_fixes.sort(
         key=lambda r: (
