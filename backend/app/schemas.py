@@ -714,6 +714,15 @@ class MachinePortIO3D(BaseModel):
     status: Literal["ok", "starving", "full"] = "ok"
 
 
+class SplitterSortRule3D(BaseModel):
+    output_index: int
+    direction: Literal["Left", "Center", "Right"]
+    item_class: str
+    item_name: str
+    color: str
+    is_special: bool = False
+
+
 class BuildingInstance3D(BaseModel):
     actor_id: str
     building_class: str
@@ -734,6 +743,8 @@ class BuildingInstance3D(BaseModel):
     output_item_color: str | None = None
     inputs_io: list[MachinePortIO3D] = Field(default_factory=list)
     outputs_io: list[MachinePortIO3D] = Field(default_factory=list)
+    is_smart_splitter: bool = False
+    sort_rules: list[SplitterSortRule3D] = Field(default_factory=list)
 
 
 class SplineControlPoint3D(BaseModel):
@@ -828,6 +839,12 @@ class RecipeBank3D(BaseModel):
     output_item_color: str | None = None
 
 
+class BoundaryCapItem(BaseModel):
+    item_class: str
+    item_name: str
+    color: str
+
+
 class BoundaryCap3D(BaseModel):
     cap_id: str
     pos_m: list[float]
@@ -839,6 +856,9 @@ class BoundaryCap3D(BaseModel):
     item_color: str = "#94a3b8"
     label: str
     detail: str = ""
+    items: list[BoundaryCapItem] = Field(default_factory=list)
+    is_mixed: bool = False
+    station_bay_label: str | None = None
 
 
 class FactoryLayout3D(BaseModel):

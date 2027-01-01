@@ -51,7 +51,79 @@ import {
 // Overlay types aligned with generated OpenAPI schemas in src/types/api.ts.
 export type MachinePortIO3D = components['schemas']['MachinePortIO3D'];
 
-export type BuildingInstance3DWithOverlays = BuildingInstance3D;
+export interface SplitterSortRule3D {
+  output_index: number;
+  direction: 'Left' | 'Center' | 'Right';
+  item_class: string;
+  item_name: string;
+  color: string;
+  is_special?: boolean;
+}
+
+export interface BoundaryCapItem3D {
+  item_class: string;
+  item_name: string;
+  color: string;
+}
+
+export type BuildingInstance3DWithOverlays = BuildingInstance3D & {
+  is_smart_splitter?: boolean;
+  sort_rules?: SplitterSortRule3D[];
+};
+
+export function isSmartSplitterBuilding(
+  b: BuildingInstance3DWithOverlays,
+): boolean {
+  if (b.is_smart_splitter) return true;
+  const cls = (b.building_class || '').toLowerCase();
+  const shortCls = (
+    (b as { short_class?: string }).short_class || ''
+  ).toLowerCase();
+  return (
+    cls.includes('splittersmart') ||
+    cls.includes('splitterprogrammable') ||
+    shortCls === 'build_conveyorattachmentsplittersmart_c' ||
+    shortCls === 'build_conveyorattachmentsplitterprogrammable_c'
+  );
+}
+
+export function getSpecialSortRuleKind(
+  rule: SplitterSortRule3D,
+): 'overflow' | 'any' | 'any_undefined' | 'none' | null {
+  const nameLower = (rule.item_name || '').trim().toLowerCase();
+  const clsLower = (rule.item_class || '').trim().toLowerCase();
+  if (
+    nameLower === 'none' ||
+    clsLower === 'desc_none_c' ||
+    clsLower.includes('fgnonedescriptor') ||
+    clsLower.endsWith('.none')
+  ) {
+    return 'none';
+  }
+  if (
+    nameLower === 'overflow' ||
+    clsLower === 'desc_overflow_c' ||
+    clsLower.includes('fgoverflowdescriptor')
+  ) {
+    return 'overflow';
+  }
+  if (
+    nameLower === 'any undefined' ||
+    clsLower === 'desc_anyundefined_c' ||
+    clsLower.includes('fganyundefineddescriptor')
+  ) {
+    return 'any_undefined';
+  }
+  if (
+    nameLower === 'any' ||
+    nameLower === 'wildcard' ||
+    clsLower === 'desc_wildcard_c' ||
+    clsLower.includes('fgwildcarddescriptor')
+  ) {
+    return 'any';
+  }
+  return rule.is_special ? 'any' : null;
+}
 
 export interface StationVisitingTrain3D {
   train_id: string;
@@ -118,6 +190,9 @@ export interface BoundaryCap3D {
   item_color?: string | null;
   label: string;
   detail?: string | null;
+  items?: BoundaryCapItem3D[];
+  is_mixed?: boolean;
+  station_bay_label?: string | null;
 }
 
 type FactoryLayout3DWithOverlays = FactoryLayout3D & {
@@ -142,6 +217,8 @@ export interface FactoryScene3DProps {
   highlightSets: ItemPathHighlightSets | null;
   selectedEntity: Selected3DEntity | null;
   onSelectEntity: (entity: Selected3DEntity | null) => void;
+  selectedBoundaryCapId?: string | null;
+  onSelectBoundaryCap?: (capId: string | null) => void;
   hoveredTrainId?: string | null;
   onHoverTrain?: (trainId: string | null) => void;
   onSelectTrain?: (trainId: string) => void;
@@ -1947,18 +2024,242 @@ function MachinePortIOPills({
   );
 }
 
+const SPLITTER_DIRECTION_ORDER: ReadonlyArray<'Left' | 'Center' | 'Right'> = [
+  'Left',
+  'Center',
+  'Right',
+];
+
+const SPLITTER_DIRECTION_SHORT: Record<'Left' | 'Center' | 'Right', string> = {
+  Left: 'L',
+  Center: 'C',
+  Right: 'R',
+};
+
+function SmartSplitterTagsLayer({
+  buildings,
+  labelScale,
+  highlightSets,
+  selectedBuildingActorId,
+}: {
+  buildings: BuildingInstance3DWithOverlays[];
+  labelScale: LabelScale3D;
+  highlightSets: ItemPathHighlightSets | null;
+  selectedBuildingActorId: string | null;
+}) {
+  const smartEntries = useMemo(() => {
+    const out: Array<{
+      building: BuildingInstance3DWithOverlays;
+      groups: Array<{
+        direction: 'Left' | 'Center' | 'Right';
+        rules: SplitterSortRule3D[];
+      }>;
+    }> = [];
+
+    for (const b of buildings) {
+      if (!isSmartSplitterBuilding(b)) continue;
+      const rules = b.sort_rules ?? [];
+      if (rules.length === 0) continue;
+
+      const byDir: Record<'Left' | 'Center' | 'Right', SplitterSortRule3D[]> = {
+        Left: [],
+        Center: [],
+        Right: [],
+      };
+      for (const rule of rules) {
+        if (getSpecialSortRuleKind(rule) === 'none') continue;
+        if (
+          rule.direction === 'Left' ||
+          rule.direction === 'Center' ||
+          rule.direction === 'Right'
+        ) {
+          byDir[rule.direction].push(rule);
+        }
+      }
+
+      const groups = SPLITTER_DIRECTION_ORDER.filter(
+        (dir) => byDir[dir].length > 0,
+      ).map((direction) => ({
+        direction,
+        rules: byDir[direction],
+      }));
+
+      if (groups.length > 0) {
+        out.push({ building: b, groups });
+      }
+    }
+
+    return out;
+  }, [buildings]);
+
+  if (smartEntries.length === 0) return null;
+
+  return (
+    <group>
+      {smartEntries.map(({ building, groups }) => {
+        const sy = Math.max(1.0, building.size_m[1] || 2);
+        const isSelected = selectedBuildingActorId === building.actor_id;
+        const isDimmed =
+          highlightSets !== null &&
+          !highlightSets.buildingIds.has(building.actor_id);
+
+        return (
+          <Html
+            key={`smart-splitter-${building.actor_id}`}
+            position={[
+              building.pos_m[0],
+              building.pos_m[1] + sy + 1.35,
+              building.pos_m[2],
+            ]}
+            center
+            zIndexRange={[18, 0]}
+            style={{ pointerEvents: 'none' }}
+          >
+            <div
+              style={getLabelScaleStyle(labelScale)}
+              className={`whitespace-nowrap rounded border px-2 py-0.5 font-mono text-[11px] shadow-md backdrop-blur-sm transition-opacity ${
+                isDimmed ? 'opacity-25' : 'opacity-100'
+              } ${
+                isSelected
+                  ? 'border-sky-400/90 bg-[#071324]/95 text-sky-100'
+                  : 'border-amber-400/55 bg-[#080d16]/92 text-slate-100'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                {groups.map((grp, gIdx) => (
+                  <span
+                    key={grp.direction}
+                    className="inline-flex items-center gap-1"
+                  >
+                    {gIdx > 0 && <span className="text-slate-500">·</span>}
+                    <span className="font-bold text-slate-400">
+                      {SPLITTER_DIRECTION_SHORT[grp.direction]}:
+                    </span>
+                    {grp.rules.slice(0, 2).map((rule, rIdx) => {
+                      const special = getSpecialSortRuleKind(rule);
+                      return (
+                        <span
+                          key={`${rule.item_class}-${rIdx}`}
+                          className="inline-flex items-center gap-1"
+                        >
+                          {rIdx > 0 && <span className="text-slate-500">,</span>}
+                          {special === 'overflow' ? (
+                            <span className="font-semibold text-amber-300">
+                              {rule.item_name || 'Overflow'}
+                            </span>
+                          ) : special === 'any_undefined' ? (
+                            <span className="font-semibold text-fuchsia-300">
+                              {rule.item_name || 'Any Undefined'}
+                            </span>
+                          ) : special === 'any' ? (
+                            <span className="font-semibold text-sky-300">
+                              {rule.item_name || 'Any'}
+                            </span>
+                          ) : (
+                            <>
+                              <span
+                                className="inline-block h-2 w-2 shrink-0 rounded-full"
+                                style={{
+                                  backgroundColor: rule.color || '#94a3b8',
+                                }}
+                              />
+                              <span className="font-medium text-slate-100">
+                                {rule.item_name}
+                              </span>
+                            </>
+                          )}
+                        </span>
+                      );
+                    })}
+                    {grp.rules.length > 2 && (
+                      <span className="text-[10px] text-slate-400">
+                        +{grp.rules.length - 2}
+                      </span>
+                    )}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </Html>
+        );
+      })}
+    </group>
+  );
+}
+
+function parseBoundaryCapDisplay(cap: BoundaryCap3D): {
+  isMixed: boolean;
+  items: BoundaryCapItem3D[];
+  bayLabel: string | null;
+  headerText: string;
+} {
+  const items = cap.items ?? [];
+  const isMixed = Boolean(cap.is_mixed) || items.length >= 2;
+  const rawBay =
+    typeof cap.station_bay_label === 'string' &&
+    cap.station_bay_label.trim().length > 0
+      ? cap.station_bay_label.trim()
+      : null;
+
+  let headerText = (cap.label || '').trim();
+
+  // For mixed caps with explicit item pills, strip redundant ": Item A + Item B" suffix
+  if (isMixed && items.length >= 2) {
+    const colonIdx = headerText.indexOf(':');
+    if (colonIdx > 0) {
+      const suffix = headerText.slice(colonIdx + 1).toLowerCase();
+      const mentionsItems = items.some(
+        (it) => it.item_name && suffix.includes(it.item_name.toLowerCase()),
+      );
+      if (mentionsItems) {
+        headerText = headerText.slice(0, colonIdx).trim();
+      }
+    }
+  }
+
+  let showBayPill = Boolean(rawBay);
+  if (rawBay) {
+    const escaped = rawBay.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const parenRegex = new RegExp(`\\s*\\(${escaped}\\)`, 'i');
+    if (parenRegex.test(headerText)) {
+      headerText = headerText.replace(parenRegex, '').trim();
+    } else if (headerText.toLowerCase().includes(rawBay.toLowerCase())) {
+      showBayPill = false;
+    }
+  }
+
+  return {
+    isMixed,
+    items,
+    bayLabel: showBayPill ? rawBay : null,
+    headerText: headerText || cap.label,
+  };
+}
+
 function BoundaryCapItem({
   cap,
   showLabel,
   labelScale,
+  selected,
+  onSelect,
 }: {
   cap: BoundaryCap3D;
   showLabel: boolean;
   labelScale: LabelScale3D;
+  selected: boolean;
+  onSelect?: (capId: string) => void;
 }) {
-  const color =
-    cap.item_color || (cap.flow_role === 'source' ? '#10b981' : '#f59e0b');
+  const { isMixed, items, bayLabel, headerText } = useMemo(
+    () => parseBoundaryCapDisplay(cap),
+    [cap],
+  );
+  const color = selected
+    ? '#38bdf8'
+    : cap.item_color ||
+      items[0]?.color ||
+      (cap.flow_role === 'source' ? '#10b981' : '#f59e0b');
   const isSource = cap.flow_role === 'source';
+  const isBayUnload = bayLabel?.toUpperCase().includes('UNLOAD') ?? false;
 
   const quat = useMemo(() => {
     const dir = new THREE.Vector3(
@@ -1979,23 +2280,52 @@ function BoundaryCapItem({
   return (
     <group position={cap.pos_m}>
       {/* Sleek glowing WebGL end-cap collar and directional chevron */}
-      <group quaternion={quat}>
+      <group
+        quaternion={quat}
+        onClick={(evt) => {
+          if (!onSelect) return;
+          evt.stopPropagation();
+          onSelect(cap.cap_id);
+        }}
+        onPointerOver={(evt) => {
+          if (!onSelect) return;
+          evt.stopPropagation();
+          document.body.style.cursor = 'pointer';
+        }}
+        onPointerOut={() => {
+          if (!onSelect) return;
+          document.body.style.cursor = 'auto';
+        }}
+      >
         <mesh rotation={[Math.PI * 0.5, 0, 0]}>
           <torusGeometry args={[1.05, 0.22, 10, 22]} />
           <meshStandardMaterial
-            color={color}
-            emissive={color}
-            emissiveIntensity={0.8}
+            color={isMixed && !selected ? '#f59e0b' : color}
+            emissive={isMixed && !selected ? '#f59e0b' : color}
+            emissiveIntensity={isMixed || selected ? 1.0 : 0.8}
             roughness={0.25}
             toneMapped={false}
           />
         </mesh>
+        {/* Dual-ring bright fuchsia halo for mixed / sushi boundary caps */}
+        {(isMixed || selected) && (
+          <mesh rotation={[Math.PI * 0.5, 0, 0]}>
+            <torusGeometry args={[1.58, 0.14, 10, 28]} />
+            <meshStandardMaterial
+              color={selected ? '#38bdf8' : '#e879f9'}
+              emissive={selected ? '#0ea5e9' : '#d946ef'}
+              emissiveIntensity={1.1}
+              roughness={0.2}
+              toneMapped={false}
+            />
+          </mesh>
+        )}
         <mesh position={[0, 1.0, 0]}>
           <coneGeometry args={[0.85, 1.9, 6]} />
           <meshStandardMaterial
-            color={color}
-            emissive={color}
-            emissiveIntensity={0.9}
+            color={isMixed && !selected ? '#e879f9' : color}
+            emissive={isMixed && !selected ? '#d946ef' : color}
+            emissiveIntensity={0.95}
             roughness={0.2}
             toneMapped={false}
           />
@@ -2014,16 +2344,22 @@ function BoundaryCapItem({
       {/* Compact floating boundary source/sink label */}
       {showLabel && (
         <Html
-          position={[0, 3.0, 0]}
+          position={[0, isMixed ? 3.5 : 3.0, 0]}
           center
           zIndexRange={[20, 0]}
           style={{ pointerEvents: 'none' }}
         >
           <div
             style={getLabelScaleStyle(labelScale)}
-            className="whitespace-nowrap rounded border border-[#2a3f5f] bg-[#080d16]/92 px-2.5 py-1 font-mono text-xs shadow-lg backdrop-blur-sm"
+            className={`rounded border px-2.5 py-1.5 font-mono text-xs shadow-lg backdrop-blur-sm ${
+              isMixed
+                ? 'max-w-[360px] border-fuchsia-400/75 bg-[#0b0d1a]/95'
+                : selected
+                  ? 'whitespace-nowrap border-sky-400 bg-[#071324]/95'
+                  : 'whitespace-nowrap border-[#2a3f5f] bg-[#080d16]/92'
+            }`}
           >
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <span
                 className={`rounded px-1.5 py-0.5 text-[11px] font-bold leading-none ${
                   isSource
@@ -2031,16 +2367,59 @@ function BoundaryCapItem({
                     : 'bg-amber-500/20 text-amber-300'
                 }`}
               >
-                {isSource ? 'SRC' : 'SINK'}
+                {isSource ? '-> SRC' : 'SINK ->'}
               </span>
-              <span
-                className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
-                style={{ backgroundColor: color }}
-              />
-              <span className="font-semibold text-slate-100">{cap.label}</span>
+              {isMixed && (
+                <span className="rounded border border-fuchsia-400/70 bg-gradient-to-r from-amber-500/25 to-fuchsia-500/30 px-1.5 py-0.5 text-[11px] font-bold leading-none text-fuchsia-200">
+                  SUSHI
+                </span>
+              )}
+              {!isMixed && (
+                <span
+                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: color }}
+                />
+              )}
+              <span className="font-semibold text-slate-100">{headerText}</span>
+              {bayLabel && (
+                <span
+                  className={`rounded border px-1.5 py-0.5 text-[10px] font-bold leading-none ${
+                    isBayUnload
+                      ? 'border-sky-400/55 bg-sky-500/20 text-sky-200'
+                      : 'border-emerald-400/55 bg-emerald-500/20 text-emerald-200'
+                  }`}
+                >
+                  {bayLabel}
+                </span>
+              )}
             </div>
+            {isMixed && items.length > 0 && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                {items.map((item, idx) => (
+                  <span
+                    key={`${item.item_class}-${idx}`}
+                    className="inline-flex items-center gap-1"
+                  >
+                    {idx > 0 && (
+                      <span className="text-[11px] font-bold text-amber-300/90">
+                        +
+                      </span>
+                    )}
+                    <span className="inline-flex items-center gap-1 rounded border border-slate-700/85 bg-slate-900/90 px-1.5 py-0.5 text-[11px] font-medium text-slate-100">
+                      <span
+                        className="inline-block h-2 w-2 shrink-0 rounded-full"
+                        style={{ backgroundColor: item.color || '#94a3b8' }}
+                      />
+                      <span>{item.item_name}</span>
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
             {cap.detail && (
-              <div className="mt-0.5 text-[11px] text-slate-300">{cap.detail}</div>
+              <div className="mt-0.5 text-[11px] text-slate-300">
+                {cap.detail}
+              </div>
             )}
           </div>
         </Html>
@@ -2054,11 +2433,15 @@ function BoundaryCapsLayer({
   labelMode,
   labelScale,
   elevationBounds,
+  selectedBoundaryCapId,
+  onSelectBoundaryCap,
 }: {
   caps: BoundaryCap3D[];
   labelMode: LabelMode3D;
   labelScale: LabelScale3D;
   elevationBounds: FloorElevationBounds | null;
+  selectedBoundaryCapId: string | null;
+  onSelectBoundaryCap?: (capId: string | null) => void;
 }) {
   const visibleCaps = useMemo(() => {
     if (!elevationBounds) return caps;
@@ -2079,6 +2462,12 @@ function BoundaryCapsLayer({
           cap={cap}
           showLabel={labelMode !== 'off'}
           labelScale={labelScale}
+          selected={selectedBoundaryCapId === cap.cap_id}
+          onSelect={
+            onSelectBoundaryCap
+              ? (capId) => onSelectBoundaryCap(capId)
+              : undefined
+          }
         />
       ))}
     </group>
@@ -2101,6 +2490,8 @@ function SceneContents({
   highlightSets,
   selectedEntity,
   onSelectEntity,
+  selectedBoundaryCapId = null,
+  onSelectBoundaryCap,
   hoveredTrainId = null,
   onHoverTrain,
   onSelectTrain,
@@ -2416,6 +2807,18 @@ function SceneContents({
           labelMode={effectiveLabelMode}
           labelScale={labelScale}
           elevationBounds={elevationBounds}
+          selectedBoundaryCapId={selectedBoundaryCapId}
+          onSelectBoundaryCap={onSelectBoundaryCap}
+        />
+      )}
+
+      {/* Compact screen-space filter tags above Smart / Programmable Splitters */}
+      {!isDiagnosticFocus && effectiveLabelMode !== 'off' && (
+        <SmartSplitterTagsLayer
+          buildings={extVisibleBuildings}
+          labelScale={labelScale}
+          highlightSets={highlightSets}
+          selectedBuildingActorId={selectedBuildingActorId}
         />
       )}
 
@@ -2490,7 +2893,7 @@ function SceneContents({
 }
 
 export function FactoryScene3D(props: FactoryScene3DProps) {
-  const { onContextLost, onSelectEntity } = props;
+  const { onContextLost, onSelectEntity, onSelectBoundaryCap } = props;
 
   return (
     <Canvas
@@ -2501,7 +2904,10 @@ export function FactoryScene3D(props: FactoryScene3DProps) {
         powerPreference: 'high-performance',
         alpha: false,
       }}
-      onPointerMissed={() => onSelectEntity(null)}
+      onPointerMissed={() => {
+        onSelectEntity(null);
+        onSelectBoundaryCap?.(null);
+      }}
       onCreated={({ gl }) => {
         const canvas = gl.domElement;
         const handleLost = (evt: Event) => {

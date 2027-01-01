@@ -42,6 +42,7 @@ from app.parser.domain_extract import (
 from app.parser.save_model import SaveWorld
 from app.schemas import (
     BoundaryCap3D,
+    BoundaryCapItem,
     Bounds3D,
     BuildingInstance3D,
     FactoryDetail,
@@ -61,6 +62,7 @@ from app.schemas import (
     RecipeBank3D,
     SplineControlPoint3D,
     SplineFlow3D,
+    SplitterSortRule3D,
     StationBay3D,
     StationOverlay3D,
     StationVisitingTrain3D,
@@ -124,6 +126,87 @@ _SPLITTER_SPECIAL_SHORT: frozenset[str] = frozenset(
         "FGNoneDescriptor",
     }
 )
+
+_SMART_SPLITTER_CLASSES: frozenset[str] = frozenset(
+    {
+        "Build_ConveyorAttachmentSplitterSmart_C",
+        "Build_ConveyorAttachmentSplitterProgrammable_C",
+    }
+)
+
+# Verified against Satisfactory UE local splitter port coordinates on latest.sav:
+# Input1 = (-100, 0, 0), Output1 = (+100, 0, 0) Center,
+# Output2 = (0, +100, 0) Right (Unreal +Y), Output3 = (0, -100, 0) Left (Unreal -Y).
+_SPLITTER_OUTPUT_DIR: dict[int, Literal["Left", "Center", "Right"]] = {
+    0: "Center",
+    1: "Right",
+    2: "Left",
+}
+
+_SPLITTER_DIR_ORDER: dict[str, int] = {
+    "Left": 0,
+    "Center": 1,
+    "Right": 2,
+}
+
+_SPLITTER_SPECIAL_META: dict[str, tuple[str, str]] = {
+    "Desc_Overflow_C": ("Overflow", "#f59e0b"),
+    "FGOverflowDescriptor": ("Overflow", "#f59e0b"),
+    "Desc_Wildcard_C": ("Any", "#94a3b8"),
+    "FGWildCardDescriptor": ("Any", "#94a3b8"),
+    "Desc_AnyUndefined_C": ("Any Undefined", "#a78bfa"),
+    "FGAnyUndefinedDescriptor": ("Any Undefined", "#a78bfa"),
+    "Desc_None_C": ("None", "#475569"),
+    "FGNoneDescriptor": ("None", "#475569"),
+}
+
+
+def _build_splitter_sort_rules(
+    b: FactoryBuildingData,
+    catalog: GameCatalog,
+) -> tuple[bool, list[SplitterSortRule3D]]:
+    """Build human-readable SplitterSortRule3D entries for smart/programmable splitters."""
+    is_smart = b.short_class in _SMART_SPLITTER_CLASSES
+    if not is_smart:
+        return False, []
+    rules_out: list[SplitterSortRule3D] = []
+    for rule in b.sort_rules:
+        raw_short = short_class_name(rule.item_class)
+        if not raw_short:
+            continue
+        direction: Literal["Left", "Center", "Right"] = _SPLITTER_OUTPUT_DIR.get(
+            rule.output_index, "Center"
+        )
+        if raw_short in _SPLITTER_SPECIAL_META:
+            disp_name, color = _SPLITTER_SPECIAL_META[raw_short]
+            rules_out.append(
+                SplitterSortRule3D(
+                    output_index=rule.output_index,
+                    direction=direction,
+                    item_class=raw_short,
+                    item_name=disp_name,
+                    color=color,
+                    is_special=True,
+                )
+            )
+        else:
+            item_short, disp_name, _ru, _iu, color, _stack = _lookup_item_meta(
+                catalog, raw_short
+            )
+            rules_out.append(
+                SplitterSortRule3D(
+                    output_index=rule.output_index,
+                    direction=direction,
+                    item_class=item_short,
+                    item_name=disp_name,
+                    color=color,
+                    is_special=False,
+                )
+            )
+    rules_out.sort(
+        key=lambda r: (_SPLITTER_DIR_ORDER.get(r.direction, 1), r.is_special, r.item_name)
+    )
+    return True, rules_out
 
 
 def load_building_specs_3d(path: Path | None = None) -> dict[str, Any]:
@@ -716,6 +799,7 @@ def build_factory_layout3d(
     pipe_adj: dict[str, set[str]] = defaultdict(set)
     dir_out: dict[str, list[tuple[str, str]]] = defaultdict(list)
     dir_in: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    dir_in_src_port: dict[str, list[tuple[str, str]]] = defaultdict(list)
     seen_dir: set[tuple[str, str, str]] = set()
 
     for fc in extracted.factory_connections:
@@ -737,12 +821,14 @@ def build_factory_layout3d(
                 seen_dir.add(key)
                 dir_out[u].append((v, suf_u))
                 dir_in[v].append((u, suf_v))
+                dir_in_src_port[v].append((u, suf_u))
         elif role_v == "out" and role_u in ("in", "any"):
             key = (v, u, suf_v)
             if key not in seen_dir:
                 seen_dir.add(key)
                 dir_out[v].append((u, suf_v))
                 dir_in[u].append((v, suf_u))
+                dir_in_src_port[u].append((v, suf_v))
 
     net_id_to_fluid: dict[int, str] = {}
     for pn in extracted.pipe_networks:
@@ -1077,6 +1163,21 @@ def build_factory_layout3d(
             elif aid in kept_intermediates or aid in nearby_extractor_ids:
                 solid_fwd_q.append((aid, ic))
 
+    # Seed outgoing belts of smart/programmable splitters that specify a single concrete item
+    for aid in kept_scope:
+        b_sp = extracted.buildings_by_id.get(aid)
+        if b_sp is not None and b_sp.short_class in _SMART_SPLITTER_CLASSES and b_sp.sort_rules:
+            port_specific: dict[str, list[str]] = defaultdict(list)
+            for rule in b_sp.sort_rules:
+                r_short = short_class_name(rule.item_class)
+                if r_short and r_short not in _SPLITTER_SPECIAL_SHORT:
+                    port_specific[f"Output{rule.output_index + 1}"].append(r_short)
+            for dst, suf in dir_out.get(aid, ()):
+                spec_items = port_specific.get(suf, [])
+                if len(spec_items) == 1 and dst in kept_scope and dst not in local_item_map:
+                    local_item_map[dst] = spec_items[0]
+                    solid_fwd_q.append((dst, spec_items[0]))
+
     seen_sfwd: set[tuple[str, str]] = set()
     while solid_fwd_q:
         cur, item = solid_fwd_q.popleft()
@@ -1183,6 +1284,8 @@ def build_factory_layout3d(
         elif b.category == "extractor":
             out_cls, out_col, outputs_io = _build_extractor_port_io(ext_det, b, catalog)
 
+        is_smart_splitter, splitter_sort_rules = _build_splitter_sort_rules(b, catalog)
+
         health_val: MachineHealthStatus = (
             md.health_status
             if md is not None
@@ -1228,6 +1331,8 @@ def build_factory_layout3d(
             output_item_color=out_col,
             inputs_io=inputs_io,
             outputs_io=outputs_io,
+            is_smart_splitter=is_smart_splitter,
+            sort_rules=splitter_sort_rules,
         )
         instances.append(inst)
         instance_by_actor[b.actor_id] = inst
@@ -1499,13 +1604,201 @@ def build_factory_layout3d(
     factory_by_id: dict[str, FactoryDetail] = {
         f.factory_id: f for f in (analysis.all_factories or analysis.factories)
     }
-    platform_to_station_name: dict[str, str] = {}
+    platform_to_station_info: dict[str, tuple[str, int]] = {}
     for st in extracted.stations:
-        for pid in st.platform_chain:
-            platform_to_station_name[pid] = st.name
+        for bay_idx, pid in enumerate(st.platform_chain, start=1):
+            platform_to_station_info[pid] = (st.name, bay_idx)
 
     net_in_items = set(analysis.net_item_flows.get(factory_id, {}).get("max_inputs", {}).keys())
     net_out_items = set(analysis.net_item_flows.get(factory_id, {}).get("max_outputs", {}).keys())
+
+    def _collect_cap_items(
+        inside_node: str,
+        outside_node: str,
+        flow_role: Literal["source", "sink"],
+        cap_kind: Literal["belt", "pipe"],
+        inferred_ic: str | None,
+    ) -> list[BoundaryCapItem]:
+        """Collect all distinct real items carried across a factory-boundary conduit.
+
+        For incoming belts/lifts, walks downstream across belts, lifts, passthroughs,
+        storages, and chained Smart/Programmable Splitters to detect sushi/mixed lines.
+        For outgoing belts/lifts, walks upstream across mergers/conduits/splitters to
+        collect distinct real products fed onto the outgoing line.
+        """
+        ordered_classes: list[str] = []
+        seen_classes: set[str] = set()
+
+        def _add_real(raw_ic: str | None) -> None:
+            if not raw_ic:
+                return
+            short = short_class_name(raw_ic)
+            if not short or short in _SPLITTER_SPECIAL_SHORT or short in seen_classes:
+                return
+            seen_classes.add(short)
+            ordered_classes.append(short)
+
+        if cap_kind == "pipe":
+            _add_real(inferred_ic)
+        elif flow_role == "source":
+            # Trace downstream inside the factory across conduits and chained splitters
+            q_dn: deque[tuple[str, int]] = deque([(inside_node, 0)])
+            seen_dn: set[str] = {outside_node, inside_node}
+            while q_dn:
+                cur, depth = q_dn.popleft()
+                b_cur = extracted.buildings_by_id.get(cur)
+                if b_cur is not None:
+                    if b_cur.category == "production":
+                        if b_cur.recipe_class:
+                            rec = _lookup_recipe(catalog, b_cur.recipe_class)
+                            if rec:
+                                solid_ings = [
+                                    short_class_name(str(i.get("item_class", "")))
+                                    for i in rec.get("ingredients", [])
+                                    if i.get("unit") != "m3" and i.get("item_class")
+                                ]
+                                if len(solid_ings) == 1:
+                                    _add_real(solid_ings[0])
+                        continue
+                    if b_cur.category in ("generator", "sink", "extractor"):
+                        continue
+                    if b_cur.category == "merger":
+                        # Do not cross a multi-input merger; other branches may carry unrelated items
+                        distinct_ins = {src for src, _ in dir_in.get(cur, ())}
+                        if len(distinct_ins) > 1:
+                            continue
+                    if b_cur.short_class in _SMART_SPLITTER_CLASSES and b_cur.sort_rules:
+                        # Collect all real sorted items on this smart/programmable splitter
+                        port_rule_shorts: dict[str, list[str]] = defaultdict(list)
+                        sorted_rules = sorted(
+                            b_cur.sort_rules,
+                            key=lambda r: (
+                                _SPLITTER_DIR_ORDER.get(
+                                    _SPLITTER_OUTPUT_DIR.get(r.output_index, "Center"), 1
+                                ),
+                                short_class_name(r.item_class),
+                            ),
+                        )
+                        for rule in sorted_rules:
+                            r_short = short_class_name(rule.item_class)
+                            if r_short:
+                                port_rule_shorts[f"Output{rule.output_index + 1}"].append(r_short)
+                                if r_short not in _SPLITTER_SPECIAL_SHORT:
+                                    _add_real(r_short)
+                        if depth < 32:
+                            for nxt, suf in dir_out.get(cur, ()):
+                                if nxt in seen_dn or nxt in extracted.platforms_by_id:
+                                    continue
+                                p_rules = port_rule_shorts.get(suf, [])
+                                if p_rules and all(
+                                    r in ("Desc_None_C", "FGNoneDescriptor") for r in p_rules
+                                ):
+                                    continue
+                                # If this output port already specifies a concrete item and does not
+                                # chain into another smart splitter, avoid pulling unrelated items
+                                seen_dn.add(nxt)
+                                q_dn.append((nxt, depth + 1))
+                        continue
+                if cur in extracted.platforms_by_id:
+                    continue
+                if depth >= 32:
+                    continue
+                for nxt, _ in dir_out.get(cur, ()):
+                    if nxt not in seen_dn and nxt not in extracted.platforms_by_id:
+                        seen_dn.add(nxt)
+                        q_dn.append((nxt, depth + 1))
+                for pt_nb in passthrough_links_belt.get(cur, ()):
+                    if pt_nb not in seen_dn:
+                        seen_dn.add(pt_nb)
+                        q_dn.append((pt_nb, depth + 1))
+            _add_real(inferred_ic)
+        else:
+            # Outgoing (sink) belt/lift: trace upstream inside the factory
+            q_up: deque[tuple[str, int]] = deque([(inside_node, 0)])
+            seen_up: set[str] = {outside_node, inside_node}
+            while q_up:
+                cur, depth = q_up.popleft()
+                b_cur = extracted.buildings_by_id.get(cur)
+                if b_cur is not None:
+                    if b_cur.category == "production":
+                        if b_cur.recipe_class:
+                            rec = _lookup_recipe(catalog, b_cur.recipe_class)
+                            if rec:
+                                solid_prods = [
+                                    short_class_name(str(p.get("item_class", "")))
+                                    for p in rec.get("products", [])
+                                    if p.get("unit") != "m3" and p.get("item_class")
+                                ]
+                                if len(solid_prods) == 1:
+                                    _add_real(solid_prods[0])
+                        continue
+                    if b_cur.category == "extractor":
+                        ed = extractor_detail_by_id.get(cur)
+                        _add_real(
+                            (ed.resource_class if ed else None)
+                            or local_item_map.get(cur)
+                            or (
+                                b_cur.output_inventory[0].item_short_class
+                                if b_cur.output_inventory
+                                else None
+                            )
+                        )
+                        continue
+                    if b_cur.category in ("generator", "sink"):
+                        continue
+                if cur in extracted.platforms_by_id:
+                    plat = extracted.platforms_by_id[cur]
+                    _add_real(local_item_map.get(cur))
+                    for inv in plat.inventory:
+                        _add_real(inv.item_short_class)
+                    continue
+                if depth >= 32:
+                    continue
+                for src, src_port in dir_in_src_port.get(cur, ()):
+                    if src in seen_up:
+                        continue
+                    b_src = extracted.buildings_by_id.get(src)
+                    if (
+                        b_src is not None
+                        and b_src.short_class in _SMART_SPLITTER_CLASSES
+                        and b_src.sort_rules
+                    ):
+                        port_rules = [
+                            short_class_name(r.item_class)
+                            for r in b_src.sort_rules
+                            if f"Output{r.output_index + 1}" == src_port and r.item_class
+                        ]
+                        specific = [r for r in port_rules if r not in _SPLITTER_SPECIAL_SHORT]
+                        if specific:
+                            for s_ic in specific:
+                                _add_real(s_ic)
+                            continue
+                        if port_rules and all(
+                            r in ("Desc_None_C", "FGNoneDescriptor") for r in port_rules
+                        ):
+                            continue
+                    seen_up.add(src)
+                    q_up.append((src, depth + 1))
+                for pt_nb in passthrough_links_belt.get(cur, ()):
+                    if pt_nb not in seen_up:
+                        seen_up.add(pt_nb)
+                        q_up.append((pt_nb, depth + 1))
+            _add_real(inferred_ic)
+
+        result_items: list[BoundaryCapItem] = []
+        for raw_ic in ordered_classes:
+            short, display, rate_unit, _iu, color, _stack = _lookup_item_meta(catalog, raw_ic)
+            result_items.append(
+                BoundaryCapItem(item_class=short, item_name=display, color=color)
+            )
+            if short not in legend_items:
+                legend_items[short] = ItemColorLegend(
+                    item_class=short,
+                    display_name=display,
+                    color=color,
+                    unit=rate_unit,
+                )
+        return result_items
 
     def _trace_beyond_boundary(
         inside_node: str, outside_node: str
@@ -1661,7 +1954,7 @@ def build_factory_layout3d(
     emitted_cap_sigs: list[tuple[str, str, str, list[float]]] = []
     cap_seq = 0
 
-    for inside_n, outside_n in active_boundary_edges:
+    for inside_n, outside_n in sorted(active_boundary_edges):
         if (inside_n, outside_n) in seen_boundary_pairs:
             continue
         seen_boundary_pairs.add((inside_n, outside_n))
@@ -1697,31 +1990,13 @@ def build_factory_layout3d(
             item_cls, item_name, rate_unit, item_col = None, None, "items/min", "#94a3b8"
 
         flow_role: Literal["source", "sink"]
-        label: str
-        detail_str = ""
-
+        station_bay_label: str | None = None
         if exts_found:
             flow_role = "source"
-            res_lbl = item_name or exts_found[0].resource_name
-            by_bldg = Counter(e.building_name for e in exts_found)
-            top_bldg, _ = by_bldg.most_common(1)[0]
-            avg_clk = sum(e.clock_pct for e in exts_found) / len(exts_found)
-            if len(by_bldg) == 1:
-                label = f"{res_lbl}: {len(exts_found)}x {top_bldg} @ {avg_clk:.0f}%"
-            else:
-                label = f"{res_lbl}: {len(exts_found)}x Extractor @ {avg_clk:.0f}%"
-            tot_r = sum(e.rate_per_min for e in exts_found)
-            min_d = min(e.distance_m for e in exts_found)
-            u_str = "m3/min" if cap_kind == "pipe" else "items/min"
-            detail_str = f"{tot_r:.0f} {u_str} ({min_d:.0f}m away)"
         elif sink_found:
             flow_role = "sink"
-            label = "To AWESOME Sink"
-            detail_str = item_name or "Overflow"
         elif facs_found:
             ofid, belt_out_flag = facs_found[0]
-            ofac = factory_by_id.get(ofid)
-            oname = ofac.name if ofac else ofid
             other_out_items = set(
                 analysis.net_item_flows.get(ofid, {}).get("max_outputs", {}).keys()
             )
@@ -1739,14 +2014,76 @@ def build_factory_layout3d(
                     flow_role = "source"
             else:
                 flow_role = "sink" if belt_out_flag else "source"
-            label = f"To {oname}" if flow_role == "sink" else f"From {oname}"
-            detail_str = item_name or ("Pipeline" if cap_kind == "pipe" else "Conveyor")
         else:
             pid, is_load = plats_found[0]
-            st_nm = platform_to_station_name.get(pid, "Train Station")
             flow_role = "sink" if is_load else "source"
-            label = f"To {st_nm}" if flow_role == "sink" else f"From {st_nm}"
-            detail_str = item_name or ("Fluid Platform" if cap_kind == "pipe" else "Freight Platform")
+
+        cap_items = _collect_cap_items(inside_n, outside_n, flow_role, cap_kind, item_cls)
+        is_mixed = len(cap_items) >= 2
+        if cap_items:
+            item_cls = cap_items[0].item_class
+            item_name = cap_items[0].item_name
+            item_col = cap_items[0].color
+        items_joined = " + ".join(it.item_name for it in cap_items)
+
+        label: str
+        detail_str = ""
+
+        if exts_found:
+            res_lbl = items_joined if is_mixed else (item_name or exts_found[0].resource_name)
+            by_bldg = Counter(e.building_name for e in exts_found)
+            top_bldg, _ = by_bldg.most_common(1)[0]
+            avg_clk = sum(e.clock_pct for e in exts_found) / len(exts_found)
+            if len(by_bldg) == 1:
+                label = f"{res_lbl}: {len(exts_found)}x {top_bldg} @ {avg_clk:.0f}%"
+            else:
+                label = f"{res_lbl}: {len(exts_found)}x Extractor @ {avg_clk:.0f}%"
+            tot_r = sum(e.rate_per_min for e in exts_found)
+            min_d = min(e.distance_m for e in exts_found)
+            u_str = "m3/min" if cap_kind == "pipe" else "items/min"
+            detail_str = f"{tot_r:.0f} {u_str} ({min_d:.0f}m away)"
+        elif sink_found:
+            if is_mixed:
+                label = f"To AWESOME Sink: {items_joined}"
+                detail_str = items_joined
+            else:
+                label = "To AWESOME Sink"
+                detail_str = item_name or "Overflow"
+        elif facs_found:
+            ofid, _belt_out_flag = facs_found[0]
+            ofac = factory_by_id.get(ofid)
+            oname = ofac.name if ofac else ofid
+            base_lbl = f"To {oname}" if flow_role == "sink" else f"From {oname}"
+            if is_mixed:
+                label = f"{base_lbl}: {items_joined}"
+                detail_str = items_joined
+            else:
+                label = base_lbl
+                detail_str = item_name or ("Pipeline" if cap_kind == "pipe" else "Conveyor")
+        else:
+            pid, is_load = plats_found[0]
+            st_info = platform_to_station_info.get(pid)
+            if st_info is not None:
+                st_nm, bay_num = st_info
+                plat_obj = extracted.platforms_by_id.get(pid)
+                if plat_obj is not None and plat_obj.is_in_load_mode is not None:
+                    mode_word = "LOAD" if plat_obj.is_in_load_mode else "UNLOAD"
+                else:
+                    mode_word = "LOAD" if is_load else "UNLOAD"
+                station_bay_label = f"Bay {bay_num} {mode_word}"
+            else:
+                st_nm = "Train Station"
+            base_lbl = f"To {st_nm}" if flow_role == "sink" else f"From {st_nm}"
+            if station_bay_label:
+                base_lbl = f"{base_lbl} ({station_bay_label})"
+            if is_mixed:
+                label = f"{base_lbl}: {items_joined}"
+                detail_str = items_joined
+            else:
+                label = base_lbl
+                detail_str = item_name or (
+                    "Fluid Platform" if cap_kind == "pipe" else "Freight Platform"
+                )
 
         cap_pos, cap_dir = _cap_geometry(inside_n, outside_n)
         # Deduplicate nearby caps with the same role/kind/label (wider radius for shared manifolds)
@@ -1774,6 +2111,9 @@ def build_factory_layout3d(
                 item_color=item_col,
                 label=label,
                 detail=detail_str,
+                items=cap_items,
+                is_mixed=is_mixed,
+                station_bay_label=station_bay_label,
             )
         )
 

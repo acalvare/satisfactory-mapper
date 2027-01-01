@@ -50,7 +50,14 @@ import {
   formatNumber,
 } from '../../components/telemetry';
 import { FactoryFlow2D } from './FactoryFlow2D';
-import { FactoryScene3D } from './FactoryScene3D';
+import {
+  FactoryScene3D,
+  getSpecialSortRuleKind,
+  isSmartSplitterBuilding,
+  type BoundaryCap3D,
+  type BuildingInstance3DWithOverlays,
+  type SplitterSortRule3D,
+} from './FactoryScene3D';
 import {
   computeOverlayBounds,
   extractFixOverlays,
@@ -254,6 +261,7 @@ function InspectorSidePanel({
   machineDetail,
   spline,
   lift,
+  boundaryCap,
   layout,
   highlightedItemClass,
   onHighlightItem,
@@ -263,12 +271,51 @@ function InspectorSidePanel({
   machineDetail: MachineDetail | null;
   spline: SplineFlow3D | null;
   lift: LiftFlow3D | null;
+  boundaryCap: BoundaryCap3D | null;
   layout: FactoryLayout3D;
   highlightedItemClass: string | null;
   onHighlightItem: (itemClass: string | null) => void;
   onClose: () => void;
 }) {
-  if (!building && !spline && !lift) return null;
+  if (!building && !spline && !lift && !boundaryCap) return null;
+
+  const extBuilding = building as BuildingInstance3DWithOverlays | null;
+  const isSmartSplitter = Boolean(
+    extBuilding &&
+      (isSmartSplitterBuilding(extBuilding) ||
+        (extBuilding.sort_rules?.length ?? 0) > 0),
+  );
+  const isProgrammableSplitter = Boolean(
+    extBuilding &&
+      ((extBuilding.building_class || '').toLowerCase().includes('programmable') ||
+        (extBuilding.building_name || '').toLowerCase().includes('programmable')),
+  );
+
+  const rulesByDirection: Record<'Left' | 'Center' | 'Right', SplitterSortRule3D[]> = {
+    Left: [],
+    Center: [],
+    Right: [],
+  };
+  if (extBuilding?.sort_rules) {
+    for (const rule of extBuilding.sort_rules) {
+      if (
+        rule.direction === 'Left' ||
+        rule.direction === 'Center' ||
+        rule.direction === 'Right'
+      ) {
+        rulesByDirection[rule.direction].push(rule);
+      }
+    }
+  }
+
+  const capItems = boundaryCap?.items ?? [];
+  const capIsMixed = Boolean(boundaryCap && (boundaryCap.is_mixed || capItems.length >= 2));
+  const capBayLabel =
+    boundaryCap &&
+    typeof boundaryCap.station_bay_label === 'string' &&
+    boundaryCap.station_bay_label.trim().length > 0
+      ? boundaryCap.station_bay_label.trim()
+      : null;
 
   const buildingArchetype = building
     ? classifyBuildingArchetype(
@@ -290,14 +337,22 @@ function InspectorSidePanel({
                 ? spline.kind === 'pipe'
                   ? 'Pipeline Segment'
                   : 'Conveyor Belt'
-                : 'Conveyor Lift'}
+                : lift
+                  ? 'Conveyor Lift'
+                  : boundaryCap
+                    ? `${boundaryCap.flow_role === 'source' ? 'Boundary Source' : 'Boundary Sink'} / ${
+                        boundaryCap.kind === 'pipe' ? 'Pipeline' : 'Conveyor Belt'
+                      }`
+                    : ''}
           </div>
           <h3 className="truncate text-sm font-semibold text-slate-100">
             {building
               ? building.building_name
               : spline
                 ? `${spline.kind === 'pipe' ? 'Pipeline' : 'Conveyor Belt'} Mk.${spline.tier}`
-                : `Conveyor Lift Mk.${lift?.tier ?? 1}`}
+                : lift
+                  ? `Conveyor Lift Mk.${lift.tier}`
+                  : boundaryCap?.label ?? ''}
           </h3>
         </div>
         <button
@@ -315,6 +370,11 @@ function InspectorSidePanel({
           <>
             <div className="flex flex-wrap items-center gap-2">
               <HealthBadge status={building.health_status} />
+              {isSmartSplitter && (
+                <span className="rounded border border-fuchsia-400/55 bg-fuchsia-500/15 px-2 py-0.5 font-mono text-[11px] font-semibold text-fuchsia-200">
+                  {isProgrammableSplitter ? 'Programmable Splitter' : 'Smart Splitter'}
+                </span>
+              )}
               {building.health_status === 'unpowered' && (
                 <InferredBadge
                   label="unpowered inferred"
@@ -325,6 +385,114 @@ function InspectorSidePanel({
                 <InferredBadge key={flag} label={flag} />
               ))}
             </div>
+
+            {isSmartSplitter && (
+              <div className="cad-surface space-y-2.5 rounded border border-amber-500/35 bg-[#0c1422] p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="font-mono text-[11px] font-semibold uppercase tracking-wider text-amber-300">
+                    Smart Splitter Output Rules
+                  </div>
+                  <span className="rounded border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+                    {isProgrammableSplitter ? 'Multi-Rule' : '3 Outputs'}
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {(['Left', 'Center', 'Right'] as const).map((dir) => {
+                    const dirRules = rulesByDirection[dir];
+                    return (
+                      <div
+                        key={dir}
+                        className="flex items-start gap-2 rounded border border-[#1e2a3d] bg-[#080d16]/85 px-2.5 py-2"
+                      >
+                        <span className="mt-0.5 w-14 shrink-0 font-mono text-[11px] font-bold uppercase text-slate-400">
+                          {dir}
+                        </span>
+                        <div className="flex min-w-0 flex-1 flex-wrap gap-1.5">
+                          {dirRules.length === 0 ? (
+                            <span className="rounded border border-slate-700/80 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[11px] text-slate-400">
+                              None
+                            </span>
+                          ) : (
+                            dirRules.map((rule, rIdx) => {
+                              const special = getSpecialSortRuleKind(rule);
+                              if (special === 'overflow') {
+                                return (
+                                  <span
+                                    key={`${rule.item_class}-${rIdx}`}
+                                    className="rounded border border-amber-400/60 bg-amber-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-200"
+                                  >
+                                    {rule.item_name || 'Overflow'}
+                                  </span>
+                                );
+                              }
+                              if (special === 'any_undefined') {
+                                return (
+                                  <span
+                                    key={`${rule.item_class}-${rIdx}`}
+                                    className="rounded border border-fuchsia-400/60 bg-fuchsia-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-fuchsia-200"
+                                  >
+                                    {rule.item_name || 'Any Undefined'}
+                                  </span>
+                                );
+                              }
+                              if (special === 'any') {
+                                return (
+                                  <span
+                                    key={`${rule.item_class}-${rIdx}`}
+                                    className="rounded border border-sky-400/60 bg-sky-500/20 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-sky-200"
+                                  >
+                                    {rule.item_name || 'Any'}
+                                  </span>
+                                );
+                              }
+                              if (special === 'none') {
+                                return (
+                                  <span
+                                    key={`${rule.item_class}-${rIdx}`}
+                                    className="rounded border border-slate-700/80 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[11px] text-slate-400"
+                                  >
+                                    {rule.item_name || 'None'}
+                                  </span>
+                                );
+                              }
+                              const isHighlighted =
+                                highlightedItemClass === rule.item_class;
+                              return (
+                                <button
+                                  key={`${rule.item_class}-${rIdx}`}
+                                  type="button"
+                                  onClick={() =>
+                                    onHighlightItem(
+                                      isHighlighted ? null : rule.item_class,
+                                    )
+                                  }
+                                  title="Click to highlight this item path in 3D"
+                                  className={`inline-flex max-w-full items-center gap-1.5 rounded border px-1.5 py-0.5 font-mono text-[11px] transition ${
+                                    isHighlighted
+                                      ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                                      : 'border-slate-700 bg-slate-900/90 text-slate-100 hover:border-sky-400/70'
+                                  }`}
+                                >
+                                  <span
+                                    className="h-2.5 w-2.5 shrink-0 rounded-full"
+                                    style={{
+                                      backgroundColor: rule.color || '#94a3b8',
+                                    }}
+                                  />
+                                  <span className="truncate">
+                                    {rule.item_name}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="cad-surface space-y-1.5 rounded p-3">
               <div className="font-mono text-[11px] uppercase text-slate-400">Active Recipe</div>
@@ -650,6 +818,113 @@ function InspectorSidePanel({
               </div>
               <div className="truncate pt-1 text-[11px] text-slate-500" title={lift.actor_id}>
                 {lift.actor_id}
+              </div>
+            </div>
+          </>
+        )}
+
+        {boundaryCap && (
+          <>
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                  boundaryCap.flow_role === 'source'
+                    ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                    : 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                }`}
+              >
+                {boundaryCap.flow_role === 'source' ? 'Incoming Source' : 'Outgoing Sink'}
+              </span>
+              {capIsMixed && (
+                <span className="rounded border border-fuchsia-400/65 bg-fuchsia-500/20 px-2 py-0.5 font-mono text-[11px] font-semibold text-fuchsia-200">
+                  Mixed / Sushi
+                </span>
+              )}
+              {capBayLabel && (
+                <span
+                  className={`rounded border px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                    capBayLabel.toUpperCase().includes('UNLOAD')
+                      ? 'border-sky-400/55 bg-sky-500/20 text-sky-200'
+                      : 'border-emerald-400/55 bg-emerald-500/20 text-emerald-200'
+                  }`}
+                >
+                  {capBayLabel}
+                </span>
+              )}
+            </div>
+
+            <div className="cad-surface space-y-2 rounded p-3">
+              <div className="flex items-center justify-between font-mono text-[11px] uppercase text-slate-400">
+                <span>{capIsMixed ? 'Sushi Items Carried' : 'Material Carried'}</span>
+                {capItems.length > 0 && <span>{capItems.length} item(s)</span>}
+              </div>
+              {capItems.length > 0 ? (
+                <div className="space-y-1.5">
+                  {capItems.map((item, idx) => {
+                    const isHighlighted = highlightedItemClass === item.item_class;
+                    return (
+                      <button
+                        key={`${item.item_class}-${idx}`}
+                        type="button"
+                        onClick={() =>
+                          onHighlightItem(isHighlighted ? null : item.item_class)
+                        }
+                        className={`flex w-full items-center justify-between gap-2 rounded border px-2.5 py-2 text-left transition ${
+                          isHighlighted
+                            ? 'border-amber-400/80 bg-amber-500/15 text-amber-100'
+                            : 'border-[#1e2a3d] bg-[#080d16]/85 text-slate-100 hover:border-sky-400/60'
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: item.color || '#94a3b8' }}
+                          />
+                          <span className="truncate font-medium">
+                            {item.item_name}
+                          </span>
+                        </div>
+                        <Sparkles className="h-3 w-3 shrink-0 text-amber-300/80" />
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <span
+                    className="h-3 w-3 shrink-0 rounded-full"
+                    style={{ backgroundColor: boundaryCap.item_color || '#64748b' }}
+                  />
+                  <span className="text-sm font-semibold text-slate-100">
+                    {boundaryCap.item_name ?? 'Untraced / Empty'}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {boundaryCap.detail && (
+              <div className="cad-surface space-y-1 rounded p-3">
+                <div className="font-mono text-[11px] uppercase text-slate-400">
+                  Boundary Detail
+                </div>
+                <div className="text-xs text-slate-200">{boundaryCap.detail}</div>
+              </div>
+            )}
+
+            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[11px] text-slate-400">
+              <div className="flex justify-between">
+                <span>World Pos</span>
+                <span className="cad-num text-slate-200">
+                  {Math.round(layout.origin_m.x + boundaryCap.pos_m[0])},{' '}
+                  {Math.round(layout.origin_m.y + boundaryCap.pos_m[2])}m (Z{' '}
+                  {Math.round(layout.origin_m.z + boundaryCap.pos_m[1])}m)
+                </span>
+              </div>
+              <div
+                className="truncate pt-1 text-[11px] text-slate-500"
+                title={boundaryCap.cap_id}
+              >
+                {boundaryCap.cap_id}
               </div>
             </div>
           </>
@@ -1065,6 +1340,9 @@ export function Factory3DModal() {
   const [fixMenuOpen, setFixMenuOpen] = useState(false);
   const [checklistCollapsed, setChecklistCollapsed] = useState(false);
   const [activeStepNumber, setActiveStepNumber] = useState<number | null>(null);
+  const [selectedBoundaryCapId, setSelectedBoundaryCapId] = useState<string | null>(
+    null,
+  );
   const [overlayCameraTarget, setOverlayCameraTarget] =
     useState<OverlayCameraTarget | null>(null);
   const cameraNonceRef = useRef(0);
@@ -1099,6 +1377,7 @@ export function Factory3DModal() {
     setError(null);
     setFloorRange3D(null);
     setSelectedEntity3D(null);
+    setSelectedBoundaryCapId(null);
   }, [factoryId, setFloorRange3D, setSelectedEntity3D]);
 
   // Fetch layout3d and detail in parallel
@@ -1320,6 +1599,20 @@ export function Factory3DModal() {
         });
       }
     }
+    const boundaryCaps =
+      (activeLayout as { boundary_caps?: BoundaryCap3D[] }).boundary_caps ?? [];
+    for (const cap of boundaryCaps) {
+      for (const item of cap.items ?? []) {
+        if (item.item_class && !map.has(item.item_class)) {
+          map.set(item.item_class, {
+            item_class: item.item_class,
+            display_name: item.item_name || item.item_class,
+            color: item.color || '#94a3b8',
+            unit: cap.kind === 'pipe' ? 'm3/min' : 'items/min',
+          });
+        }
+      }
+    }
     return Array.from(map.values()).sort((a, b) =>
       a.display_name.localeCompare(b.display_name),
     );
@@ -1364,6 +1657,13 @@ export function Factory3DModal() {
       (activeLayout.lifts ?? []).find((l) => l.actor_id === selectedEntity3D.actorId) ?? null
     );
   }, [activeLayout, selectedEntity3D]);
+
+  const selectedBoundaryCap = useMemo(() => {
+    if (!activeLayout || !selectedBoundaryCapId) return null;
+    const caps =
+      (activeLayout as { boundary_caps?: BoundaryCap3D[] }).boundary_caps ?? [];
+    return caps.find((c) => c.cap_id === selectedBoundaryCapId) ?? null;
+  }, [activeLayout, selectedBoundaryCapId]);
 
   // Active categories present in visible buildings for the category legend
   const activeCategories = useMemo(() => {
@@ -1921,7 +2221,15 @@ export function Factory3DModal() {
                       showFloorSlabs={showFloorSlabs3D}
                       highlightSets={highlightSets}
                       selectedEntity={selectedEntity3D}
-                      onSelectEntity={setSelectedEntity3D}
+                      onSelectEntity={(entity) => {
+                        setSelectedEntity3D(entity);
+                        if (entity) setSelectedBoundaryCapId(null);
+                      }}
+                      selectedBoundaryCapId={selectedBoundaryCapId}
+                      onSelectBoundaryCap={(capId) => {
+                        setSelectedBoundaryCapId(capId);
+                        if (capId) setSelectedEntity3D(null);
+                      }}
                       hoveredTrainId={hoveredTrainId3D}
                       onHoverTrain={setHoveredTrainId3D}
                       onSelectTrain={(trainId) => {
@@ -2017,18 +2325,26 @@ export function Factory3DModal() {
             </div>
 
             {/* Click-to-Inspect Side Panel */}
-            {activeLayout && (selectedBuilding || selectedSpline || selectedLift) && (
-              <InspectorSidePanel
-                building={selectedBuilding}
-                machineDetail={selectedMachineDetail}
-                spline={selectedSpline}
-                lift={selectedLift}
-                layout={activeLayout}
-                highlightedItemClass={highlightedItemClass}
-                onHighlightItem={setHighlightedItemClass}
-                onClose={() => setSelectedEntity3D(null)}
-              />
-            )}
+            {activeLayout &&
+              (selectedBuilding ||
+                selectedSpline ||
+                selectedLift ||
+                selectedBoundaryCap) && (
+                <InspectorSidePanel
+                  building={selectedBuilding}
+                  machineDetail={selectedMachineDetail}
+                  spline={selectedSpline}
+                  lift={selectedLift}
+                  boundaryCap={selectedBoundaryCap}
+                  layout={activeLayout}
+                  highlightedItemClass={highlightedItemClass}
+                  onHighlightItem={setHighlightedItemClass}
+                  onClose={() => {
+                    setSelectedEntity3D(null);
+                    setSelectedBoundaryCapId(null);
+                  }}
+                />
+              )}
           </>
         )}
       </div>

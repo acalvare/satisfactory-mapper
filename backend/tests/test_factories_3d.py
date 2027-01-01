@@ -281,6 +281,92 @@ def test_build_factory_layout3d_real_save(
         )
 
 
+def test_fac_modular_frame_sushi_boundary_cap_and_smart_splitters(
+    latest_world: SaveWorld,
+    catalog: GameCatalog,
+    building_specs: dict[str, Any],
+    real_analysis: FactoryAnalysisResult,
+) -> None:
+    layout = build_factory_layout3d(
+        latest_world,
+        catalog,
+        building_specs,
+        "fac-modular-frame",
+        real_analysis,
+        snapshot_id=7,
+    )
+
+    # 1. Multi-item / sushi boundary cap from Automated Wiring Bay 3 UNLOAD
+    aw_caps = [
+        cap
+        for cap in layout.boundary_caps
+        if cap.flow_role == "source" and "Automated Wiring" in cap.label
+    ]
+    assert len(aw_caps) >= 1, f"Expected Automated Wiring incoming cap, got {layout.boundary_caps}"
+    aw_cap = aw_caps[0]
+    assert aw_cap.is_mixed is True
+    assert aw_cap.station_bay_label == "Bay 3 UNLOAD"
+    item_names = [i.item_name for i in aw_cap.items]
+    assert "Iron Plate" in item_names
+    assert "Steel Pipe" in item_names
+    assert "Automated Wiring" in aw_cap.label
+    assert "Bay 3 UNLOAD" in aw_cap.label
+    assert "Iron Plate" in aw_cap.label and "Steel Pipe" in aw_cap.label
+    assert " + " in aw_cap.label
+    # Backwards-compatible scalar fields populated from items[0]
+    assert aw_cap.item_class == aw_cap.items[0].item_class
+    assert aw_cap.item_name == aw_cap.items[0].item_name
+    assert aw_cap.item_color == aw_cap.items[0].color
+
+    # Non-mixed distant extractor cap remains single-item with no station bay label
+    copper_caps = [cap for cap in layout.boundary_caps if "Copper Ore" in cap.label]
+    assert len(copper_caps) >= 1
+    assert copper_caps[0].is_mixed is False
+    assert copper_caps[0].station_bay_label is None
+
+    # 2. Smart Splitters 2146246818 (Iron Plate + Overflow) and 2146246798 (Steel Pipe + Overflow)
+    inst_by_suffix = {inst.actor_id.rsplit("_", 1)[-1]: inst for inst in layout.instances}
+    sp_iron = inst_by_suffix.get("2146246818")
+    sp_steel = inst_by_suffix.get("2146246798")
+    assert sp_iron is not None, "Smart Splitter 2146246818 missing from fac-modular-frame layout3d"
+    assert sp_steel is not None, "Smart Splitter 2146246798 missing from fac-modular-frame layout3d"
+
+    assert sp_iron.is_smart_splitter is True
+    assert len(sp_iron.sort_rules) == 3
+    iron_by_dir = {r.direction: r for r in sp_iron.sort_rules}
+    assert iron_by_dir["Center"].output_index == 0
+    assert iron_by_dir["Center"].item_name == "Overflow"
+    assert iron_by_dir["Center"].is_special is True
+    assert iron_by_dir["Right"].output_index == 1
+    assert iron_by_dir["Right"].item_name == "Iron Plate"
+    assert iron_by_dir["Right"].is_special is False
+    assert iron_by_dir["Left"].output_index == 2
+    assert iron_by_dir["Left"].item_name == "None"
+    assert iron_by_dir["Left"].is_special is True
+
+    assert sp_steel.is_smart_splitter is True
+    assert len(sp_steel.sort_rules) == 3
+    steel_by_dir = {r.direction: r for r in sp_steel.sort_rules}
+    assert steel_by_dir["Center"].output_index == 0
+    assert steel_by_dir["Center"].item_name == "Overflow"
+    assert steel_by_dir["Center"].is_special is True
+    assert steel_by_dir["Right"].output_index == 1
+    assert steel_by_dir["Right"].item_name == "Steel Pipe"
+    assert steel_by_dir["Right"].is_special is False
+    assert steel_by_dir["Left"].output_index == 2
+    assert steel_by_dir["Left"].item_name == "None"
+    assert steel_by_dir["Left"].is_special is True
+
+    # Regular splitters are not flagged as smart splitters
+    regular_splitters = [
+        inst
+        for inst in layout.instances
+        if inst.building_class == "Build_ConveyorAttachmentSplitter_C"
+    ]
+    assert len(regular_splitters) >= 1
+    assert all(not s.is_smart_splitter and not s.sort_rules for s in regular_splitters)
+
+
 def test_build_factory_flow2d_real_save(
     latest_world: SaveWorld,
     catalog: GameCatalog,

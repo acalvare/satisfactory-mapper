@@ -1135,6 +1135,24 @@ export interface components {
              * @default
              */
             detail: string;
+            /** Items */
+            items?: components["schemas"]["BoundaryCapItem"][];
+            /**
+             * Is Mixed
+             * @default false
+             */
+            is_mixed: boolean;
+            /** Station Bay Label */
+            station_bay_label?: string | null;
+        };
+        /** BoundaryCapItem */
+        BoundaryCapItem: {
+            /** Item Class */
+            item_class: string;
+            /** Item Name */
+            item_name: string;
+            /** Color */
+            color: string;
         };
         /** Bounds2D */
         Bounds2D: {
@@ -1234,6 +1252,13 @@ export interface components {
             inputs_io?: components["schemas"]["MachinePortIO3D"][];
             /** Outputs Io */
             outputs_io?: components["schemas"]["MachinePortIO3D"][];
+            /**
+             * Is Smart Splitter
+             * @default false
+             */
+            is_smart_splitter: boolean;
+            /** Sort Rules */
+            sort_rules?: components["schemas"]["SplitterSortRule3D"][];
         };
         /** CarCapacityDetail */
         CarCapacityDetail: {
@@ -4349,6 +4374,27 @@ export interface components {
              * @default true
              */
             inferred: boolean;
+        };
+        /** SplitterSortRule3D */
+        SplitterSortRule3D: {
+            /** Output Index */
+            output_index: number;
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "Left" | "Center" | "Right";
+            /** Item Class */
+            item_class: string;
+            /** Item Name */
+            item_name: string;
+            /** Color */
+            color: string;
+            /**
+             * Is Special
+             * @default false
+             */
+            is_special: boolean;
         };
         /** StationBay3D */
         StationBay3D: {
