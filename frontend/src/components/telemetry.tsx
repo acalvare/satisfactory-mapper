@@ -167,34 +167,34 @@ export const EFFICIENCY_BANDS: ReadonlyArray<EfficiencyBandStyle> = [
     key: 'eff_50_79',
     label: '50 to 79%',
     shortLabel: '50-79%',
-    hex: '#f97316',
-    fillHex: 'rgba(249, 115, 22, 0.18)',
-    hoverFillHex: 'rgba(249, 115, 22, 0.30)',
+    hex: '#f59e0b',
+    fillHex: 'rgba(245, 158, 11, 0.18)',
+    hoverFillHex: 'rgba(245, 158, 11, 0.30)',
     dashed: false,
-    badgeClass: 'bg-orange-500/15 text-orange-300 border-orange-500/45',
-    dotClass: 'bg-orange-400',
+    badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/45',
+    dotClass: 'bg-amber-400',
   },
   {
     key: 'eff_under_50',
     label: '1 to 49%',
     shortLabel: '<50%',
-    hex: '#ef4444',
-    fillHex: 'rgba(239, 68, 68, 0.18)',
-    hoverFillHex: 'rgba(239, 68, 68, 0.30)',
+    hex: '#ea580c',
+    fillHex: 'rgba(234, 88, 12, 0.18)',
+    hoverFillHex: 'rgba(234, 88, 12, 0.30)',
     dashed: false,
-    badgeClass: 'bg-red-500/15 text-red-300 border-red-500/45',
-    dotClass: 'bg-red-400',
+    badgeClass: 'bg-orange-600/20 text-orange-300 border-orange-500/50',
+    dotClass: 'bg-orange-500',
   },
   {
     key: 'offline',
     label: '0% / Offline',
     shortLabel: '0%',
-    hex: '#d946ef',
-    fillHex: 'rgba(217, 70, 239, 0.18)',
-    hoverFillHex: 'rgba(217, 70, 239, 0.30)',
+    hex: '#dc2626',
+    fillHex: 'rgba(220, 38, 38, 0.20)',
+    hoverFillHex: 'rgba(220, 38, 38, 0.32)',
     dashed: false,
-    badgeClass: 'bg-fuchsia-500/15 text-fuchsia-300 border-fuchsia-500/45',
-    dotClass: 'bg-fuchsia-400',
+    badgeClass: 'bg-red-600/20 text-red-300 border-red-500/55',
+    dotClass: 'bg-red-500',
   },
   {
     key: 'back_pressured',
@@ -231,11 +231,10 @@ export function getEfficiencyBandStyle(
   if (healthStatus === 'back_pressured') {
     return EFFICIENCY_BAND_BY_KEY.back_pressured;
   }
-  if (
-    healthStatus === 'unpowered' ||
-    !Number.isFinite(avgEfficiencyPct) ||
-    avgEfficiencyPct <= 0.05
-  ) {
+  if (healthStatus === 'unpowered') {
+    return { ...EFFICIENCY_BAND_BY_KEY.offline, dashed: true };
+  }
+  if (!Number.isFinite(avgEfficiencyPct) || avgEfficiencyPct <= 0.05) {
     return EFFICIENCY_BAND_BY_KEY.offline;
   }
   if (avgEfficiencyPct >= 99.5) {
