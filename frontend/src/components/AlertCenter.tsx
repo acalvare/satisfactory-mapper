@@ -7,6 +7,7 @@ import {
   BellRing,
   Box,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   ClipboardCopy,
@@ -33,6 +34,7 @@ import {
 } from 'lucide-react';
 import {
   api,
+  getStoredApiKey,
   type AlertItem,
   type AlertListResponse,
   type StationDetail,
@@ -240,6 +242,87 @@ function FuelBudgetDiagnosticCard({ summary }: { summary: FuelBudgetSummary }) {
   );
 }
 
+interface FixProofMetric {
+  label: string;
+  before_value: string;
+  after_value: string;
+  delta_text: string;
+  unit?: string;
+  improved: boolean;
+}
+
+interface ResolvedFixProof {
+  fingerprint: string;
+  code: string;
+  category: string;
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  related_factory_id?: string | null;
+  factory_name?: string | null;
+  last_seen_snapshot_id: number;
+  resolved_at_snapshot_id: number;
+  last_seen_timestamp: string;
+  resolved_at_timestamp: string;
+  play_duration_delta_sec: number;
+  metrics: FixProofMetric[];
+}
+
+interface TopologyEditEvent {
+  factory_id: string;
+  factory_name: string;
+  before_snapshot_id: number;
+  after_snapshot_id: number;
+  detected_at_timestamp: string;
+  play_duration_delta_sec: number;
+  change_summary: string;
+  machine_delta: number;
+  pipe_delta: number;
+  generator_delta: number;
+  circuits_changed: boolean;
+  impact_metrics: FixProofMetric[];
+}
+
+interface RecentFixesResponse {
+  current_snapshot_id: number | null;
+  compared_snapshots: number;
+  resolved_fixes: ResolvedFixProof[];
+  recent_edits: TopologyEditEvent[];
+}
+
+function formatElapsedPlaytime(deltaSec: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(deltaSec) ? deltaSec : 0));
+  if (safe < 60) return '<1m ago';
+  const totalMins = Math.round(safe / 60);
+  if (totalMins < 60) return `~${totalMins}m ago`;
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return mins > 0 ? `~${hrs}h ${mins}m ago` : `~${hrs}h ago`;
+}
+
+async function fetchRecentFixes(signal?: AbortSignal): Promise<RecentFixesResponse | null> {
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    const apiKey = getStoredApiKey().trim();
+    if (apiKey) headers['X-API-Key'] = apiKey;
+    const res = await fetch('/api/history/recent-fixes?window_snapshots=12&limit=25', {
+      headers,
+      signal,
+    });
+    if (!res.ok) return null;
+    const payload = (await res.json()) as Partial<RecentFixesResponse>;
+    return {
+      current_snapshot_id:
+        typeof payload.current_snapshot_id === 'number' ? payload.current_snapshot_id : null,
+      compared_snapshots:
+        typeof payload.compared_snapshots === 'number' ? payload.compared_snapshots : 0,
+      resolved_fixes: Array.isArray(payload.resolved_fixes) ? payload.resolved_fixes : [],
+      recent_edits: Array.isArray(payload.recent_edits) ? payload.recent_edits : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 const CATEGORIES: AlertCategory[] = [
   'all',
   'factory',
@@ -341,6 +424,9 @@ export function AlertCenter() {
   const [expandedDownstream, setExpandedDownstream] = useState<Record<string, boolean>>({});
   const [expectedDrawerOpen, setExpectedDrawerOpen] = useState(false);
   const [advisoryDrawerOpen, setAdvisoryDrawerOpen] = useState(false);
+  const [recentFixes, setRecentFixes] = useState<RecentFixesResponse | null>(null);
+  const [recentFixesOpen, setRecentFixesOpen] = useState(true);
+  const [recentEditsExpanded, setRecentEditsExpanded] = useState<boolean | null>(null);
   const [mutingFingerprint, setMutingFingerprint] = useState<string | null>(null);
   const [reasonDraftFor, setReasonDraftFor] = useState<string | null>(null);
   const [muteReason, setMuteReason] = useState('');
@@ -378,10 +464,15 @@ export function AlertCenter() {
         .catch((err: unknown) => ({ ok: false as const, error: err }));
 
       const stationsPromise = api.listStations(signal).catch(() => null);
+      const recentFixesPromise = fetchRecentFixes(signal);
 
-      Promise.all([alertsPromise, triagePromise, stationsPromise])
-        .then(([alertsRes, triageRes, stationsRes]) => {
+      Promise.all([alertsPromise, triagePromise, stationsPromise, recentFixesPromise])
+        .then(([alertsRes, triageRes, stationsRes, recentFixesRes]) => {
           if (signal?.aborted) return;
+
+          if (recentFixesRes) {
+            setRecentFixes(recentFixesRes);
+          }
 
           if (alertsRes.ok) {
             setData(alertsRes.value);
@@ -1417,6 +1508,235 @@ export function AlertCenter() {
   const triageSummary = triage?.summary ?? null;
   const rawTotalCount = data?.alerts?.length ?? triageSummary?.raw_alert_count ?? 0;
 
+  const resolvedFixesList = recentFixes?.resolved_fixes ?? [];
+  const recentEditsList = recentFixes?.recent_edits ?? [];
+  const recentActivityCount = resolvedFixesList.length + recentEditsList.length;
+  const comparedSnapshots = recentFixes?.compared_snapshots ?? 0;
+  const showEditsSubRow =
+    recentEditsExpanded !== null
+      ? recentEditsExpanded
+      : resolvedFixesList.length === 0 && recentEditsList.length > 0;
+
+  const handleOpenFactoryFromVerification = (factoryId: string) => {
+    setSelectedFactoryId(factoryId);
+    setActiveView('map');
+    setAlertDrawerOpen(false);
+  };
+
+  const renderFixProofChips = (metrics: FixProofMetric[], keyPrefix: string) => {
+    if (!Array.isArray(metrics) || metrics.length === 0) return null;
+    return (
+      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+        {metrics.map((m, idx) => (
+          <span
+            key={`${keyPrefix}-metric-${idx}`}
+            className={`cad-num inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+              m.improved
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+            }`}
+          >
+            <span className="text-slate-300">{m.label}:</span>
+            <span>
+              {m.before_value} -&gt; {m.after_value}
+            </span>
+            {m.delta_text && (
+              <span className="font-semibold">({m.delta_text})</span>
+            )}
+          </span>
+        ))}
+      </div>
+    );
+  };
+
+  const renderRecentFixesBanner = () => {
+    if (comparedSnapshots <= 1 && recentActivityCount === 0) return null;
+    if (recentActivityCount === 0) return null;
+
+    return (
+      <section className="overflow-hidden rounded-md border border-emerald-500/35 bg-[#081513]">
+        <button
+          type="button"
+          onClick={() => setRecentFixesOpen((prev) => !prev)}
+          aria-expanded={recentFixesOpen}
+          className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-emerald-500/10"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 font-mono text-xs font-semibold text-emerald-200">
+                <span>Recently Fixed &amp; Build Edits ({recentActivityCount})</span>
+                {resolvedFixesList.length > 0 && (
+                  <span className="cad-num rounded border border-emerald-500/45 bg-emerald-500/20 px-1.5 py-0.25 text-[10px] text-emerald-100">
+                    {resolvedFixesList.length} verified
+                  </span>
+                )}
+                {recentEditsList.length > 0 && (
+                  <span className="cad-num rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.25 text-[10px] text-amber-200">
+                    {recentEditsList.length} {recentEditsList.length === 1 ? 'edit' : 'edits'}
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-emerald-300/75">
+                Auto-verified across the last {Math.max(2, comparedSnapshots)} autosaves
+              </div>
+            </div>
+          </div>
+
+          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-slate-300">
+            {recentFixesOpen ? (
+              <>
+                <ChevronDown className="h-4 w-4 text-emerald-300" />
+                Hide
+              </>
+            ) : (
+              <>
+                <ChevronRight className="h-4 w-4 text-emerald-300" />
+                Show
+              </>
+            )}
+          </span>
+        </button>
+
+        {recentFixesOpen && (
+          <div className="space-y-2.5 border-t border-emerald-500/25 p-3">
+            {resolvedFixesList.length > 0 && (
+              <div className="space-y-2">
+                {resolvedFixesList.map((fix) => (
+                  <div
+                    key={`${fix.fingerprint}-${fix.resolved_at_snapshot_id}`}
+                    className="rounded border border-emerald-500/25 bg-[#0a1218] p-2.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 rounded border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wider text-emerald-100">
+                          <Check className="h-2.5 w-2.5" />
+                          FIXED
+                        </span>
+                        <SeverityBadge severity={fix.severity} />
+                        <span className="font-mono text-[10px] text-slate-400">{fix.code}</span>
+                      </div>
+
+                      <span
+                        title={`Snapshot #${fix.last_seen_snapshot_id} -> #${fix.resolved_at_snapshot_id}`}
+                        className="cad-num inline-flex items-center gap-1 font-mono text-[10px] text-slate-400"
+                      >
+                        <Clock className="h-2.5 w-2.5 text-emerald-400/80" />
+                        {formatElapsedPlaytime(fix.play_duration_delta_sec)}
+                      </span>
+                    </div>
+
+                    <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-semibold text-slate-100">{fix.title}</div>
+                      {fix.related_factory_id && (
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenFactoryFromVerification(fix.related_factory_id!)
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[10px] text-sky-200 transition hover:bg-sky-500/20"
+                          >
+                            <MapPin className="h-2.5 w-2.5" />
+                            {fix.factory_name || fix.related_factory_id}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleOpen3D(fix.related_factory_id!)}
+                            className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-200 transition hover:bg-cyan-500/20"
+                          >
+                            <Box className="h-2.5 w-2.5" />
+                            3D
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {renderFixProofChips(
+                      fix.metrics,
+                      `fix-${fix.fingerprint}-${fix.resolved_at_snapshot_id}`,
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {recentEditsList.length > 0 && (
+              <div className="overflow-hidden rounded border border-amber-500/25 bg-[#0b111a]">
+                <button
+                  type="button"
+                  onClick={() => setRecentEditsExpanded(!showEditsSubRow)}
+                  aria-expanded={showEditsSubRow}
+                  className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition hover:bg-amber-500/10"
+                >
+                  <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-semibold text-amber-200">
+                    <Wrench className="h-3 w-3 text-amber-400" />
+                    Detected Build Edits ({recentEditsList.length})
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-mono text-[10px] text-slate-400">
+                    {showEditsSubRow ? (
+                      <>
+                        <ChevronDown className="h-3.5 w-3.5 text-amber-300" />
+                        Hide
+                      </>
+                    ) : (
+                      <>
+                        <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                        Inspect
+                      </>
+                    )}
+                  </span>
+                </button>
+
+                {showEditsSubRow && (
+                  <div className="space-y-1.5 border-t border-amber-500/20 p-2">
+                    {recentEditsList.map((edit) => (
+                      <div
+                        key={`${edit.factory_id}-${edit.before_snapshot_id}-${edit.after_snapshot_id}`}
+                        className="rounded border border-[#1e2a3d] bg-[#080d15] px-2.5 py-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-xs text-slate-200">
+                            <span className="font-mono text-[10px] font-semibold uppercase text-amber-300">
+                              Build change detected on{' '}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenFactoryFromVerification(edit.factory_id)}
+                              className="font-semibold text-sky-300 hover:underline"
+                            >
+                              {edit.factory_name}
+                            </button>
+                            {edit.change_summary && (
+                              <span className="ml-1 font-mono text-[11px] text-amber-200">
+                                ({edit.change_summary})
+                              </span>
+                            )}
+                          </div>
+                          <span
+                            title={`Snapshot #${edit.before_snapshot_id} -> #${edit.after_snapshot_id}`}
+                            className="cad-num shrink-0 font-mono text-[10px] text-slate-400"
+                          >
+                            {formatElapsedPlaytime(edit.play_duration_delta_sec)}
+                          </span>
+                        </div>
+
+                        {renderFixProofChips(
+                          edit.impact_metrics,
+                          `edit-${edit.factory_id}-${edit.after_snapshot_id}`,
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    );
+  };
+
   return (
     <div
       className="fixed inset-0 z-40 flex justify-end bg-black/60 backdrop-blur-[2px]"
@@ -1455,6 +1775,14 @@ export function AlertCenter() {
                   </span>
                   <span className="text-slate-600">|</span>
                   <span className="cad-num text-sky-300">{data?.info_count ?? 0} info</span>
+                  {comparedSnapshots === 1 && recentActivityCount === 0 && (
+                    <>
+                      <span className="text-slate-600">|</span>
+                      <span className="rounded border border-[#243349] bg-[#0e1522] px-1.5 py-0.25 text-[9px] text-slate-400">
+                        Auto fix tracking active (verifies after next autosave)
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
@@ -1683,6 +2011,9 @@ export function AlertCenter() {
                     )}
                   </div>
 
+                  {/* Automatic Fix Verification & Build Edits Banner */}
+                  {renderRecentFixesBanner()}
+
                   {/* Top Fixes Ranked List */}
                   {filteredTopFixes.length === 0 ? (
                     <div className="rounded-lg border border-dashed border-[#1e2a3d] bg-[#0b1019] p-8 text-center">
@@ -1831,6 +2162,8 @@ export function AlertCenter() {
           ) : (
             /* All Raw Alerts Mode (Preserved Existing Behavior) */
             <>
+              {renderRecentFixesBanner()}
+
               {loading && !data && (
                 <div className="flex items-center gap-2 py-12 font-mono text-xs text-slate-400">
                   <RefreshCw className="h-4 w-4 animate-spin text-amber-400" />

@@ -23,6 +23,7 @@ from app.analysis.power import (
     _estimate_generator_fuel_demand_per_min,
 )
 from app.infra.catalog import GameCatalog
+from app.infra.db import Database
 from app.parser.domain_extract import (
     FactoryBuildingData,
     TrainData,
@@ -101,6 +102,84 @@ def _extractor_rate_per_min(
     return None, 0.0
 
 
+def enrich_balance_with_history(
+    response: BalanceSheetResponse,
+    db: Database | None,
+    *,
+    window_snapshots: int = 16,
+) -> BalanceSheetResponse:
+    """Populate sparkline series and rolling deltas on BalanceSheetResponse items from SQLite."""
+    if db is None or not response.items:
+        return response
+
+    snaps_desc = db.list_snapshots(limit=window_snapshots)
+    if not snaps_desc:
+        return response
+
+    snaps_asc = list(reversed(snaps_desc))
+    # If viewing an earlier snapshot, avoid including future snapshots in sparklines
+    if response.snapshot_id:
+        for idx, s in enumerate(snaps_asc):
+            if int(s["id"]) == int(response.snapshot_id):
+                snaps_asc = snaps_asc[: idx + 1]
+                break
+
+    snap_ids = [int(s["id"]) for s in snaps_asc]
+    hist_count = len(snap_ids)
+    if hist_count == 0:
+        return response
+
+    history_by_item = db.get_item_metric_history_bulk(snap_ids)
+    enriched_items: list[ItemBalanceRow] = []
+
+    for item in response.items:
+        rows = history_by_item.get(item.item_class, [])
+        by_sid = {int(r["snapshot_id"]): r for r in rows}
+
+        spark_live: list[float] = []
+        spark_net: list[float] = []
+        for sid in snap_ids:
+            rec = by_sid.get(sid)
+            if rec is not None:
+                lp = round(float(rec.get("live_prod", 0.0)), 2)
+                lc = round(float(rec.get("live_cons", 0.0)), 2)
+                spark_live.append(lp)
+                spark_net.append(round(lp - lc, 2))
+            elif response.snapshot_id and sid == int(response.snapshot_id):
+                spark_live.append(round(float(item.live_prod), 2))
+                spark_net.append(round(float(item.net_live), 2))
+            else:
+                spark_live.append(0.0)
+                spark_net.append(0.0)
+
+        delta_live: float | None = None
+        delta_net: float | None = None
+        if hist_count >= 2:
+            d_lp = round(spark_live[-1] - spark_live[-2], 2)
+            if abs(d_lp) < 0.01 and hist_count > 2:
+                d_lp = round(spark_live[-1] - spark_live[0], 2)
+            delta_live = d_lp
+
+            d_net = round(spark_net[-1] - spark_net[-2], 2)
+            if abs(d_net) < 0.01 and hist_count > 2:
+                d_net = round(spark_net[-1] - spark_net[0], 2)
+            delta_net = d_net
+
+        enriched_items.append(
+            item.model_copy(
+                update={
+                    "sparkline_live_prod": spark_live,
+                    "sparkline_net": spark_net,
+                    "delta_live_prod": delta_live,
+                    "delta_net": delta_net,
+                    "history_snapshot_count": hist_count,
+                }
+            )
+        )
+
+    return response.model_copy(update={"items": enriched_items})
+
+
 def analyze_balance(
     world: SaveWorld,
     catalog: GameCatalog,
@@ -117,6 +196,7 @@ def analyze_balance(
     stations: list[TrainStationData] | None = None,
     platforms: list[TrainPlatformData] | None = None,
     trains: list[TrainData] | None = None,
+    db: Database | None = None,
 ) -> BalanceAnalysisResult:
     """Compute the Global Item Balance Sheet and per-item location drill-down index."""
     all_buildings = (
@@ -563,6 +643,8 @@ def analyze_balance(
         plan_only=plan_only,
         items=rows,
     )
+    if db is not None:
+        response = enrich_balance_with_history(response, db)
     return BalanceAnalysisResult(response=response, locations_by_item=dict(locations))
 
 

@@ -405,6 +405,17 @@ class MapActiveTrain(BaseModel):
     issue_count: int = 0
 
 
+class FactoryHoverBottleneckItem(BaseModel):
+    item_class: str
+    item_name: str
+    color: str
+    affected_machines: int
+    total_recipe_machines: int
+    demand_per_min: float
+    unit: Literal["items/min", "m3/min"]
+    reason: str | None = None
+
+
 class MapFactoryFootprint(BaseModel):
     factory_id: str
     name: str
@@ -429,6 +440,10 @@ class MapFactoryFootprint(BaseModel):
     alert_count: int = 0
     station_count: int = 0
     attached_station_ids: list[str] = Field(default_factory=list)
+    missing_inputs: list[FactoryHoverBottleneckItem] = Field(default_factory=list)
+    blocked_outputs: list[FactoryHoverBottleneckItem] = Field(default_factory=list)
+    unpowered_machines: int = 0
+    paused_machines: int = 0
 
 
 class MapPowerCircuitSummary(BaseModel):
@@ -1307,6 +1322,11 @@ class ItemBalanceRow(BaseModel):
     producer_count: int = 0
     consumer_count: int = 0
     status: Literal["surplus", "balanced", "deficit", "unused"] = "balanced"
+    sparkline_live_prod: list[float] = Field(default_factory=list)
+    sparkline_net: list[float] = Field(default_factory=list)
+    delta_live_prod: float | None = None
+    delta_net: float | None = None
+    history_snapshot_count: int = 0
 
 
 class BalanceSheetResponse(BaseModel):
@@ -1535,6 +1555,100 @@ class HistoryDiffResponse(BaseModel):
     train_deltas: list[TrainDelta] = Field(default_factory=list)
     new_alerts: list[FactoryAlertRef] = Field(default_factory=list)
     resolved_alerts: list[FactoryAlertRef] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Automatic Fix Verification & Factory History Sparklines
+# ---------------------------------------------------------------------------
+
+
+class FixProofMetric(BaseModel):
+    label: str
+    before_value: str
+    after_value: str
+    delta_text: str
+    unit: str = ""
+    improved: bool = True
+
+
+class ResolvedFixProof(BaseModel):
+    fingerprint: str
+    code: str
+    category: str
+    severity: AlertSeverity
+    title: str
+    related_factory_id: str | None = None
+    factory_name: str | None = None
+    last_seen_snapshot_id: int
+    resolved_at_snapshot_id: int
+    last_seen_timestamp: str
+    resolved_at_timestamp: str
+    play_duration_delta_sec: int = 0
+    metrics: list[FixProofMetric] = Field(default_factory=list)
+
+
+class TopologyEditEvent(BaseModel):
+    factory_id: str
+    factory_name: str
+    before_snapshot_id: int
+    after_snapshot_id: int
+    detected_at_timestamp: str
+    play_duration_delta_sec: int = 0
+    change_summary: str
+    machine_delta: int = 0
+    pipe_delta: int = 0
+    generator_delta: int = 0
+    circuits_changed: bool = False
+    impact_metrics: list[FixProofMetric] = Field(default_factory=list)
+
+
+class RecentFixesResponse(BaseModel):
+    current_snapshot_id: int | None = None
+    compared_snapshots: int = 0
+    resolved_fixes: list[ResolvedFixProof] = Field(default_factory=list)
+    recent_edits: list[TopologyEditEvent] = Field(default_factory=list)
+
+
+class FactoryHistoryOutputPoint(BaseModel):
+    item_class: str
+    item_name: str
+    live_per_min: float
+    max_per_min: float
+
+
+class FactoryHistoryPoint(BaseModel):
+    snapshot_id: int
+    save_timestamp: str
+    play_duration_sec: int
+    avg_efficiency: float
+    active_machines: int
+    machine_count: int
+    power_mw: float
+    health_status: str
+    outputs: list[FactoryHistoryOutputPoint] = Field(default_factory=list)
+    edit_detected: bool = False
+    edit_summary: str | None = None
+
+
+class FactoryRollingDelta(BaseModel):
+    window_label: str
+    baseline_snapshot_id: int
+    play_duration_delta_sec: int = 0
+    efficiency_before: float
+    efficiency_after: float
+    efficiency_delta: float
+    power_delta_mw: float
+    output_deltas: list[FixProofMetric] = Field(default_factory=list)
+
+
+class FactoryHistoryResponse(BaseModel):
+    factory_id: str
+    factory_name: str
+    snapshot_count: int
+    points: list[FactoryHistoryPoint] = Field(default_factory=list)
+    rolling_deltas: list[FactoryRollingDelta] = Field(default_factory=list)
+    last_edit_event: TopologyEditEvent | None = None
+    recent_fixes: list[ResolvedFixProof] = Field(default_factory=list)
 
 
 class ResourceNodeDetail(BaseModel):

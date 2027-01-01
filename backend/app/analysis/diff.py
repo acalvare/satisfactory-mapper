@@ -7,17 +7,25 @@ between any two ingested snapshots.
 
 from __future__ import annotations
 
-from app.analysis.alerts import make_alert_fingerprint
+from app.analysis.alerts import SEVERITY_RANK, make_alert_fingerprint
 from app.infra.catalog import GameCatalog
 from app.infra.db import Database
 from app.schemas import (
     FactoryAlertRef,
     FactoryDelta,
+    FactoryHistoryOutputPoint,
+    FactoryHistoryPoint,
+    FactoryHistoryResponse,
+    FactoryRollingDelta,
+    FixProofMetric,
     HistoryDiffResponse,
     HistoryTrendPoint,
     HistoryTrendsResponse,
     ItemDelta,
+    RecentFixesResponse,
+    ResolvedFixProof,
     SnapshotSummary,
+    TopologyEditEvent,
     TrainDelta,
 )
 
@@ -305,4 +313,665 @@ def compute_history_diff(
         train_deltas=train_deltas,
         new_alerts=new_alerts,
         resolved_alerts=resolved_alerts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Automatic Fix Verification & Factory History Sparklines
+# ---------------------------------------------------------------------------
+
+
+def _format_topology_change_summary(
+    prev_topo: dict,
+    curr_topo: dict,
+) -> tuple[str, int, int, int, bool]:
+    """Build a concise human-readable summary of a factory topology edit."""
+    machine_delta = int(curr_topo.get("machine_count", 0)) - int(prev_topo.get("machine_count", 0))
+    pipe_delta = int(curr_topo.get("pipe_count", 0)) - int(prev_topo.get("pipe_count", 0))
+    generator_delta = int(curr_topo.get("generator_count", 0)) - int(
+        prev_topo.get("generator_count", 0)
+    )
+    prev_circuits = sorted(int(c) for c in (prev_topo.get("circuit_ids") or []))
+    curr_circuits = sorted(int(c) for c in (curr_topo.get("circuit_ids") or []))
+    circuits_changed = prev_circuits != curr_circuits
+
+    parts: list[str] = []
+    # Generators are counted inside machine_count; avoid double-reporting pure generator edits
+    non_gen_machine_delta = machine_delta - generator_delta
+    if non_gen_machine_delta != 0:
+        noun = "machine" if abs(non_gen_machine_delta) == 1 else "machines"
+        parts.append(f"{non_gen_machine_delta:+d} {noun}")
+    if pipe_delta != 0:
+        noun = "pipe" if abs(pipe_delta) == 1 else "pipes"
+        parts.append(f"{pipe_delta:+d} {noun}")
+    if generator_delta != 0:
+        noun = "generator" if abs(generator_delta) == 1 else "generators"
+        parts.append(f"{generator_delta:+d} {noun}")
+    if circuits_changed:
+        parts.append("power circuit changed")
+    if not parts:
+        parts.append("recipes updated")
+
+    return ", ".join(parts), machine_delta, pipe_delta, generator_delta, circuits_changed
+
+
+def _extract_output_rate_map(outputs: list[dict] | None) -> dict[str, tuple[str, float, float, str]]:
+    """Return {item_class: (display_name, live_per_min, max_per_min, unit)}."""
+    out: dict[str, tuple[str, float, float, str]] = {}
+    for item in outputs or []:
+        ic = str(item.get("item_class") or "")
+        if not ic:
+            continue
+        name = str(item.get("display_name") or item.get("item_name") or ic)
+        live = float(item.get("rate_per_min", item.get("live_per_min", 0.0)) or 0.0)
+        max_raw = item.get("max_rate_per_min")
+        if max_raw is None:
+            max_raw = item.get("max_per_min", live)
+        max_r = float(max_raw or 0.0)
+        unit = str(item.get("unit") or "items/min")
+        out[ic] = (name, live, max_r, unit)
+    return out
+
+
+def _build_factory_comparison_metrics(
+    fac_before: dict | None,
+    fac_after: dict | None,
+    *,
+    snap_before: dict | None = None,
+    snap_after: dict | None = None,
+    include_power_capacity: bool = False,
+    max_outputs: int = 2,
+) -> list[FixProofMetric]:
+    """Build automatic Before -> After FixProofMetric rows for a factory."""
+    metrics: list[FixProofMetric] = []
+    seen_labels: set[str] = set()
+
+    def _add(m: FixProofMetric) -> None:
+        if m.label not in seen_labels:
+            seen_labels.add(m.label)
+            metrics.append(m)
+
+    eff_delta_val = 0.0
+    if fac_before is not None and fac_after is not None:
+        eff_b = float(fac_before.get("avg_efficiency", 0.0))
+        eff_a = float(fac_after.get("avg_efficiency", 0.0))
+        eff_d = round(eff_a - eff_b, 1)
+        eff_delta_val = eff_d
+        if abs(eff_d) >= 0.1 or (eff_b == 0.0 and eff_a == 0.0):
+            _add(
+                FixProofMetric(
+                    label="Avg Efficiency",
+                    before_value=f"{eff_b:.1f}%",
+                    after_value=f"{eff_a:.1f}%",
+                    delta_text=f"{eff_d:+.1f}%",
+                    unit="%",
+                    improved=(eff_d >= 0.0),
+                )
+            )
+
+        out_b = _extract_output_rate_map(fac_before.get("outputs"))
+        out_a = _extract_output_rate_map(fac_after.get("outputs"))
+        ordered_items: list[str] = list(out_a.keys()) + [
+            ic for ic in out_b.keys() if ic not in out_a
+        ]
+        added_outputs = 0
+        for ic in ordered_items:
+            if added_outputs >= max_outputs:
+                break
+            name_a, live_a, _max_a, unit_a = out_a.get(ic, ("", 0.0, 0.0, "items/min"))
+            name_b, live_b, _max_b, unit_b = out_b.get(ic, (name_a, 0.0, 0.0, unit_a))
+            disp_name = name_a or name_b or ic
+            unit_label = "m3/min" if (unit_a == "m3/min" or unit_b == "m3/min") else "items/min"
+            delta_r = round(live_a - live_b, 1)
+            if abs(delta_r) >= 0.1 or added_outputs == 0:
+                _add(
+                    FixProofMetric(
+                        label=disp_name,
+                        before_value=f"{live_b:.1f}",
+                        after_value=f"{live_a:.1f}",
+                        delta_text=f"{delta_r:+.1f}/m",
+                        unit=unit_label,
+                        improved=(delta_r >= 0.0),
+                    )
+                )
+                added_outputs += 1
+
+        pow_b = float(fac_before.get("power_mw", 0.0))
+        pow_a = float(fac_after.get("power_mw", 0.0))
+        pow_d = round(pow_a - pow_b, 1)
+        if abs(pow_d) >= 1.0:
+            _add(
+                FixProofMetric(
+                    label="Power",
+                    before_value=f"{pow_b:.0f}",
+                    after_value=f"{pow_a:.0f}",
+                    delta_text=f"{pow_d:+.0f} MW",
+                    unit="MW",
+                    improved=(eff_delta_val >= 0.0 if abs(eff_delta_val) >= 0.5 else pow_d >= 0.0),
+                )
+            )
+
+    if include_power_capacity and snap_before is not None and snap_after is not None:
+        cap_b = float(snap_before.get("total_power_capacity_mw", 0.0))
+        cap_a = float(snap_after.get("total_power_capacity_mw", 0.0))
+        cap_d = round(cap_a - cap_b, 1)
+        if abs(cap_d) >= 0.5 or not metrics:
+            _add(
+                FixProofMetric(
+                    label="Grid Capacity",
+                    before_value=f"{cap_b:,.0f}",
+                    after_value=f"{cap_a:,.0f}",
+                    delta_text=f"{cap_d:+,.0f} MW",
+                    unit="MW",
+                    improved=(cap_d >= 0.0),
+                )
+            )
+
+    return metrics
+
+
+def _build_resolved_fix_metrics(
+    alert_row: dict,
+    *,
+    fac_before: dict | None,
+    fac_after: dict | None,
+    snap_before: dict,
+    snap_after: dict,
+) -> list[FixProofMetric]:
+    """Assemble automatic Before -> After proof metrics for a resolved alert."""
+    code = str(alert_row.get("code") or "")
+    category = str(alert_row.get("category") or "")
+    alert_metrics = alert_row.get("metrics") or {}
+
+    metrics: list[FixProofMetric] = []
+    seen_labels: set[str] = set()
+
+    def _add(m: FixProofMetric) -> None:
+        if m.label not in seen_labels:
+            seen_labels.add(m.label)
+            metrics.append(m)
+
+    # Diagnostic-specific metrics captured when alert was last active
+    if code == "GENERATOR_ISOLATED_BURNING_FUEL":
+        wasted_fuel = float(alert_metrics.get("wasted_fuel_per_min", 0.0) or 0.0)
+        if wasted_fuel > 0.0:
+            _add(
+                FixProofMetric(
+                    label="Wasted Fuel",
+                    before_value=f"{wasted_fuel:.1f}",
+                    after_value="0.0",
+                    delta_text=f"-{wasted_fuel:.1f}/m",
+                    unit="/min",
+                    improved=True,
+                )
+            )
+        iso_gens = int(alert_metrics.get("isolated_burning_gens", 0) or 0)
+        if iso_gens > 0:
+            _add(
+                FixProofMetric(
+                    label="Isolated Gens",
+                    before_value=str(iso_gens),
+                    after_value="0",
+                    delta_text=f"-{iso_gens}",
+                    unit="gens",
+                    improved=True,
+                )
+            )
+
+    if code in ("FLUID_MANIFOLD_SLOSHING", "MK1_PIPE_BOTTLENECK", "HEADLIFT_DEFICIT"):
+        min_hop = alert_metrics.get("min_hop_eff")
+        if min_hop is not None:
+            min_hop_val = float(min_hop)
+            after_eff = (
+                float(fac_after.get("avg_efficiency", 100.0))
+                if fac_after is not None
+                else 100.0
+            )
+            delta_hop = round(after_eff - min_hop_val, 1)
+            _add(
+                FixProofMetric(
+                    label="Tail Hop Eff",
+                    before_value=f"{min_hop_val:.0f}%",
+                    after_value=f"{after_eff:.0f}%",
+                    delta_text=f"{delta_hop:+.0f}%",
+                    unit="%",
+                    improved=(delta_hop >= 0.0),
+                )
+            )
+
+    is_power_related = (
+        category == "power"
+        or "GENERATOR" in code
+        or "POWER" in code
+        or "SLOSHING" in code
+    )
+
+    # For power and generator alerts, prioritize Main Grid Capacity right up front
+    if category == "power" or "GENERATOR" in code or "POWER" in code:
+        cap_b = float(snap_before.get("total_power_capacity_mw", 0.0))
+        cap_a = float(snap_after.get("total_power_capacity_mw", 0.0))
+        cap_d = round(cap_a - cap_b, 1)
+        if abs(cap_d) >= 0.5:
+            _add(
+                FixProofMetric(
+                    label="Grid Capacity",
+                    before_value=f"{cap_b:,.0f}",
+                    after_value=f"{cap_a:,.0f}",
+                    delta_text=f"{cap_d:+,.0f} MW",
+                    unit="MW",
+                    improved=(cap_d >= 0.0),
+                )
+            )
+
+    fac_metrics = _build_factory_comparison_metrics(
+        fac_before,
+        fac_after,
+        snap_before=snap_before,
+        snap_after=snap_after,
+        include_power_capacity=is_power_related,
+        max_outputs=2,
+    )
+    for m in fac_metrics:
+        _add(m)
+
+    # Guarantee at least one proof metric for power alerts if capacity didn't shift
+    if not metrics and is_power_related:
+        cap_b = float(snap_before.get("total_power_capacity_mw", 0.0))
+        cap_a = float(snap_after.get("total_power_capacity_mw", 0.0))
+        cap_d = round(cap_a - cap_b, 1)
+        _add(
+            FixProofMetric(
+                label="Grid Capacity",
+                before_value=f"{cap_b:,.0f}",
+                after_value=f"{cap_a:,.0f}",
+                delta_text=f"{cap_d:+,.0f} MW",
+                unit="MW",
+                improved=(cap_d >= 0.0),
+            )
+        )
+
+    return metrics[:4]
+
+
+def compute_recent_fixes(
+    db: Database,
+    *,
+    window_snapshots: int = 12,
+    limit: int = 25,
+    factory_id: str | None = None,
+    current_snapshot_id: int | None = None,
+) -> RecentFixesResponse:
+    """Automatically detect resolved alerts and factory topology edits across recent snapshots."""
+    snaps_desc = db.list_snapshots(limit=window_snapshots)
+    if not snaps_desc:
+        return RecentFixesResponse(
+            current_snapshot_id=None,
+            compared_snapshots=0,
+            resolved_fixes=[],
+            recent_edits=[],
+        )
+
+    snaps_asc = list(reversed(snaps_desc))
+    if current_snapshot_id is not None:
+        for idx, s in enumerate(snaps_asc):
+            if int(s["id"]) == int(current_snapshot_id):
+                snaps_asc = snaps_asc[: idx + 1]
+                break
+
+    s_now = snaps_asc[-1]
+    now_id = int(s_now["id"])
+    compared_snapshots = len(snaps_asc)
+
+    if compared_snapshots < 2:
+        return RecentFixesResponse(
+            current_snapshot_id=now_id,
+            compared_snapshots=compared_snapshots,
+            resolved_fixes=[],
+            recent_edits=[],
+        )
+
+    snap_ids = [int(s["id"]) for s in snaps_asc]
+    snap_by_id = {int(s["id"]): s for s in snaps_asc}
+
+    alerts_by_snap = db.get_alerts_for_snapshots(snap_ids)
+    topo_by_snap = db.get_topology_for_snapshots(snap_ids)
+    fac_metrics_by_snap = db.get_factory_metrics_for_snapshots(snap_ids)
+
+    # 1. Resolved fixes: present in an earlier snapshot inside the window, absent in S_now
+    now_fps = {str(a["fingerprint"]) for a in alerts_by_snap.get(now_id, [])}
+    last_seen: dict[str, tuple[int, int, dict]] = {}
+
+    for idx, snap in enumerate(snaps_asc[:-1]):
+        sid = int(snap["id"])
+        for alert_row in alerts_by_snap.get(sid, []):
+            fp = str(alert_row["fingerprint"])
+            if fp in now_fps:
+                continue
+            rel_fid = alert_row.get("related_factory_id")
+            if factory_id is not None and rel_fid != factory_id:
+                continue
+            last_seen[fp] = (idx, sid, alert_row)
+
+    resolved_fixes: list[ResolvedFixProof] = []
+    for idx, last_sid, alert_row in last_seen.values():
+        s_last = snap_by_id[last_sid]
+        s_resolved = snaps_asc[idx + 1]
+        rel_fid = alert_row.get("related_factory_id")
+
+        fac_before = fac_metrics_by_snap.get(last_sid, {}).get(rel_fid) if rel_fid else None
+        fac_after = fac_metrics_by_snap.get(now_id, {}).get(rel_fid) if rel_fid else None
+
+        factory_name: str | None = None
+        if rel_fid:
+            factory_name = (
+                (fac_after or fac_before or {}).get("name")
+                or (
+                    topo_by_snap.get(now_id, {}).get(rel_fid)
+                    or topo_by_snap.get(last_sid, {}).get(rel_fid)
+                    or {}
+                ).get("factory_name")
+                or rel_fid
+            )
+
+        proof_metrics = _build_resolved_fix_metrics(
+            alert_row,
+            fac_before=fac_before,
+            fac_after=fac_after,
+            snap_before=s_last,
+            snap_after=s_now,
+        )
+
+        play_delta = max(
+            0, int(s_now.get("play_duration_sec", 0)) - int(s_last.get("play_duration_sec", 0))
+        )
+        sev = str(alert_row.get("severity") or "warning")
+        if sev not in ("critical", "warning", "info"):
+            sev = "warning"
+
+        resolved_fixes.append(
+            ResolvedFixProof(
+                fingerprint=str(alert_row["fingerprint"]),
+                code=str(alert_row["code"]),
+                category=str(alert_row["category"]),
+                severity=sev,  # type: ignore[arg-type]
+                title=str(alert_row["title"]),
+                related_factory_id=rel_fid,
+                factory_name=factory_name,
+                last_seen_snapshot_id=last_sid,
+                resolved_at_snapshot_id=int(s_resolved["id"]),
+                last_seen_timestamp=str(s_last["save_timestamp"]),
+                resolved_at_timestamp=str(s_resolved["save_timestamp"]),
+                play_duration_delta_sec=play_delta,
+                metrics=proof_metrics,
+            )
+        )
+
+    resolved_fixes.sort(
+        key=lambda r: (
+            -r.resolved_at_snapshot_id,
+            SEVERITY_RANK.get(r.severity, 9),
+            r.title,
+        )
+    )
+
+    # 2. Topology edit events across consecutive snapshots
+    recent_edits: list[TopologyEditEvent] = []
+    for k in range(1, len(snaps_asc)):
+        s_prev = snaps_asc[k - 1]
+        s_curr = snaps_asc[k]
+        prev_id = int(s_prev["id"])
+        curr_id = int(s_curr["id"])
+        prev_topos = topo_by_snap.get(prev_id, {})
+        curr_topos = topo_by_snap.get(curr_id, {})
+
+        candidate_keys = (
+            [factory_id]
+            if factory_id is not None
+            else sorted(set(prev_topos.keys()) & set(curr_topos.keys()))
+        )
+        for fkey in candidate_keys:
+            if fkey is None:
+                continue
+            t_prev = prev_topos.get(fkey)
+            t_curr = curr_topos.get(fkey)
+            if t_prev is None or t_curr is None:
+                continue
+            if str(t_prev["topology_hash"]) == str(t_curr["topology_hash"]):
+                continue
+
+            summary, m_delta, p_delta, g_delta, c_changed = _format_topology_change_summary(
+                t_prev, t_curr
+            )
+            fac_before = fac_metrics_by_snap.get(prev_id, {}).get(fkey)
+            fac_after = fac_metrics_by_snap.get(now_id, {}).get(fkey)
+            fname = (
+                (fac_after or {}).get("name")
+                or t_curr.get("factory_name")
+                or (fac_before or {}).get("name")
+                or t_prev.get("factory_name")
+                or fkey
+            )
+
+            impact_metrics = _build_factory_comparison_metrics(
+                fac_before,
+                fac_after,
+                snap_before=s_prev,
+                snap_after=s_now,
+                include_power_capacity=(g_delta != 0 or c_changed),
+                max_outputs=2,
+            )[:4]
+
+            play_delta = max(
+                0,
+                int(s_now.get("play_duration_sec", 0)) - int(s_prev.get("play_duration_sec", 0)),
+            )
+
+            recent_edits.append(
+                TopologyEditEvent(
+                    factory_id=fkey,
+                    factory_name=str(fname),
+                    before_snapshot_id=prev_id,
+                    after_snapshot_id=curr_id,
+                    detected_at_timestamp=str(s_curr["save_timestamp"]),
+                    play_duration_delta_sec=play_delta,
+                    change_summary=summary,
+                    machine_delta=m_delta,
+                    pipe_delta=p_delta,
+                    generator_delta=g_delta,
+                    circuits_changed=c_changed,
+                    impact_metrics=impact_metrics,
+                )
+            )
+
+    recent_edits.sort(
+        key=lambda e: (-e.after_snapshot_id, e.factory_name.lower(), e.factory_id)
+    )
+
+    return RecentFixesResponse(
+        current_snapshot_id=now_id,
+        compared_snapshots=compared_snapshots,
+        resolved_fixes=resolved_fixes[:limit],
+        recent_edits=recent_edits[:limit],
+    )
+
+
+def _build_rolling_delta(
+    window_label: str,
+    base_pt: FactoryHistoryPoint,
+    latest_pt: FactoryHistoryPoint,
+) -> FactoryRollingDelta:
+    eff_b = round(float(base_pt.avg_efficiency), 2)
+    eff_a = round(float(latest_pt.avg_efficiency), 2)
+    eff_d = round(eff_a - eff_b, 2)
+    pow_d = round(float(latest_pt.power_mw) - float(base_pt.power_mw), 2)
+    play_d = max(0, int(latest_pt.play_duration_sec) - int(base_pt.play_duration_sec))
+
+    base_out = {o.item_class: o for o in base_pt.outputs}
+    latest_out = {o.item_class: o for o in latest_pt.outputs}
+    ordered_classes = list(latest_out.keys()) + [
+        ic for ic in base_out.keys() if ic not in latest_out
+    ]
+
+    output_deltas: list[FixProofMetric] = []
+    for ic in ordered_classes[:3]:
+        o_a = latest_out.get(ic)
+        o_b = base_out.get(ic)
+        name = (o_a.item_name if o_a else (o_b.item_name if o_b else ic))
+        val_b = float(o_b.live_per_min) if o_b else 0.0
+        val_a = float(o_a.live_per_min) if o_a else 0.0
+        delta = round(val_a - val_b, 1)
+        output_deltas.append(
+            FixProofMetric(
+                label=name,
+                before_value=f"{val_b:.1f}",
+                after_value=f"{val_a:.1f}",
+                delta_text=f"{delta:+.1f}/m",
+                unit="/min",
+                improved=(delta >= 0.0),
+            )
+        )
+
+    return FactoryRollingDelta(
+        window_label=window_label,
+        baseline_snapshot_id=base_pt.snapshot_id,
+        play_duration_delta_sec=play_d,
+        efficiency_before=eff_b,
+        efficiency_after=eff_a,
+        efficiency_delta=eff_d,
+        power_delta_mw=pow_d,
+        output_deltas=output_deltas,
+    )
+
+
+def compute_factory_history(
+    db: Database,
+    factory_id: str,
+    *,
+    limit: int = 24,
+    fallback_factory_name: str | None = None,
+    current_snapshot_id: int | None = None,
+) -> FactoryHistoryResponse:
+    """Return chronological sparkline history, rolling deltas, and auto-verified fixes for a factory."""
+    metric_rows = db.get_factory_metric_history(factory_id, limit=limit)
+    topo_rows = db.get_factory_topology_history(factory_id, limit=limit)
+
+    if current_snapshot_id is not None and metric_rows:
+        for idx, m in enumerate(metric_rows):
+            if int(m["snapshot_id"]) == int(current_snapshot_id):
+                metric_rows = metric_rows[: idx + 1]
+                break
+
+    topo_by_snap = {int(t["snapshot_id"]): t for t in topo_rows}
+
+    points: list[FactoryHistoryPoint] = []
+    prev_topo: dict | None = None
+
+    for m in metric_rows:
+        sid = int(m["snapshot_id"])
+        curr_topo = topo_by_snap.get(sid)
+        edit_detected = False
+        edit_summary: str | None = None
+        if (
+            prev_topo is not None
+            and curr_topo is not None
+            and str(curr_topo["topology_hash"]) != str(prev_topo["topology_hash"])
+        ):
+            edit_detected = True
+            edit_summary, _md, _pd, _gd, _cc = _format_topology_change_summary(
+                prev_topo, curr_topo
+            )
+        if curr_topo is not None:
+            prev_topo = curr_topo
+
+        outputs: list[FactoryHistoryOutputPoint] = []
+        for raw_out in m.get("outputs") or []:
+            ic = str(raw_out.get("item_class") or "")
+            if not ic:
+                continue
+            item_name = str(raw_out.get("display_name") or raw_out.get("item_name") or ic)
+            live_val = float(raw_out.get("rate_per_min", raw_out.get("live_per_min", 0.0)) or 0.0)
+            max_raw = raw_out.get("max_rate_per_min")
+            if max_raw is None:
+                max_raw = raw_out.get("max_per_min", live_val)
+            max_val = float(max_raw or 0.0)
+            outputs.append(
+                FactoryHistoryOutputPoint(
+                    item_class=ic,
+                    item_name=item_name,
+                    live_per_min=round(live_val, 2),
+                    max_per_min=round(max_val, 2),
+                )
+            )
+
+        points.append(
+            FactoryHistoryPoint(
+                snapshot_id=sid,
+                save_timestamp=str(m["save_timestamp"]),
+                play_duration_sec=int(m.get("play_duration_sec", 0)),
+                avg_efficiency=round(float(m.get("avg_efficiency", 0.0)), 2),
+                active_machines=int(m.get("active_machines", 0)),
+                machine_count=int(m.get("machine_count", 0)),
+                power_mw=round(float(m.get("power_mw", 0.0)), 2),
+                health_status=str(m.get("health_status") or "healthy"),
+                outputs=outputs,
+                edit_detected=edit_detected,
+                edit_summary=edit_summary,
+            )
+        )
+
+    recent = compute_recent_fixes(
+        db,
+        window_snapshots=max(limit, 12),
+        limit=25,
+        factory_id=factory_id,
+        current_snapshot_id=current_snapshot_id,
+    )
+    last_edit_event = recent.recent_edits[0] if recent.recent_edits else None
+
+    rolling_deltas: list[FactoryRollingDelta] = []
+    if len(points) >= 2:
+        latest_pt = points[-1]
+        prev_pt = points[-2]
+        rolling_deltas.append(_build_rolling_delta("vs prev save", prev_pt, latest_pt))
+
+        # Find a ~30m-60m ago baseline (or window start if distinct from prev)
+        if len(points) >= 3:
+            target_sec = latest_pt.play_duration_sec - 1800
+            candidates = points[:-1]
+            # Prefer a point within 20-60 min ago if available, else earliest point in window
+            in_band = [
+                p
+                for p in candidates
+                if 900 <= (latest_pt.play_duration_sec - p.play_duration_sec) <= 3600
+            ]
+            if in_band:
+                mid_pt = min(in_band, key=lambda p: abs(p.play_duration_sec - target_sec))
+            else:
+                mid_pt = points[0]
+            if mid_pt.snapshot_id != prev_pt.snapshot_id:
+                rolling_deltas.append(_build_rolling_delta("vs ~30m ago", mid_pt, latest_pt))
+
+        # Automatic pre-edit baseline when an edit event was detected
+        if last_edit_event is not None:
+            pre_edit_pt = next(
+                (p for p in points if p.snapshot_id == last_edit_event.before_snapshot_id),
+                None,
+            )
+            if pre_edit_pt is not None:
+                rolling_deltas.append(_build_rolling_delta("vs last edit", pre_edit_pt, latest_pt))
+
+    factory_name = (
+        str(metric_rows[-1]["name"])
+        if metric_rows
+        else (fallback_factory_name or factory_id)
+    )
+
+    return FactoryHistoryResponse(
+        factory_id=factory_id,
+        factory_name=factory_name,
+        snapshot_count=len(points),
+        points=points,
+        rolling_deltas=rolling_deltas,
+        last_edit_event=last_edit_event,
+        recent_fixes=recent.resolved_fixes,
     )

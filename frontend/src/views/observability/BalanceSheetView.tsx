@@ -36,8 +36,28 @@ import {
 } from '../../api/client';
 import { useAppStore } from '../../store';
 import { formatNumber } from '../../components/telemetry';
+import { Sparkline } from '../../components/Sparkline';
 
 type ItemLocationEntry = Schemas['ItemLocationEntry'];
+
+type BalanceItemWithHistory = ItemBalanceRow & {
+  sparkline_live_prod?: number[];
+  sparkline_net?: number[];
+  delta_live_prod?: number | null;
+  delta_net?: number | null;
+  history_snapshot_count?: number;
+};
+
+function formatDeltaRate(delta: number, fluid: boolean): string {
+  const sign = delta > 0 ? '+' : '';
+  const suffix = fluid ? ' m3/m' : '/m';
+  const abs = Math.abs(delta);
+  if (abs >= 10_000) {
+    return `${sign}${(delta / 1_000).toFixed(1)}k${suffix}`;
+  }
+  const decimals = Math.abs(delta - Math.round(delta)) < 0.05 ? 0 : 1;
+  return `${sign}${formatNumber(delta, decimals)}${suffix}`;
+}
 
 type SortKey =
   | 'display_name'
@@ -738,6 +758,7 @@ export function BalanceSheetView() {
   };
 
   const renderItemRow = (row: ItemBalanceRow) => {
+    const histRow = row as BalanceItemWithHistory;
     const fluid = isFluidRow(row);
     const isSelected = row.item_class === selectedItemClass;
     const tierMeta = getTierMeta(row.tier);
@@ -749,6 +770,36 @@ export function BalanceSheetView() {
           : 'text-slate-300';
     const netPrefix = row.net_live > 0.05 ? '+' : '';
     const unitSuffix = fluid ? ' m3/m' : '/m';
+
+    const hasHistory = (histRow.history_snapshot_count ?? 0) >= 2;
+    const prodSpark =
+      hasHistory && (histRow.sparkline_live_prod?.length ?? 0) >= 2
+        ? histRow.sparkline_live_prod!
+        : null;
+    const netSpark =
+      hasHistory && (histRow.sparkline_net?.length ?? 0) >= 2
+        ? histRow.sparkline_net!
+        : null;
+    const prodDelta =
+      typeof histRow.delta_live_prod === 'number' && Number.isFinite(histRow.delta_live_prod)
+        ? histRow.delta_live_prod
+        : null;
+    const netDelta =
+      typeof histRow.delta_net === 'number' && Number.isFinite(histRow.delta_net)
+        ? histRow.delta_net
+        : null;
+    const showProdDelta = prodDelta !== null && Math.abs(prodDelta) >= 0.5;
+    const showNetDelta = netDelta !== null && Math.abs(netDelta) >= 0.5;
+    const prodSparkColor =
+      prodDelta !== null && prodDelta < -0.5 ? '#f43f5e' : '#34d399';
+    const netSparkColor =
+      netDelta !== null && netDelta > 0.5
+        ? '#34d399'
+        : netDelta !== null && netDelta < -0.5
+          ? '#f43f5e'
+          : row.net_live < -0.05
+            ? '#f43f5e'
+            : '#38bdf8';
 
     if (tableLayout === 'compact') {
       const prodPct =
@@ -856,6 +907,32 @@ export function BalanceSheetView() {
                 />
               </div>
             )}
+            {prodSpark && (
+              <div className="mt-1 flex items-center justify-end gap-1.5">
+                <Sparkline
+                  values={prodSpark}
+                  width={44}
+                  height={14}
+                  strokeColor={prodSparkColor}
+                  fillArea
+                  interactive={false}
+                  showLastDot
+                  unit={unitSuffix}
+                  ariaLabel={`${row.display_name} live production trend`}
+                />
+                {showProdDelta && prodDelta !== null && (
+                  <span
+                    className={`rounded border px-1 py-0.25 font-mono text-[9px] font-semibold leading-none ${
+                      prodDelta > 0
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                    }`}
+                  >
+                    {formatDeltaRate(prodDelta, fluid)}
+                  </span>
+                )}
+              </div>
+            )}
           </td>
 
           {/* 3. Cons /m */}
@@ -900,6 +977,32 @@ export function BalanceSheetView() {
               max {row.net_max > 0.05 ? '+' : ''}
               {formatCompactRate(row.net_max)}
             </div>
+            {netSpark && (
+              <div className="mt-1 flex items-center justify-end gap-1.5">
+                <Sparkline
+                  values={netSpark}
+                  width={44}
+                  height={14}
+                  strokeColor={netSparkColor}
+                  fillArea
+                  interactive={false}
+                  showLastDot
+                  unit={unitSuffix}
+                  ariaLabel={`${row.display_name} net balance trend`}
+                />
+                {showNetDelta && netDelta !== null && (
+                  <span
+                    className={`rounded border px-1 py-0.25 font-mono text-[9px] font-semibold leading-none ${
+                      netDelta > 0
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                    }`}
+                  >
+                    {formatDeltaRate(netDelta, fluid)}
+                  </span>
+                )}
+              </div>
+            )}
           </td>
 
           {/* 5. Rail / Buffer */}
@@ -986,7 +1089,33 @@ export function BalanceSheetView() {
           {formatNumber(row.max_prod, 1)}
         </td>
         <td className="cad-num px-3 py-2.5 text-right text-emerald-300/90">
-          {formatNumber(row.live_prod, 1)}
+          <div>{formatNumber(row.live_prod, 1)}</div>
+          {prodSpark && (
+            <div className="mt-1 flex items-center justify-end gap-1.5">
+              <Sparkline
+                values={prodSpark}
+                width={44}
+                height={14}
+                strokeColor={prodSparkColor}
+                fillArea
+                interactive={false}
+                showLastDot
+                unit={unitSuffix}
+                ariaLabel={`${row.display_name} live production trend`}
+              />
+              {showProdDelta && prodDelta !== null && (
+                <span
+                  className={`rounded border px-1 py-0.25 font-mono text-[9px] font-semibold leading-none ${
+                    prodDelta > 0
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                      : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                  }`}
+                >
+                  {formatDeltaRate(prodDelta, fluid)}
+                </span>
+              )}
+            </div>
+          )}
         </td>
         <td className="cad-num px-3 py-2.5 text-right text-slate-400">
           {formatNumber(row.max_cons, 1)}
@@ -1004,6 +1133,32 @@ export function BalanceSheetView() {
             max {row.net_max > 0.05 ? '+' : ''}
             {formatNumber(row.net_max, 1)}
           </div>
+          {netSpark && (
+            <div className="mt-1 flex items-center justify-end gap-1.5">
+              <Sparkline
+                values={netSpark}
+                width={44}
+                height={14}
+                strokeColor={netSparkColor}
+                fillArea
+                interactive={false}
+                showLastDot
+                unit={unitSuffix}
+                ariaLabel={`${row.display_name} net balance trend`}
+              />
+              {showNetDelta && netDelta !== null && (
+                <span
+                  className={`rounded border px-1 py-0.25 font-mono text-[9px] font-semibold leading-none ${
+                    netDelta > 0
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                      : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                  }`}
+                >
+                  {formatDeltaRate(netDelta, fluid)}
+                </span>
+              )}
+            </div>
+          )}
         </td>
         <td className="cad-num px-3 py-2.5 text-right text-slate-300">
           {row.rail_capacity > 0 ? formatNumber(row.rail_capacity, 1) : '0'}
@@ -1321,7 +1476,7 @@ export function BalanceSheetView() {
                         )}
                       </div>
                     </th>
-                    <th className="w-[112px] whitespace-nowrap px-3 py-2.5 text-right">
+                    <th className="w-[132px] whitespace-nowrap px-3 py-2.5 text-right">
                       <button
                         type="button"
                         onClick={() => toggleSort('live_prod')}
@@ -1339,7 +1494,7 @@ export function BalanceSheetView() {
                         Cons /m {renderSortIcon('live_cons')}
                       </button>
                     </th>
-                    <th className="w-[116px] whitespace-nowrap px-3 py-2.5 text-right">
+                    <th className="w-[136px] whitespace-nowrap px-3 py-2.5 text-right">
                       <button
                         type="button"
                         onClick={() => toggleSort('net_live')}
@@ -1618,6 +1773,126 @@ export function BalanceSheetView() {
                   </div>
                 </div>
               )}
+
+              {selectedRow &&
+                (() => {
+                  const selHist = selectedRow as BalanceItemWithHistory;
+                  const snapCount = selHist.history_snapshot_count ?? 0;
+                  const prodSeries = selHist.sparkline_live_prod ?? [];
+                  const netSeries = selHist.sparkline_net ?? [];
+                  if (snapCount < 2 || (prodSeries.length < 2 && netSeries.length < 2)) {
+                    return null;
+                  }
+                  const fluid = isFluidRow(selectedRow);
+                  const unitSuffix = fluid ? ' m3/m' : '/m';
+                  const prodDelta =
+                    typeof selHist.delta_live_prod === 'number' &&
+                    Number.isFinite(selHist.delta_live_prod)
+                      ? selHist.delta_live_prod
+                      : null;
+                  const netDelta =
+                    typeof selHist.delta_net === 'number' && Number.isFinite(selHist.delta_net)
+                      ? selHist.delta_net
+                      : null;
+
+                  return (
+                    <div className="space-y-2.5 border-b border-[#1e2a3d] bg-[#0a1019] px-4 py-3">
+                      <div className="flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                        <span>Recent History ({snapCount} saves)</span>
+                        <span className="text-[9px] text-slate-500">Hover chart to inspect</span>
+                      </div>
+
+                      {prodSeries.length >= 2 && (
+                        <div className="rounded border border-[#1a2538] bg-[#0e1522] p-2">
+                          <div className="mb-1 flex items-center justify-between gap-2 font-mono text-[10px]">
+                            <span className="text-slate-400">Live Prod /m</span>
+                            <div className="flex items-center gap-1.5">
+                              <span className="cad-num font-semibold text-emerald-300">
+                                {formatNumber(selectedRow.live_prod, 1)}
+                                {unitSuffix}
+                              </span>
+                              {prodDelta !== null && Math.abs(prodDelta) >= 0.5 && (
+                                <span
+                                  className={`cad-num rounded border px-1 py-0.25 text-[9px] font-semibold ${
+                                    prodDelta > 0
+                                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                      : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                  }`}
+                                >
+                                  {formatDeltaRate(prodDelta, fluid)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <Sparkline
+                            values={prodSeries}
+                            width={260}
+                            height={48}
+                            responsive
+                            strokeColor={
+                              prodDelta !== null && prodDelta < -0.5 ? '#f43f5e' : '#34d399'
+                            }
+                            fillArea
+                            showLastDot
+                            unit={unitSuffix}
+                            ariaLabel={`${selectedRow.display_name} live production history`}
+                          />
+                        </div>
+                      )}
+
+                      {netSeries.length >= 2 && (
+                        <div className="rounded border border-[#1a2538] bg-[#0e1522] p-2">
+                          <div className="mb-1 flex items-center justify-between gap-2 font-mono text-[10px]">
+                            <span className="text-slate-400">Net Balance /m</span>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`cad-num font-semibold ${
+                                  selectedRow.net_live > 0.05
+                                    ? 'text-emerald-300'
+                                    : selectedRow.net_live < -0.05
+                                      ? 'text-rose-300'
+                                      : 'text-slate-200'
+                                }`}
+                              >
+                                {selectedRow.net_live > 0.05 ? '+' : ''}
+                                {formatNumber(selectedRow.net_live, 1)}
+                                {unitSuffix}
+                              </span>
+                              {netDelta !== null && Math.abs(netDelta) >= 0.5 && (
+                                <span
+                                  className={`cad-num rounded border px-1 py-0.25 text-[9px] font-semibold ${
+                                    netDelta > 0
+                                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                                      : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                                  }`}
+                                >
+                                  {formatDeltaRate(netDelta, fluid)}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          <Sparkline
+                            values={netSeries}
+                            width={260}
+                            height={48}
+                            responsive
+                            strokeColor={
+                              netDelta !== null && netDelta > 0.5
+                                ? '#34d399'
+                                : netDelta !== null && netDelta < -0.5
+                                  ? '#f43f5e'
+                                  : '#38bdf8'
+                            }
+                            fillArea
+                            showLastDot
+                            unit={unitSuffix}
+                            ariaLabel={`${selectedRow.display_name} net balance history`}
+                          />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
               <div className="min-h-0 flex-1 overflow-y-auto p-4">
                 {locationsLoading ? (

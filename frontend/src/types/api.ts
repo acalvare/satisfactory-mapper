@@ -55,6 +55,23 @@ export interface paths {
         patch: operations["patch_factory_override_api_factories__factory_id__override_patch"];
         trace?: never;
     };
+    "/api/factories/{factory_id}/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Factory History */
+        get: operations["get_factory_history_api_factories__factory_id__history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/factories/{factory_id}/layout3d": {
         parameters: {
             query?: never;
@@ -183,6 +200,23 @@ export interface paths {
         };
         /** Get History Trends Endpoint */
         get: operations["get_history_trends_endpoint_api_history_trends_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/history/recent-fixes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Recent Fixes Endpoint */
+        get: operations["get_recent_fixes_endpoint_api_history_recent_fixes_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1580,6 +1614,83 @@ export interface components {
             /** Edges */
             edges?: components["schemas"]["Flow2DEdge"][];
         };
+        /** FactoryHistoryOutputPoint */
+        FactoryHistoryOutputPoint: {
+            /** Item Class */
+            item_class: string;
+            /** Item Name */
+            item_name: string;
+            /** Live Per Min */
+            live_per_min: number;
+            /** Max Per Min */
+            max_per_min: number;
+        };
+        /** FactoryHistoryPoint */
+        FactoryHistoryPoint: {
+            /** Snapshot Id */
+            snapshot_id: number;
+            /** Save Timestamp */
+            save_timestamp: string;
+            /** Play Duration Sec */
+            play_duration_sec: number;
+            /** Avg Efficiency */
+            avg_efficiency: number;
+            /** Active Machines */
+            active_machines: number;
+            /** Machine Count */
+            machine_count: number;
+            /** Power Mw */
+            power_mw: number;
+            /** Health Status */
+            health_status: string;
+            /** Outputs */
+            outputs?: components["schemas"]["FactoryHistoryOutputPoint"][];
+            /**
+             * Edit Detected
+             * @default false
+             */
+            edit_detected: boolean;
+            /** Edit Summary */
+            edit_summary?: string | null;
+        };
+        /** FactoryHistoryResponse */
+        FactoryHistoryResponse: {
+            /** Factory Id */
+            factory_id: string;
+            /** Factory Name */
+            factory_name: string;
+            /** Snapshot Count */
+            snapshot_count: number;
+            /** Points */
+            points?: components["schemas"]["FactoryHistoryPoint"][];
+            /** Rolling Deltas */
+            rolling_deltas?: components["schemas"]["FactoryRollingDelta"][];
+            last_edit_event?: components["schemas"]["TopologyEditEvent"] | null;
+            /** Recent Fixes */
+            recent_fixes?: components["schemas"]["ResolvedFixProof"][];
+        };
+        /** FactoryHoverBottleneckItem */
+        FactoryHoverBottleneckItem: {
+            /** Item Class */
+            item_class: string;
+            /** Item Name */
+            item_name: string;
+            /** Color */
+            color: string;
+            /** Affected Machines */
+            affected_machines: number;
+            /** Total Recipe Machines */
+            total_recipe_machines: number;
+            /** Demand Per Min */
+            demand_per_min: number;
+            /**
+             * Unit
+             * @enum {string}
+             */
+            unit: "items/min" | "m3/min";
+            /** Reason */
+            reason?: string | null;
+        };
         /** FactoryLayout3D */
         FactoryLayout3D: {
             /** Snapshot Id */
@@ -1669,6 +1780,28 @@ export interface components {
             notes?: string | null;
             /** Updated At */
             updated_at: string;
+        };
+        /** FactoryRollingDelta */
+        FactoryRollingDelta: {
+            /** Window Label */
+            window_label: string;
+            /** Baseline Snapshot Id */
+            baseline_snapshot_id: number;
+            /**
+             * Play Duration Delta Sec
+             * @default 0
+             */
+            play_duration_delta_sec: number;
+            /** Efficiency Before */
+            efficiency_before: number;
+            /** Efficiency After */
+            efficiency_after: number;
+            /** Efficiency Delta */
+            efficiency_delta: number;
+            /** Power Delta Mw */
+            power_delta_mw: number;
+            /** Output Deltas */
+            output_deltas?: components["schemas"]["FixProofMetric"][];
         };
         /** FactorySummary */
         FactorySummary: {
@@ -1785,6 +1918,27 @@ export interface components {
             label: string;
             /** Points Local M */
             points_local_m: components["schemas"]["Vec3M"][];
+        };
+        /** FixProofMetric */
+        FixProofMetric: {
+            /** Label */
+            label: string;
+            /** Before Value */
+            before_value: string;
+            /** After Value */
+            after_value: string;
+            /** Delta Text */
+            delta_text: string;
+            /**
+             * Unit
+             * @default
+             */
+            unit: string;
+            /**
+             * Improved
+             * @default true
+             */
+            improved: boolean;
         };
         /** FixStep3D */
         FixStep3D: {
@@ -2190,6 +2344,19 @@ export interface components {
              * @enum {string}
              */
             status: "surplus" | "balanced" | "deficit" | "unused";
+            /** Sparkline Live Prod */
+            sparkline_live_prod?: number[];
+            /** Sparkline Net */
+            sparkline_net?: number[];
+            /** Delta Live Prod */
+            delta_live_prod?: number | null;
+            /** Delta Net */
+            delta_net?: number | null;
+            /**
+             * History Snapshot Count
+             * @default 0
+             */
+            history_snapshot_count: number;
         };
         /** ItemColorLegend */
         ItemColorLegend: {
@@ -2702,6 +2869,20 @@ export interface components {
             station_count: number;
             /** Attached Station Ids */
             attached_station_ids?: string[];
+            /** Missing Inputs */
+            missing_inputs?: components["schemas"]["FactoryHoverBottleneckItem"][];
+            /** Blocked Outputs */
+            blocked_outputs?: components["schemas"]["FactoryHoverBottleneckItem"][];
+            /**
+             * Unpowered Machines
+             * @default 0
+             */
+            unpowered_machines: number;
+            /**
+             * Paused Machines
+             * @default 0
+             */
+            paused_machines: number;
         };
         /** MapPowerCircuitSummary */
         MapPowerCircuitSummary: {
@@ -3630,6 +3811,20 @@ export interface components {
             /** Train Id */
             train_id?: string | null;
         };
+        /** RecentFixesResponse */
+        RecentFixesResponse: {
+            /** Current Snapshot Id */
+            current_snapshot_id?: number | null;
+            /**
+             * Compared Snapshots
+             * @default 0
+             */
+            compared_snapshots: number;
+            /** Resolved Fixes */
+            resolved_fixes?: components["schemas"]["ResolvedFixProof"][];
+            /** Recent Edits */
+            recent_edits?: components["schemas"]["TopologyEditEvent"][];
+        };
         /** RecipeBank3D */
         RecipeBank3D: {
             /** Bank Id */
@@ -3678,6 +3873,41 @@ export interface components {
              * @default
              */
             message: string;
+        };
+        /** ResolvedFixProof */
+        ResolvedFixProof: {
+            /** Fingerprint */
+            fingerprint: string;
+            /** Code */
+            code: string;
+            /** Category */
+            category: string;
+            /**
+             * Severity
+             * @enum {string}
+             */
+            severity: "critical" | "warning" | "info";
+            /** Title */
+            title: string;
+            /** Related Factory Id */
+            related_factory_id?: string | null;
+            /** Factory Name */
+            factory_name?: string | null;
+            /** Last Seen Snapshot Id */
+            last_seen_snapshot_id: number;
+            /** Resolved At Snapshot Id */
+            resolved_at_snapshot_id: number;
+            /** Last Seen Timestamp */
+            last_seen_timestamp: string;
+            /** Resolved At Timestamp */
+            resolved_at_timestamp: string;
+            /**
+             * Play Duration Delta Sec
+             * @default 0
+             */
+            play_duration_delta_sec: number;
+            /** Metrics */
+            metrics?: components["schemas"]["FixProofMetric"][];
         };
         /** ResourceLookupUploadResponse */
         ResourceLookupUploadResponse: {
@@ -4426,6 +4656,48 @@ export interface components {
             /** Visiting Trains */
             visiting_trains?: components["schemas"]["StationVisitingTrain"][];
         };
+        /** TopologyEditEvent */
+        TopologyEditEvent: {
+            /** Factory Id */
+            factory_id: string;
+            /** Factory Name */
+            factory_name: string;
+            /** Before Snapshot Id */
+            before_snapshot_id: number;
+            /** After Snapshot Id */
+            after_snapshot_id: number;
+            /** Detected At Timestamp */
+            detected_at_timestamp: string;
+            /**
+             * Play Duration Delta Sec
+             * @default 0
+             */
+            play_duration_delta_sec: number;
+            /** Change Summary */
+            change_summary: string;
+            /**
+             * Machine Delta
+             * @default 0
+             */
+            machine_delta: number;
+            /**
+             * Pipe Delta
+             * @default 0
+             */
+            pipe_delta: number;
+            /**
+             * Generator Delta
+             * @default 0
+             */
+            generator_delta: number;
+            /**
+             * Circuits Changed
+             * @default false
+             */
+            circuits_changed: boolean;
+            /** Impact Metrics */
+            impact_metrics?: components["schemas"]["FixProofMetric"][];
+        };
         /** TrainDelta */
         TrainDelta: {
             /** Train Id */
@@ -4990,6 +5262,39 @@ export interface operations {
             };
         };
     };
+    get_factory_history_api_factories__factory_id__history_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                factory_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FactoryHistoryResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_factory_layout3d_api_factories__factory_id__layout3d_get: {
         parameters: {
             query?: never;
@@ -5208,6 +5513,38 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HistoryTrendsResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_recent_fixes_endpoint_api_history_recent_fixes_get: {
+        parameters: {
+            query?: {
+                window_snapshots?: number;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecentFixesResponse"];
                 };
             };
             /** @description Validation Error */

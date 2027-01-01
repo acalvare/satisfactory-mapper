@@ -1,10 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   Box,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cpu,
   Droplets,
   Flame,
@@ -21,10 +24,12 @@ import {
   Sparkles,
   TrainFront,
   Unlink,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
   api,
+  getStoredApiKey,
   type AttachedStationItem,
   type FactoryDetail,
   type FactorySummary,
@@ -34,6 +39,7 @@ import {
 } from '../api/client';
 import { useAppStore } from '../store';
 import { getViewById } from '../views/registry';
+import { Sparkline, type SparklineMarker } from './Sparkline';
 import {
   StationPill,
   getStationBayStrip,
@@ -122,6 +128,133 @@ type FactoryDetailWithExtractors = FactoryDetail & {
   extractors?: FactoryExtractorDetailLocal[];
   fix_overlays?: FactoryFixOverlayLocal[];
 };
+
+interface FixProofMetric {
+  label: string;
+  before_value: string;
+  after_value: string;
+  delta_text: string;
+  unit?: string;
+  improved: boolean;
+}
+
+interface ResolvedFixProof {
+  fingerprint: string;
+  code: string;
+  category: string;
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  related_factory_id?: string | null;
+  factory_name?: string | null;
+  last_seen_snapshot_id: number;
+  resolved_at_snapshot_id: number;
+  last_seen_timestamp: string;
+  resolved_at_timestamp: string;
+  play_duration_delta_sec: number;
+  metrics: FixProofMetric[];
+}
+
+interface TopologyEditEvent {
+  factory_id: string;
+  factory_name: string;
+  before_snapshot_id: number;
+  after_snapshot_id: number;
+  detected_at_timestamp: string;
+  play_duration_delta_sec: number;
+  change_summary: string;
+  machine_delta: number;
+  pipe_delta: number;
+  generator_delta: number;
+  circuits_changed: boolean;
+  impact_metrics: FixProofMetric[];
+}
+
+interface FactoryHistoryOutputPoint {
+  item_class: string;
+  item_name: string;
+  live_per_min: number;
+  max_per_min: number;
+}
+
+interface FactoryHistoryPoint {
+  snapshot_id: number;
+  save_timestamp: string;
+  play_duration_sec: number;
+  avg_efficiency: number;
+  active_machines: number;
+  machine_count: number;
+  power_mw: number;
+  health_status: string;
+  outputs: FactoryHistoryOutputPoint[];
+  edit_detected: boolean;
+  edit_summary?: string | null;
+}
+
+interface FactoryRollingDelta {
+  window_label: string;
+  baseline_snapshot_id: number;
+  play_duration_delta_sec: number;
+  efficiency_before: number;
+  efficiency_after: number;
+  efficiency_delta: number;
+  power_delta_mw: number;
+  output_deltas: FixProofMetric[];
+}
+
+interface FactoryHistoryResponse {
+  factory_id: string;
+  factory_name: string;
+  snapshot_count: number;
+  points: FactoryHistoryPoint[];
+  rolling_deltas: FactoryRollingDelta[];
+  last_edit_event?: TopologyEditEvent | null;
+  recent_fixes: ResolvedFixProof[];
+}
+
+function formatElapsedPlaytime(deltaSec: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(deltaSec) ? deltaSec : 0));
+  if (safe < 60) return '<1m ago';
+  const totalMins = Math.round(safe / 60);
+  if (totalMins < 60) return `~${totalMins}m ago`;
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return mins > 0 ? `~${hrs}h ${mins}m ago` : `~${hrs}h ago`;
+}
+
+function formatShortSnapshotLabel(pt: FactoryHistoryPoint): string {
+  const d = new Date(pt.save_timestamp);
+  if (Number.isNaN(d.getTime())) return `#${pt.snapshot_id}`;
+  const timeStr = d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+  return `#${pt.snapshot_id} (${timeStr})`;
+}
+
+async function fetchFactoryHistory(
+  factoryId: string,
+  signal?: AbortSignal,
+): Promise<FactoryHistoryResponse | null> {
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    const apiKey = getStoredApiKey().trim();
+    if (apiKey) headers['X-API-Key'] = apiKey;
+    const res = await fetch(
+      `/api/factories/${encodeURIComponent(factoryId)}/history?limit=24`,
+      { headers, signal },
+    );
+    if (!res.ok) return null;
+    const payload = (await res.json()) as Partial<FactoryHistoryResponse>;
+    return {
+      factory_id: payload.factory_id ?? factoryId,
+      factory_name: payload.factory_name ?? factoryId,
+      snapshot_count: typeof payload.snapshot_count === 'number' ? payload.snapshot_count : 0,
+      points: Array.isArray(payload.points) ? payload.points : [],
+      rolling_deltas: Array.isArray(payload.rolling_deltas) ? payload.rolling_deltas : [],
+      last_edit_event: payload.last_edit_event ?? null,
+      recent_fixes: Array.isArray(payload.recent_fixes) ? payload.recent_fixes : [],
+    };
+  } catch {
+    return null;
+  }
+}
 
 function getOverlayHeatPillClass(effPct: number): string {
   if (effPct >= 95) {
@@ -273,6 +406,9 @@ export function FactoryDrawer() {
   const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
 
   const [detail, setDetail] = useState<FactoryDetail | null>(null);
+  const [factoryHistory, setFactoryHistory] = useState<FactoryHistoryResponse | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [selectedDeltaIdx, setSelectedDeltaIdx] = useState(0);
   const [allFactories, setAllFactories] = useState<FactorySummary[]>([]);
   const [allStations, setAllStations] = useState<StationDetail[]>([]);
   const [loading, setLoading] = useState(false);
@@ -356,6 +492,29 @@ export function FactoryDrawer() {
     return () => ctrl.abort();
   }, [selectedFactoryId, dataVersion]);
 
+  useEffect(() => {
+    if (!selectedFactoryId) {
+      setFactoryHistory(null);
+      setHistoryLoading(false);
+      return;
+    }
+    const ctrl = new AbortController();
+    setHistoryLoading(true);
+    setSelectedDeltaIdx(0);
+    fetchFactoryHistory(selectedFactoryId, ctrl.signal)
+      .then((res) => {
+        if (!ctrl.signal.aborted) {
+          setFactoryHistory(res);
+        }
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) {
+          setHistoryLoading(false);
+        }
+      });
+    return () => ctrl.abort();
+  }, [selectedFactoryId, dataVersion]);
+
   const stationsById = useMemo(() => {
     const map = new Map<string, StationDetail>();
     for (const st of allStations) {
@@ -405,6 +564,65 @@ export function FactoryDrawer() {
     const raw = (detail as FactoryDetailWithExtractors | null)?.fix_overlays;
     return Array.isArray(raw) ? raw : [];
   }, [detail]);
+
+  const historySeries = useMemo(() => {
+    const pts = [...(factoryHistory?.points ?? [])].sort(
+      (a, b) => a.snapshot_id - b.snapshot_id,
+    );
+    const labels = pts.map((pt) => formatShortSnapshotLabel(pt));
+    const efficiencyValues = pts.map((pt) => pt.avg_efficiency);
+    const editMarkers: SparklineMarker[] = [];
+    pts.forEach((pt, index) => {
+      if (pt.edit_detected) {
+        editMarkers.push({
+          index,
+          label: pt.edit_summary || 'Build edit detected',
+          color: '#f59e0b',
+        });
+      }
+    });
+
+    // Pick primary output item from latest point (highest live_per_min, then max_per_min)
+    let primaryOutputClass: string | null = null;
+    let primaryOutputName = 'Primary Output';
+    const latestPt = pts.length > 0 ? pts[pts.length - 1] : null;
+    const candidateOutputs = latestPt?.outputs ?? [];
+    if (candidateOutputs.length > 0) {
+      const sorted = [...candidateOutputs].sort((a, b) => {
+        if (Math.abs(b.live_per_min - a.live_per_min) > 0.01) {
+          return b.live_per_min - a.live_per_min;
+        }
+        return b.max_per_min - a.max_per_min;
+      });
+      primaryOutputClass = sorted[0].item_class;
+      primaryOutputName = sorted[0].item_name || sorted[0].item_class;
+    } else {
+      for (let i = pts.length - 1; i >= 0; i--) {
+        if (pts[i].outputs && pts[i].outputs.length > 0) {
+          primaryOutputClass = pts[i].outputs[0].item_class;
+          primaryOutputName = pts[i].outputs[0].item_name || pts[i].outputs[0].item_class;
+          break;
+        }
+      }
+    }
+
+    const primaryOutputValues = primaryOutputClass
+      ? pts.map((pt) => {
+          const match = (pt.outputs ?? []).find((o) => o.item_class === primaryOutputClass);
+          return match ? match.live_per_min : 0;
+        })
+      : pts.map((pt) => pt.power_mw);
+
+    return {
+      points: pts,
+      labels,
+      efficiencyValues,
+      editMarkers,
+      hasOutputSeries: Boolean(primaryOutputClass),
+      primaryOutputName,
+      primaryOutputValues,
+    };
+  }, [factoryHistory?.points]);
 
   const extractorGroups = useMemo<ExtractorResourceGroup[]>(() => {
     if (extractors.length === 0) return [];
@@ -834,6 +1052,279 @@ export function FactoryDrawer() {
                 </div>
               </div>
             )}
+
+            {/* Over-Time Trend & Auto Fix Impact */}
+            <div className="space-y-2.5 rounded-md border border-[#1e2a3d] bg-[#0b1019] p-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                  <Activity className="h-3.5 w-3.5 text-emerald-400" />
+                  Over-Time Trend &amp; Auto Fix Impact
+                </div>
+                {historySeries.points.length >= 2 && (
+                  <span className="cad-num font-mono text-[10px] text-slate-400">
+                    {historySeries.points.length} saves
+                  </span>
+                )}
+              </div>
+
+              {factoryHistory?.last_edit_event && (
+                <div className="rounded border border-amber-500/35 bg-gradient-to-r from-amber-500/10 to-emerald-500/10 p-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold text-amber-200">
+                      <Wrench className="h-3 w-3 text-amber-400" />
+                      Since your last edit ({factoryHistory.last_edit_event.change_summary})
+                    </span>
+                    <span className="cad-num inline-flex items-center gap-1 font-mono text-[9px] text-slate-400">
+                      <Clock className="h-2.5 w-2.5" />
+                      {formatElapsedPlaytime(
+                        factoryHistory.last_edit_event.play_duration_delta_sec,
+                      )}
+                    </span>
+                  </div>
+                  {(factoryHistory.last_edit_event.impact_metrics ?? []).length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                      {factoryHistory.last_edit_event.impact_metrics.map((m, idx) => (
+                        <span
+                          key={`last-edit-m-${idx}`}
+                          className={`cad-num inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                            m.improved
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                              : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                          }`}
+                        >
+                          <span className="text-slate-300">{m.label}:</span>
+                          <span>
+                            {m.before_value} -&gt; {m.after_value}
+                          </span>
+                          {m.delta_text && <span className="font-semibold">({m.delta_text})</span>}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {(factoryHistory?.recent_fixes ?? []).length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {factoryHistory!.recent_fixes.map((fix) => {
+                    const summaryMetrics = (fix.metrics ?? [])
+                      .map((m) => `${m.label}: ${m.before_value} -> ${m.after_value}`)
+                      .join(' | ');
+                    return (
+                      <span
+                        key={`${fix.fingerprint}-${fix.resolved_at_snapshot_id}`}
+                        title={
+                          summaryMetrics
+                            ? `${fix.title} (${formatElapsedPlaytime(fix.play_duration_delta_sec)}): ${summaryMetrics}`
+                            : `${fix.title} (${formatElapsedPlaytime(fix.play_duration_delta_sec)})`
+                        }
+                        className="inline-flex max-w-full items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-200"
+                      >
+                        <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-400" />
+                        <span className="truncate">Fixed: {fix.title}</span>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              {historyLoading && !factoryHistory ? (
+                <div className="flex items-center gap-1.5 py-1 font-mono text-[10px] text-slate-500">
+                  <RefreshCw className="h-3 w-3 animate-spin text-emerald-400" />
+                  Loading factory trend history...
+                </div>
+              ) : historySeries.points.length >= 2 ? (
+                (() => {
+                  const deltas = factoryHistory?.rolling_deltas ?? [];
+                  const safeIdx =
+                    selectedDeltaIdx >= 0 && selectedDeltaIdx < deltas.length
+                      ? selectedDeltaIdx
+                      : 0;
+                  const activeDelta = deltas[safeIdx] ?? null;
+
+                  const effLatest =
+                    historySeries.efficiencyValues[historySeries.efficiencyValues.length - 1] ?? 0;
+                  const effDelta =
+                    activeDelta !== null
+                      ? activeDelta.efficiency_delta
+                      : effLatest - (historySeries.efficiencyValues[0] ?? effLatest);
+
+                  const outLatest =
+                    historySeries.primaryOutputValues[
+                      historySeries.primaryOutputValues.length - 1
+                    ] ?? 0;
+                  const matchedOutputDelta = activeDelta?.output_deltas?.find(
+                    (od) =>
+                      od.label.toLowerCase() ===
+                      historySeries.primaryOutputName.toLowerCase(),
+                  );
+                  const fallbackOutDiff =
+                    outLatest - (historySeries.primaryOutputValues[0] ?? outLatest);
+                  const outDeltaText = matchedOutputDelta?.delta_text
+                    ? matchedOutputDelta.delta_text
+                    : historySeries.hasOutputSeries
+                      ? Math.abs(fallbackOutDiff) >= 0.5
+                        ? `${fallbackOutDiff > 0 ? '+' : ''}${formatNumber(fallbackOutDiff, 1)}/m`
+                        : null
+                      : activeDelta !== null && Math.abs(activeDelta.power_delta_mw) >= 0.5
+                        ? `${activeDelta.power_delta_mw > 0 ? '+' : ''}${formatNumber(activeDelta.power_delta_mw, 1)} MW`
+                        : null;
+                  const outDeltaImproved = matchedOutputDelta
+                    ? matchedOutputDelta.improved
+                    : historySeries.hasOutputSeries
+                      ? fallbackOutDiff >= 0
+                      : (activeDelta?.power_delta_mw ?? 0) <= 0;
+
+                  const effStroke =
+                    effDelta >= 0.5 ? '#34d399' : effDelta <= -0.5 ? '#f43f5e' : '#38bdf8';
+                  const outStroke = historySeries.hasOutputSeries
+                    ? outDeltaImproved
+                      ? '#34d399'
+                      : '#f43f5e'
+                    : '#38bdf8';
+
+                  return (
+                    <div className="space-y-2">
+                      {deltas.length > 1 ? (
+                        <div className="flex flex-wrap items-center gap-1 rounded border border-[#1a2538] bg-[#080d16] p-1 font-mono text-[9px]">
+                          {deltas.map((d, idx) => (
+                            <button
+                              key={`${d.window_label}-${d.baseline_snapshot_id}`}
+                              type="button"
+                              onClick={() => setSelectedDeltaIdx(idx)}
+                              className={`rounded px-1.5 py-0.5 transition ${
+                                idx === safeIdx
+                                  ? 'border border-emerald-500/45 bg-emerald-500/20 font-semibold text-emerald-200'
+                                  : 'border border-transparent text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {d.window_label}
+                            </button>
+                          ))}
+                        </div>
+                      ) : activeDelta ? (
+                        <div className="font-mono text-[10px] text-slate-400">
+                          Window:{' '}
+                          <span className="text-slate-200">{activeDelta.window_label}</span>
+                        </div>
+                      ) : null}
+
+                      <div className="grid grid-cols-2 gap-2">
+                        {/* Avg Efficiency % Sparkline */}
+                        <div className="cad-surface rounded p-2">
+                          <div className="flex items-center justify-between gap-1 font-mono text-[9px] uppercase text-slate-400">
+                            <span className="truncate">Avg Efficiency</span>
+                            {Math.abs(effDelta) >= 0.1 && (
+                              <span
+                                className={`cad-num shrink-0 rounded px-1 py-0.25 font-semibold ${
+                                  effDelta > 0
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-rose-500/15 text-rose-300'
+                                }`}
+                              >
+                                {effDelta > 0 ? '+' : ''}
+                                {formatNumber(effDelta, 1)}%
+                              </span>
+                            )}
+                          </div>
+                          <div className="cad-num mt-0.5 font-mono text-xs font-semibold text-slate-100">
+                            {formatNumber(effLatest, 1)}%
+                          </div>
+                          <div className="mt-1.5">
+                            <Sparkline
+                              values={historySeries.efficiencyValues}
+                              width={168}
+                              height={36}
+                              responsive
+                              strokeColor={effStroke}
+                              fillArea
+                              markers={historySeries.editMarkers}
+                              labels={historySeries.labels}
+                              unit="%"
+                              minValue={0}
+                              maxValue={100}
+                              ariaLabel="Factory average efficiency over time"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Primary Output /min (or Power Draw MW fallback) Sparkline */}
+                        <div className="cad-surface rounded p-2">
+                          <div className="flex items-center justify-between gap-1 font-mono text-[9px] uppercase text-slate-400">
+                            <span className="truncate" title={historySeries.primaryOutputName}>
+                              {historySeries.hasOutputSeries
+                                ? historySeries.primaryOutputName
+                                : 'Power Draw'}
+                            </span>
+                            {outDeltaText && (
+                              <span
+                                className={`cad-num shrink-0 rounded px-1 py-0.25 font-semibold ${
+                                  outDeltaImproved
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-rose-500/15 text-rose-300'
+                                }`}
+                              >
+                                {outDeltaText}
+                              </span>
+                            )}
+                          </div>
+                          <div className="cad-num mt-0.5 font-mono text-xs font-semibold text-slate-100">
+                            {historySeries.hasOutputSeries
+                              ? `${formatNumber(outLatest, 1)}/m`
+                              : formatMw(outLatest)}
+                          </div>
+                          <div className="mt-1.5">
+                            <Sparkline
+                              values={historySeries.primaryOutputValues}
+                              width={168}
+                              height={36}
+                              responsive
+                              strokeColor={outStroke}
+                              fillArea
+                              markers={historySeries.editMarkers}
+                              labels={historySeries.labels}
+                              unit={historySeries.hasOutputSeries ? '/m' : ' MW'}
+                              ariaLabel="Factory primary output over time"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {historySeries.editMarkers.length > 0 && (
+                        <div className="flex items-center gap-1.5 font-mono text-[9px] text-amber-300/85">
+                          <span className="inline-block h-2.5 w-0 border-l border-dashed border-amber-400" />
+                          <span>
+                            Amber dashed ticks mark detected build edits (hover chart for details)
+                          </span>
+                        </div>
+                      )}
+
+                      {activeDelta && (activeDelta.output_deltas ?? []).length > 1 && (
+                        <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                          {activeDelta.output_deltas.slice(0, 4).map((od, idx) => (
+                            <span
+                              key={`rolling-od-${idx}`}
+                              className={`cad-num inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                                od.improved
+                                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                                  : 'border-rose-500/35 bg-rose-500/10 text-rose-200'
+                              }`}
+                            >
+                              <span className="text-slate-300">{od.label}:</span>
+                              <span className="font-semibold">{od.delta_text}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : (
+                <div className="font-mono text-[11px] text-slate-500">
+                  Trend sparkline will appear automatically after the next autosave.
+                </div>
+              )}
+            </div>
 
             {/* Net Boundary Outputs & Inputs */}
             <div className="space-y-3">

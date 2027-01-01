@@ -16,9 +16,14 @@ from app.analysis.balance import (
     BalanceAnalysisResult,
     analyze_balance,
     build_macro_graph,
+    enrich_balance_with_history,
     get_item_locations as resolve_item_locations,
 )
-from app.analysis.diff import compute_history_diff, get_history_trends
+from app.analysis.diff import (
+    compute_history_diff,
+    compute_recent_fixes,
+    get_history_trends,
+)
 from app.analysis.factories import PlanScope, compute_plan_scope
 from app.analysis.triage import build_triage, render_triage_markdown
 from app.infra.auth import require_api_key
@@ -37,6 +42,7 @@ from app.schemas import (
     PlanCompareResponse,
     PowerGridResponse,
     RailDiagnosticsResponse,
+    RecentFixesResponse,
     ResourcesAuditResponse,
     SnapshotSummary,
     TriageResponse,
@@ -153,7 +159,8 @@ async def get_balance_sheet(
     plan_only: bool = Query(default=False),
 ) -> BalanceSheetResponse:
     rt = get_runtime()
-    return _compute_balance(rt, hide_legacy=hide_legacy, plan_only=plan_only).response
+    resp = _compute_balance(rt, hide_legacy=hide_legacy, plan_only=plan_only).response
+    return enrich_balance_with_history(resp, rt.db)
 
 
 @router.get("/balance/{item_class}/locations", response_model=ItemLocationsResponse)
@@ -199,6 +206,20 @@ async def get_history_trends_endpoint(
 ) -> HistoryTrendsResponse:
     rt = get_runtime()
     return get_history_trends(rt.db, limit=limit)
+
+
+@router.get("/history/recent-fixes", response_model=RecentFixesResponse)
+async def get_recent_fixes_endpoint(
+    window_snapshots: int = Query(default=12, ge=1, le=100),
+    limit: int = Query(default=25, ge=1, le=100),
+) -> RecentFixesResponse:
+    rt = get_runtime()
+    return compute_recent_fixes(
+        rt.db,
+        window_snapshots=window_snapshots,
+        limit=limit,
+        current_snapshot_id=rt.active_snapshot_id,
+    )
 
 
 @router.get("/history/diff", response_model=HistoryDiffResponse)

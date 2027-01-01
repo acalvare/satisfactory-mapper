@@ -5,15 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import AsyncGenerator
+from typing import Any, AsyncGenerator, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.analysis.diff import _dict_to_snapshot_summary
 from app.analysis.factories import compute_plan_scope
+from app.analysis.fluid_diagnostics import (
+    _generator_fuel_rate_per_min,
+    analyze_fluid_and_power_diagnostics,
+)
 from app.analysis.resources import (
     DEFAULT_RESOURCE_LOOKUP_PATH,
     load_resource_node_lookup,
@@ -46,6 +51,7 @@ from app.schemas import (
     Bounds2D,
     CatalogUploadResponse,
     EventPayload,
+    FactoryHoverBottleneckItem,
     HealthResponse,
     ItemIconsFetchResponse,
     ItemIconsStatusResponse,
@@ -245,6 +251,252 @@ def _resolve_factory_map_icon_fields(
         "secondary_output_color": secondary_color,
         "is_power_plant": is_power_plant,
     }
+
+
+_GENERATOR_SUPPLEMENTAL_RATE_M3_MIN: dict[str, float] = {
+    "Build_GeneratorCoal_C": 45.0,
+    "Build_GeneratorNuclear_C": 240.0,
+}
+
+
+def _compute_factory_hover_bottlenecks(
+    factory_id: str,
+    detail: Any | None,
+    buildings_by_id: dict[str, Any],
+    unpowered_ids: set[str],
+    sloshing_pairs: set[tuple[str, str]],
+    catalog: Any,
+) -> tuple[list[FactoryHoverBottleneckItem], list[FactoryHoverBottleneckItem], int, int]:
+    """Compute hover bottleneck diagnostics (missing inputs, blocked outputs, unpowered, paused)."""
+    if detail is None:
+        return [], [], 0, 0
+
+    machines = getattr(detail, "machines", None) or []
+    if not machines:
+        return [], [], 0, 0
+
+    items_map = getattr(catalog, "items", {}) or {}
+    recipes_map = getattr(catalog, "recipes", {}) or {}
+    buildings_map = getattr(catalog, "buildings", {}) or {}
+
+    unpowered_machines = 0
+    paused_machines = 0
+
+    total_ing_machines: dict[str, int] = defaultdict(int)
+    total_prod_machines: dict[str, int] = defaultdict(int)
+    missing_counts: dict[str, int] = defaultdict(int)
+    missing_demand: dict[str, float] = defaultdict(float)
+    blocked_counts: dict[str, int] = defaultdict(int)
+    blocked_demand: dict[str, float] = defaultdict(float)
+
+    def _is_fluid_item(item_class: str, unit_hint: str | None = None) -> bool:
+        meta = items_map.get(item_class) or {}
+        if meta.get("is_fluid") or meta.get("form") in ("RF_LIQUID", "RF_GAS"):
+            return True
+        return unit_hint == "m3"
+
+    for m in machines:
+        actor_id = str(getattr(m, "actor_id", ""))
+        b = buildings_by_id.get(actor_id)
+        is_paused = (
+            bool(getattr(b, "is_production_paused", False))
+            if b is not None
+            else bool(getattr(m, "is_paused", False))
+        )
+        health_status = str(getattr(m, "health_status", ""))
+        is_unpowered = (actor_id in unpowered_ids) or (health_status == "unpowered")
+
+        if is_paused:
+            paused_machines += 1
+            continue
+        if is_unpowered:
+            unpowered_machines += 1
+            continue
+
+        if b is None:
+            continue
+        category = str(getattr(b, "category", ""))
+        if category not in ("production", "generator"):
+            continue
+
+        clock_ratio = max(0.0, float(getattr(b, "current_potential", 1.0) or 1.0))
+        eff_pct = float(getattr(m, "efficiency_5m", 0.0) or 0.0)
+        is_producing = bool(getattr(b, "is_producing", False))
+
+        # Collect expected ingredients and products for this machine
+        ing_specs: list[tuple[str, float, float, bool]] = []
+        prod_specs: list[tuple[str, float, bool]] = []
+
+        rc = short_class_name(
+            str(getattr(b, "recipe_class", None) or getattr(m, "recipe_class", None) or "")
+        )
+        rec = recipes_map.get(rc) if rc else None
+
+        if rec is not None:
+            for ing in rec.get("ingredients") or []:
+                ic = short_class_name(str(ing.get("item_class", "")))
+                if not ic:
+                    continue
+                is_fl = _is_fluid_item(ic, ing.get("unit"))
+                ing_per_cycle = float(ing.get("amount", 0.0) or 0.0)
+                per_min = float(ing.get("per_min", 0.0) or 0.0) * clock_ratio
+                ing_specs.append((ic, ing_per_cycle, per_min, is_fl))
+            for prod in rec.get("products") or []:
+                ic = short_class_name(str(prod.get("item_class", "")))
+                if not ic:
+                    continue
+                is_fl = _is_fluid_item(ic, prod.get("unit"))
+                per_min = float(prod.get("per_min", 0.0) or 0.0) * clock_ratio
+                prod_specs.append((ic, per_min, is_fl))
+        elif category == "generator":
+            short_cls = str(getattr(b, "short_class", ""))
+            if "GeoThermal" in short_cls:
+                continue
+            bldg_meta = buildings_map.get(short_cls) or {}
+            fuels_list = bldg_meta.get("fuels") or []
+            fuel_cls = short_class_name(str(getattr(b, "current_fuel_class", None) or ""))
+            if not fuel_cls:
+                valid_fuels = {
+                    short_class_name(str(f.get("fuel_class", "")))
+                    for f in fuels_list
+                    if f.get("fuel_class")
+                }
+                for inv in getattr(b, "input_inventory", None) or []:
+                    cand = short_class_name(str(getattr(inv, "item_short_class", "")))
+                    if cand in valid_fuels:
+                        fuel_cls = cand
+                        break
+            if not fuel_cls:
+                continue
+            fuel_is_fl = _is_fluid_item(fuel_cls)
+            fuel_per_min = _generator_fuel_rate_per_min(b, catalog, fuel_cls)
+            ing_specs.append((fuel_cls, 1.0, fuel_per_min, fuel_is_fl))
+
+            supp_cls = ""
+            for f_entry in fuels_list:
+                if short_class_name(str(f_entry.get("fuel_class", ""))) == fuel_cls:
+                    supp_cls = short_class_name(str(f_entry.get("supplemental_class", "")))
+                    break
+            if supp_cls:
+                supp_is_fl = _is_fluid_item(supp_cls)
+                supp_rate = (
+                    _GENERATOR_SUPPLEMENTAL_RATE_M3_MIN.get(short_cls, 45.0) * clock_ratio
+                )
+                ing_specs.append((supp_cls, 1.0, supp_rate, supp_is_fl))
+        else:
+            continue
+
+        if not ing_specs and not prod_specs:
+            continue
+
+        seen_ing: set[str] = set()
+        for ic, _pc, _pm, _fl in ing_specs:
+            if ic not in seen_ing:
+                total_ing_machines[ic] += 1
+                seen_ing.add(ic)
+        seen_prod: set[str] = set()
+        for ic, _pm, _fl in prod_specs:
+            if ic not in seen_prod:
+                total_prod_machines[ic] += 1
+                seen_prod.add(ic)
+
+        # Healthy active machines do not contribute to bottlenecks
+        if eff_pct >= 95.0 and is_producing:
+            continue
+
+        in_buf: dict[str, float] = defaultdict(float)
+        for inv in getattr(b, "input_inventory", None) or []:
+            inv_ic = short_class_name(str(getattr(inv, "item_short_class", "")))
+            if inv_ic:
+                in_buf[inv_ic] += float(getattr(inv, "quantity", 0.0) or 0.0)
+
+        starved_ings: list[tuple[str, float]] = []
+        for ic, ing_per_cycle, per_min, is_fl in ing_specs:
+            buf_qty = in_buf.get(ic, 0.0)
+            threshold = 15.0 if is_fl else max(1.0, ing_per_cycle)
+            if buf_qty + 1e-6 < threshold:
+                starved_ings.append((ic, per_min))
+
+        if starved_ings:
+            for ic, per_min in starved_ings:
+                missing_counts[ic] += 1
+                missing_demand[ic] += per_min
+        elif prod_specs:
+            out_buf: dict[str, float] = defaultdict(float)
+            for inv in getattr(b, "output_inventory", None) or []:
+                inv_ic = short_class_name(str(getattr(inv, "item_short_class", "")))
+                if inv_ic:
+                    out_buf[inv_ic] += float(getattr(inv, "quantity", 0.0) or 0.0)
+
+            for ic, per_min, is_fl in prod_specs:
+                buf_qty = out_buf.get(ic, 0.0)
+                if is_fl:
+                    is_full = buf_qty >= 45.0
+                else:
+                    meta = items_map.get(ic) or {}
+                    stack_size = max(1, int(meta.get("stack_size") or 100))
+                    is_full = buf_qty >= 0.9 * stack_size
+                if is_full:
+                    blocked_counts[ic] += 1
+                    blocked_demand[ic] += per_min
+
+    def _build_item(
+        item_class: str,
+        affected: int,
+        total: int,
+        demand: float,
+        *,
+        is_blocked_output: bool,
+    ) -> FactoryHoverBottleneckItem:
+        meta = items_map.get(item_class) or {}
+        is_fl = _is_fluid_item(item_class)
+        unit: Literal["items/min", "m3/min"] = "m3/min" if is_fl else "items/min"
+        if is_blocked_output:
+            reason = "output full"
+        elif is_fl and (factory_id, item_class) in sloshing_pairs:
+            reason = "pipe sloshing"
+        else:
+            reason = "empty input"
+        return FactoryHoverBottleneckItem(
+            item_class=item_class,
+            item_name=str(meta.get("display_name") or item_class),
+            color=str(meta.get("color") or "#94a3b8"),
+            affected_machines=affected,
+            total_recipe_machines=max(affected, total),
+            demand_per_min=round(demand, 1),
+            unit=unit,
+            reason=reason,
+        )
+
+    missing_items = [
+        _build_item(
+            ic,
+            cnt,
+            total_ing_machines.get(ic, cnt),
+            missing_demand.get(ic, 0.0),
+            is_blocked_output=False,
+        )
+        for ic, cnt in sorted(
+            missing_counts.items(),
+            key=lambda kv: (-kv[1], -missing_demand.get(kv[0], 0.0), kv[0]),
+        )[:4]
+    ]
+
+    blocked_items = [
+        _build_item(
+            ic,
+            cnt,
+            total_prod_machines.get(ic, cnt),
+            blocked_demand.get(ic, 0.0),
+            is_blocked_output=True,
+        )
+        for ic, cnt in sorted(
+            blocked_counts.items(),
+            key=lambda kv: (-kv[1], -blocked_demand.get(kv[0], 0.0), kv[0]),
+        )[:3]
+    ]
+
+    return missing_items, blocked_items, unpowered_machines, paused_machines
 
 
 @router.get("/health", response_model=HealthResponse)
@@ -581,6 +833,27 @@ async def get_world_map(
             f.factory_id: f for f in (getattr(factories_res, "factories", []) or [])
         }
         polygons_by_id = getattr(factories_res, "factory_polygons_m", {}) or {}
+        extracted_cache = getattr(all_factories_res, "extracted", None) or getattr(
+            factories_res, "extracted", None
+        )
+        buildings_by_id = getattr(extracted_cache, "buildings_by_id", None) or {}
+        unpowered_ids: set[str] = set(
+            getattr(all_factories_res, "unpowered_machine_ids", None) or set()
+        )
+        if power_res is not None:
+            unpowered_ids.update(getattr(power_res, "unpowered_actor_ids", None) or set())
+
+        fluid_diag_res = analyze_fluid_and_power_diagnostics(
+            all_factories_res,
+            power_res,
+            catalog=rt.catalog,
+        )
+        sloshing_pairs: set[tuple[str, str]] = {
+            (str(d.factory_id), short_class_name(str(d.fluid_item_class)))
+            for d in getattr(fluid_diag_res, "fluid_diagnostics", []) or []
+            if d.code == "FLUID_MANIFOLD_SLOSHING" and d.factory_id and d.fluid_item_class
+        }
+
         for summary in getattr(factories_res, "summaries", []) or []:
             if hide_legacy and summary.is_legacy:
                 continue
@@ -618,6 +891,16 @@ async def get_world_map(
                     Vec2M(x=round(min_x, 2), y=round(max_y, 2)),
                 ]
             icon_fields = _resolve_factory_map_icon_fields(summary, detail, rt.catalog)
+            missing_inputs, blocked_outputs, unpowered_machines, paused_machines = (
+                _compute_factory_hover_bottlenecks(
+                    summary.factory_id,
+                    detail,
+                    buildings_by_id,
+                    unpowered_ids,
+                    sloshing_pairs,
+                    rt.catalog,
+                )
+            )
             map_factories.append(
                 MapFactoryFootprint(
                     factory_id=summary.factory_id,
@@ -643,6 +926,10 @@ async def get_world_map(
                     alert_count=summary.alert_count,
                     station_count=summary.station_count,
                     attached_station_ids=list(summary.attached_station_ids),
+                    missing_inputs=missing_inputs,
+                    blocked_outputs=blocked_outputs,
+                    unpowered_machines=unpowered_machines,
+                    paused_machines=paused_machines,
                 )
             )
 

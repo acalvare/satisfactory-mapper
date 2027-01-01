@@ -13,6 +13,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
+from app.analysis.diff import compute_factory_history
 from app.analysis.factories import FactoryAnalysisResult, analyze_factories, compute_plan_scope
 from app.analysis.fluid_diagnostics import (
     analyze_fluid_and_power_diagnostics,
@@ -28,6 +29,7 @@ from app.infra import auth as _auth_mod
 from app.schemas import (
     FactoryDetail,
     FactoryFlow2D,
+    FactoryHistoryResponse,
     FactoryLayout3D,
     FactoryListResponse,
     FactoryOverrideRequest,
@@ -325,6 +327,39 @@ async def patch_factory_override(
         linked_plan_id=None if body.clear_linked_plan else body.linked_plan_id,
         notes=body.notes,
         updated_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+@router.get("/{factory_id}/history", response_model=FactoryHistoryResponse)
+async def get_factory_history(
+    factory_id: str,
+    limit: int = Query(default=24, ge=1, le=100),
+) -> FactoryHistoryResponse:
+    db = _get_runtime_db()
+    rt = _get_live_runtime()
+    fallback_name: str | None = None
+    active_snap_id: int | None = None
+    if rt is not None:
+        active_snap_id = getattr(rt, "active_snapshot_id", None)
+        try:
+            analysis = _get_factory_analysis(rt, hide_legacy=False)
+            detail = analysis.get_factory(factory_id)
+            if detail is not None:
+                fallback_name = detail.name
+        except Exception:
+            fallback_name = None
+    if db is None:
+        return FactoryHistoryResponse(
+            factory_id=factory_id,
+            factory_name=fallback_name or factory_id,
+            snapshot_count=0,
+        )
+    return compute_factory_history(
+        db,
+        factory_id,
+        limit=limit,
+        fallback_factory_name=fallback_name,
+        current_snapshot_id=active_snap_id,
     )
 
 

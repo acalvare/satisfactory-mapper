@@ -2,19 +2,24 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Check,
   CheckCircle2,
+  Clock,
   Factory,
   History,
   Loader2,
   MinusCircle,
   PlusCircle,
   RefreshCw,
+  Sparkles,
   TrainFront,
   TrendingDown,
   TrendingUp,
+  Wrench,
 } from 'lucide-react';
 import {
   api,
+  getStoredApiKey,
   type HistoryDiffResponse,
   type HistoryTrendsResponse,
   type SnapshotSummary,
@@ -34,6 +39,87 @@ interface TrendSeries {
   color: string;
   values: number[];
   dashed?: boolean;
+}
+
+interface FixProofMetric {
+  label: string;
+  before_value: string;
+  after_value: string;
+  delta_text: string;
+  unit?: string;
+  improved: boolean;
+}
+
+interface ResolvedFixProof {
+  fingerprint: string;
+  code: string;
+  category: string;
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  related_factory_id?: string | null;
+  factory_name?: string | null;
+  last_seen_snapshot_id: number;
+  resolved_at_snapshot_id: number;
+  last_seen_timestamp: string;
+  resolved_at_timestamp: string;
+  play_duration_delta_sec: number;
+  metrics: FixProofMetric[];
+}
+
+interface TopologyEditEvent {
+  factory_id: string;
+  factory_name: string;
+  before_snapshot_id: number;
+  after_snapshot_id: number;
+  detected_at_timestamp: string;
+  play_duration_delta_sec: number;
+  change_summary: string;
+  machine_delta: number;
+  pipe_delta: number;
+  generator_delta: number;
+  circuits_changed: boolean;
+  impact_metrics: FixProofMetric[];
+}
+
+interface RecentFixesResponse {
+  current_snapshot_id: number | null;
+  compared_snapshots: number;
+  resolved_fixes: ResolvedFixProof[];
+  recent_edits: TopologyEditEvent[];
+}
+
+function formatElapsedPlaytime(deltaSec: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(deltaSec) ? deltaSec : 0));
+  if (safe < 60) return '<1m ago';
+  const totalMins = Math.round(safe / 60);
+  if (totalMins < 60) return `~${totalMins}m ago`;
+  const hrs = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  return mins > 0 ? `~${hrs}h ${mins}m ago` : `~${hrs}h ago`;
+}
+
+async function fetchRecentFixes(signal?: AbortSignal): Promise<RecentFixesResponse | null> {
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    const apiKey = getStoredApiKey().trim();
+    if (apiKey) headers['X-API-Key'] = apiKey;
+    const res = await fetch('/api/history/recent-fixes?window_snapshots=12&limit=25', {
+      headers,
+      signal,
+    });
+    if (!res.ok) return null;
+    const payload = (await res.json()) as Partial<RecentFixesResponse>;
+    return {
+      current_snapshot_id:
+        typeof payload.current_snapshot_id === 'number' ? payload.current_snapshot_id : null,
+      compared_snapshots:
+        typeof payload.compared_snapshots === 'number' ? payload.compared_snapshots : 0,
+      resolved_fixes: Array.isArray(payload.resolved_fixes) ? payload.resolved_fixes : [],
+      recent_edits: Array.isArray(payload.recent_edits) ? payload.recent_edits : [],
+    };
+  } catch {
+    return null;
+  }
 }
 
 function SvgTrendChart({
@@ -213,6 +299,7 @@ export function HistoryDiffView() {
   const setActiveView = useAppStore((s) => s.setActiveView);
 
   const [trends, setTrends] = useState<HistoryTrendsResponse | null>(null);
+  const [recentFixes, setRecentFixes] = useState<RecentFixesResponse | null>(null);
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]);
   const [diff, setDiff] = useState<HistoryDiffResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -228,11 +315,15 @@ export function HistoryDiffView() {
       setLoading(true);
       setError(null);
       try {
-        const [trendsRes, snapRes] = await Promise.all([
+        const [trendsRes, snapRes, recentFixesRes] = await Promise.all([
           api.getHistoryTrends(signal),
           api.listSnapshots(signal),
+          fetchRecentFixes(signal),
         ]);
         setTrends(trendsRes);
+        if (recentFixesRes) {
+          setRecentFixes(recentFixesRes);
+        }
         const list = snapRes.snapshots ?? [];
         setSnapshots(list);
 
@@ -353,6 +444,212 @@ export function HistoryDiffView() {
           </div>
         ) : (
           <div className="mx-auto max-w-7xl space-y-5">
+            {/* Automatic Fix Verification & Build Edits Summary Card */}
+            {recentFixes && (
+              <section className="rounded-md border border-emerald-500/30 bg-[#091315] p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-4 w-4 text-emerald-400" />
+                    <div>
+                      <h2 className="font-mono text-xs font-semibold uppercase tracking-wider text-emerald-200">
+                        Automatic Fix Verification &amp; Build Edits
+                      </h2>
+                      <p className="font-mono text-[10px] text-slate-400">
+                        Hands-free before-and-after verification across recent autosaves
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                    <span className="cad-num rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-emerald-200">
+                      {recentFixes.resolved_fixes.length} verified{' '}
+                      {recentFixes.resolved_fixes.length === 1 ? 'fix' : 'fixes'}
+                    </span>
+                    <span className="cad-num rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-amber-200">
+                      {recentFixes.recent_edits.length} build{' '}
+                      {recentFixes.recent_edits.length === 1 ? 'edit' : 'edits'}
+                    </span>
+                    <span className="cad-num rounded border border-[#243349] bg-[#0b1019] px-2 py-0.5 text-slate-400">
+                      {recentFixes.compared_snapshots}{' '}
+                      {recentFixes.compared_snapshots === 1 ? 'save' : 'saves'}
+                    </span>
+                  </div>
+                </div>
+
+                {recentFixes.compared_snapshots <= 1 &&
+                recentFixes.resolved_fixes.length === 0 &&
+                recentFixes.recent_edits.length === 0 ? (
+                  <div className="mt-3 rounded border border-dashed border-[#1e2a3d] bg-[#0a1019] px-3 py-2.5 font-mono text-[11px] text-slate-400">
+                    Auto fix tracking active: verified fixes and build edits will appear automatically after the next autosave.
+                  </div>
+                ) : recentFixes.resolved_fixes.length === 0 &&
+                  recentFixes.recent_edits.length === 0 ? (
+                  <div className="mt-3 rounded border border-dashed border-[#1e2a3d] bg-[#0a1019] px-3 py-2.5 font-mono text-[11px] text-slate-500">
+                    No resolved alerts or topology edits detected across the last{' '}
+                    {recentFixes.compared_snapshots} snapshots.
+                  </div>
+                ) : (
+                  <div className="mt-3 grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    {/* Automatically Verified Fixes */}
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Verified Resolved Fixes ({recentFixes.resolved_fixes.length})
+                      </div>
+                      {recentFixes.resolved_fixes.length === 0 ? (
+                        <div className="rounded border border-dashed border-[#1e2a3d] bg-[#0a1019] p-3 font-mono text-[11px] text-slate-500">
+                          No resolved alerts in this window yet.
+                        </div>
+                      ) : (
+                        <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                          {recentFixes.resolved_fixes.map((fix) => (
+                            <div
+                              key={`${fix.fingerprint}-${fix.resolved_at_snapshot_id}`}
+                              className="rounded border border-emerald-500/25 bg-[#0a1019] p-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="inline-flex items-center gap-1 rounded border border-emerald-500/50 bg-emerald-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-emerald-100">
+                                    <Check className="h-2.5 w-2.5" />
+                                    FIXED
+                                  </span>
+                                  <SeverityBadge severity={fix.severity} />
+                                  <span className="font-mono text-[10px] text-slate-400">
+                                    {fix.code}
+                                  </span>
+                                </div>
+                                <span
+                                  title={`Snapshot #${fix.last_seen_snapshot_id} -> #${fix.resolved_at_snapshot_id}`}
+                                  className="cad-num inline-flex items-center gap-1 font-mono text-[10px] text-slate-400"
+                                >
+                                  <Clock className="h-2.5 w-2.5 text-emerald-400/80" />
+                                  {formatElapsedPlaytime(fix.play_duration_delta_sec)}
+                                </span>
+                              </div>
+
+                              <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-slate-100">
+                                  {fix.title}
+                                </span>
+                                {fix.related_factory_id && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedFactoryId(fix.related_factory_id!);
+                                      setActiveView('map');
+                                    }}
+                                    className="font-mono text-[10px] text-sky-300 hover:underline"
+                                  >
+                                    {fix.factory_name || fix.related_factory_id}
+                                  </button>
+                                )}
+                              </div>
+
+                              {(fix.metrics ?? []).length > 0 && (
+                                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                  {fix.metrics.map((m, idx) => (
+                                    <span
+                                      key={`h-fix-${fix.fingerprint}-${idx}`}
+                                      className={`cad-num inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                                        m.improved
+                                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                                          : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                                      }`}
+                                    >
+                                      <span className="text-slate-300">{m.label}:</span>
+                                      <span>
+                                        {m.before_value} -&gt; {m.after_value}
+                                      </span>
+                                      {m.delta_text && (
+                                        <span className="font-semibold">({m.delta_text})</span>
+                                      )}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Detected Topology / Build Edits */}
+                    <div className="space-y-2">
+                      <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                        <Wrench className="h-3.5 w-3.5" />
+                        Detected Build Edits ({recentFixes.recent_edits.length})
+                      </div>
+                      {recentFixes.recent_edits.length === 0 ? (
+                        <div className="rounded border border-dashed border-[#1e2a3d] bg-[#0a1019] p-3 font-mono text-[11px] text-slate-500">
+                          No factory build or pipe topology edits detected in this window.
+                        </div>
+                      ) : (
+                        <div className="max-h-72 space-y-2 overflow-y-auto pr-1">
+                          {recentFixes.recent_edits.map((edit) => (
+                            <div
+                              key={`${edit.factory_id}-${edit.before_snapshot_id}-${edit.after_snapshot_id}`}
+                              className="rounded border border-amber-500/25 bg-[#0a1019] p-2.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200">
+                                    BUILD EDIT
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedFactoryId(edit.factory_id);
+                                      setActiveView('map');
+                                    }}
+                                    className="text-xs font-semibold text-sky-300 hover:underline"
+                                  >
+                                    {edit.factory_name}
+                                  </button>
+                                </div>
+                                <span
+                                  title={`Snapshot #${edit.before_snapshot_id} -> #${edit.after_snapshot_id}`}
+                                  className="cad-num inline-flex items-center gap-1 font-mono text-[10px] text-slate-400"
+                                >
+                                  <Clock className="h-2.5 w-2.5 text-amber-400/80" />
+                                  {formatElapsedPlaytime(edit.play_duration_delta_sec)}
+                                </span>
+                              </div>
+
+                              <div className="mt-1 font-mono text-[11px] text-slate-300">
+                                {edit.change_summary}
+                              </div>
+
+                              {(edit.impact_metrics ?? []).length > 0 && (
+                                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                                  {edit.impact_metrics.map((m, idx) => (
+                                    <span
+                                      key={`h-edit-${edit.factory_id}-${edit.after_snapshot_id}-${idx}`}
+                                      className={`cad-num inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] ${
+                                        m.improved
+                                          ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                                          : 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                                      }`}
+                                    >
+                                      <span className="text-slate-300">{m.label}:</span>
+                                      <span>
+                                        {m.before_value} -&gt; {m.after_value}
+                                      </span>
+                                      {m.delta_text && (
+                                        <span className="font-semibold">({m.delta_text})</span>
+                                      )}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
+
             {/* Trend Charts Grid */}
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
               <SvgTrendChart

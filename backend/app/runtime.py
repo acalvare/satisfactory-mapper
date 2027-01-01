@@ -10,10 +10,13 @@ and in full integrated deployments.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import logging
+import re
 import shutil
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -85,6 +88,188 @@ def _try_import_attr(module_path: str, attr_name: str) -> Any | None:
         return getattr(mod, attr_name, None)
     except Exception:
         return None
+
+
+_OVERLAY_NET_ID_RE = re.compile(r"net-(\d+)")
+
+
+def build_snapshot_alert_rows(
+    alerts_res: AlertListResponse,
+    *,
+    factories_res: Any | None = None,
+    power_res: PowerAnalysisResult | None = None,
+) -> list[dict[str, Any]]:
+    """Serialize current AlertListResponse rows with compact diagnostic metrics for SQLite."""
+    fac_by_id: dict[str, Any] = {}
+    if factories_res is not None:
+        fac_iter = (
+            getattr(factories_res, "all_factories", None)
+            or getattr(factories_res, "summaries", None)
+            or getattr(factories_res, "factories", None)
+            or []
+        )
+        for f in fac_iter:
+            fac_by_id[str(f.factory_id)] = f
+
+    rows: list[dict[str, Any]] = []
+    for alert in alerts_res.alerts:
+        metrics: dict[str, Any] = {}
+        if alert.is_legacy:
+            metrics["is_legacy"] = True
+
+        # Fluid diagnostics (sloshing / Mk.1 bottleneck / headlift)
+        if alert.manifold_heat_strip:
+            effs = [float(h.efficiency_pct) for h in alert.manifold_heat_strip]
+            metrics["min_hop_eff"] = round(min(effs), 1)
+            metrics["max_hop_eff"] = round(max(effs), 1)
+            metrics["tail_hop_eff"] = round(effs[-1], 1)
+            metrics["hop_count"] = len(effs)
+        if alert.fix_overlay_id:
+            m_net = _OVERLAY_NET_ID_RE.search(alert.fix_overlay_id)
+            if m_net:
+                metrics["pipe_network_id"] = int(m_net.group(1))
+
+        # Isolated dead-circuit fuel-burning generators
+        if alert.fuel_budget_summary is not None:
+            fb = alert.fuel_budget_summary
+            metrics["wasted_fuel_per_min"] = round(float(fb.wasted_fuel_per_min), 2)
+            metrics["wasted_capacity_mw"] = round(float(fb.wasted_capacity_mw), 2)
+            metrics["isolated_burning_gens"] = int(fb.isolated_burning_gens)
+            metrics["isolated_gens"] = int(fb.isolated_gens)
+            metrics["starved_main_grid_gens"] = int(fb.starved_main_grid_gens)
+            metrics["dismantle_count"] = int(fb.dismantle_count)
+            metrics["wire_count"] = int(fb.wire_count)
+
+        # Factory context metrics
+        rel_fid = alert.related_factory_id
+        if rel_fid and rel_fid in fac_by_id:
+            fac = fac_by_id[rel_fid]
+            metrics["avg_efficiency"] = round(float(getattr(fac, "avg_efficiency", 0.0)), 2)
+            metrics["power_mw"] = round(float(getattr(fac, "power_mw", 0.0)), 2)
+            outputs = getattr(fac, "outputs", None) or []
+            if outputs:
+                top_out = outputs[0]
+                metrics["top_output_item"] = str(getattr(top_out, "display_name", ""))
+                metrics["top_output_live"] = round(float(getattr(top_out, "rate_per_min", 0.0)), 2)
+
+        # Power context metrics
+        if alert.category == "power" and power_res is not None:
+            resp = getattr(power_res, "response", None)
+            if resp is not None:
+                metrics["total_capacity_mw"] = round(float(resp.total_capacity_mw), 2)
+                metrics["total_consumption_mw"] = round(float(resp.total_consumption_mw), 2)
+            if alert.related_circuit_id is not None:
+                metrics["circuit_id"] = int(alert.related_circuit_id)
+
+        rows.append(
+            {
+                "fingerprint": alert.fingerprint,
+                "code": alert.code,
+                "category": alert.category,
+                "severity": alert.severity,
+                "title": alert.title,
+                "entity_type": alert.entity_type or "",
+                "entity_id": alert.entity_id or "",
+                "related_factory_id": alert.related_factory_id,
+                "metrics": metrics,
+            }
+        )
+    return rows
+
+
+def build_snapshot_topology_rows(
+    factories_res: Any | None,
+    power_res: PowerAnalysisResult | None = None,
+) -> list[dict[str, Any]]:
+    """Compute deterministic per-factory topology hashes and structural counts for SQLite."""
+    if factories_res is None:
+        return []
+
+    fac_iter = (
+        getattr(factories_res, "all_factories", None)
+        or getattr(factories_res, "factories", None)
+        or getattr(factories_res, "summaries", None)
+        or []
+    )
+    factory_members: dict[str, set[str]] = (
+        getattr(factories_res, "factory_members", None) or {}
+    )
+    extracted = getattr(factories_res, "extracted", None)
+    pipes_by_id = getattr(extracted, "pipes_by_id", None) or {}
+    buildings_by_id = getattr(extracted, "buildings_by_id", None) or {}
+    actor_to_circuit: dict[str, int] = (
+        getattr(power_res, "actor_to_circuit", None) or {}
+        if power_res is not None
+        else {}
+    )
+
+    rows: list[dict[str, Any]] = []
+    for fac in fac_iter:
+        fkey = str(fac.factory_id)
+        members = factory_members.get(fkey, set())
+        machine_count = int(getattr(fac, "machine_count", 0))
+
+        pipe_count = sum(1 for m in members if m in pipes_by_id)
+        generator_count = sum(
+            1
+            for m in members
+            if m in buildings_by_id and buildings_by_id[m].category == "generator"
+        )
+
+        # Fallback generator count from FactoryDetail.machines when extracted cache absent
+        machines_list = getattr(fac, "machines", None) or []
+        if generator_count == 0 and not buildings_by_id and machines_list:
+            generator_count = sum(
+                1
+                for m in machines_list
+                if "Generator" in str(getattr(m, "building_class", ""))
+            )
+
+        recipe_counts: Counter[str] = Counter()
+        for m in machines_list:
+            rkey = str(getattr(m, "recipe_class", None) or getattr(m, "building_class", ""))
+            recipe_counts[rkey] += 1
+        if not recipe_counts and members and buildings_by_id:
+            for mid in members:
+                b = buildings_by_id.get(mid)
+                if b is not None and b.category in ("production", "generator", "extractor"):
+                    rkey = str(b.recipe_class or b.short_class)
+                    recipe_counts[rkey] += 1
+
+        circuit_set: set[int] = set()
+        for mid in members:
+            cid = actor_to_circuit.get(mid)
+            if cid is not None:
+                circuit_set.add(int(cid))
+        for m in machines_list:
+            aid = getattr(m, "actor_id", None)
+            if aid and aid in actor_to_circuit:
+                circuit_set.add(int(actor_to_circuit[aid]))
+        circuit_ids = sorted(circuit_set)
+
+        hash_payload = {
+            "machine_count": machine_count,
+            "recipes": sorted(recipe_counts.items()),
+            "pipe_count": pipe_count,
+            "generator_count": generator_count,
+            "circuits": circuit_ids,
+        }
+        topo_hash = hashlib.sha256(
+            json.dumps(hash_payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).hexdigest()[:16]
+
+        rows.append(
+            {
+                "factory_key": fkey,
+                "factory_name": str(getattr(fac, "name", fkey)),
+                "topology_hash": topo_hash,
+                "machine_count": machine_count,
+                "pipe_count": pipe_count,
+                "generator_count": generator_count,
+                "circuit_ids": circuit_ids,
+            }
+        )
+    return rows
 
 
 class AppRuntime:
@@ -237,6 +422,10 @@ class AppRuntime:
             latest = self.db.get_latest_snapshot()
             if latest is not None:
                 self.select_snapshot(int(latest["id"]))
+
+        # Backfill migration 4 alert/topology history for active snapshot on upgrade
+        if self.world is not None and self.active_snapshot_id is not None:
+            self._backfill_snapshot_history_if_needed(self.active_snapshot_id)
 
     async def shutdown(self) -> None:
         """Stop watcher and background forwarder tasks cleanly."""
@@ -495,6 +684,15 @@ class AppRuntime:
                 ],
             )
 
+        # Persist snapshot alerts and factory topology for automatic fix verification
+        alerts_all_res = self.get_alerts(hide_legacy=False, include_muted=True)
+        self._persist_snapshot_history(
+            snap_id,
+            factories_res=factories_res,
+            power_res=power_res,
+            alerts_all_res=alerts_all_res,
+        )
+
         self.db.update_snapshot_totals(
             snap_id,
             total_power_capacity_mw=power_res.response.total_capacity_mw,
@@ -518,6 +716,50 @@ class AppRuntime:
         )
         return snap_id
 
+    def _persist_snapshot_history(
+        self,
+        snapshot_id: int,
+        *,
+        factories_res: Any | None,
+        power_res: PowerAnalysisResult | None,
+        alerts_all_res: AlertListResponse,
+    ) -> None:
+        """Persist snapshot_alerts and snapshot_factory_topology rows for a snapshot."""
+        alert_rows = build_snapshot_alert_rows(
+            alerts_all_res,
+            factories_res=factories_res,
+            power_res=power_res,
+        )
+        self.db.save_snapshot_alerts(snapshot_id, alert_rows)
+        topo_rows = build_snapshot_topology_rows(factories_res, power_res=power_res)
+        self.db.save_snapshot_factory_topology(snapshot_id, topo_rows)
+
+    def _backfill_snapshot_history_if_needed(self, snapshot_id: int) -> bool:
+        """Populate snapshot_alerts and snapshot_factory_topology if missing (e.g. post-migration)."""
+        if self.world is None:
+            return False
+        existing_topo = self.db.get_topology_for_snapshots([snapshot_id]).get(snapshot_id, {})
+        existing_alerts = self.db.get_snapshot_alerts(snapshot_id)
+        meta = self.db.get_snapshot(snapshot_id) or {}
+        needs_topo = (not existing_topo) and (int(meta.get("factory_count", 0)) > 0 or not existing_alerts)
+        needs_alerts = (not existing_alerts) and (
+            int(meta.get("alert_count_critical", 0)) > 0
+            or int(meta.get("alert_count_warning", 0)) > 0
+            or needs_topo
+        )
+        if not needs_topo and not needs_alerts:
+            return False
+        power_res = self.get_power()
+        factories_res = self.get_factories(hide_legacy=False)
+        alerts_all_res = self.get_alerts(hide_legacy=False, include_muted=True)
+        self._persist_snapshot_history(
+            snapshot_id,
+            factories_res=factories_res,
+            power_res=power_res,
+            alerts_all_res=alerts_all_res,
+        )
+        return True
+
     def select_snapshot(self, snapshot_id: int) -> bool:
         """Activate a previously ingested snapshot by ID if its staged .sav is available."""
         meta = self.db.get_snapshot(snapshot_id)
@@ -538,6 +780,7 @@ class AppRuntime:
         self.active_snapshot_meta = meta
         self.source_save_path = sav_path
         self.invalidate_analysis_cache()
+        self._backfill_snapshot_history_if_needed(snapshot_id)
         return True
 
     # ------------------------------------------------------------------

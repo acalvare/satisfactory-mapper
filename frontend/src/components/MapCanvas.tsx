@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Compass,
   Crosshair,
   EyeOff,
@@ -65,6 +66,24 @@ interface CameraAnimation {
   durationMs: number;
 }
 
+interface FactoryHoverBottleneckItem {
+  item_class: string;
+  item_name: string;
+  color?: string | null;
+  affected_machines: number;
+  total_recipe_machines: number;
+  demand_per_min?: number | null;
+  unit?: 'items/min' | 'm3/min' | (string & {}) | null;
+  reason?: string | null;
+}
+
+type HoverFactoryFootprint = MapFactoryFootprint & {
+  missing_inputs?: FactoryHoverBottleneckItem[];
+  blocked_outputs?: FactoryHoverBottleneckItem[];
+  unpowered_machines?: number | null;
+  paused_machines?: number | null;
+};
+
 type HoveredEntity =
   | { kind: 'factory'; data: MapFactoryFootprint }
   | { kind: 'train'; data: MapActiveTrain }
@@ -72,6 +91,81 @@ type HoveredEntity =
   | { kind: 'signal'; data: MapRailSignal }
   | { kind: 'power'; data: MapPowerCircuitSummary }
   | { kind: 'resource'; data: MapResourceNode };
+
+function formatBottleneckDemand(
+  value: number | null | undefined,
+  unit: string | null | undefined,
+): string | null {
+  if (value === null || value === undefined || Number.isNaN(value) || value <= 0) {
+    return null;
+  }
+  const formatted = formatNumber(value, 1);
+  return unit === 'm3/min' ? `${formatted} m3/m` : `${formatted}/m`;
+}
+
+function clampTooltipPosition(
+  clientX: number,
+  clientY: number,
+  tooltipWidth: number,
+  tooltipHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+): { left: number; top: number } {
+  const margin = 12;
+  const offset = 16;
+  const maxLeft = Math.max(margin, viewportWidth - tooltipWidth - margin);
+  const maxTop = Math.max(margin, viewportHeight - tooltipHeight - margin);
+
+  let left = clientX + offset;
+  if (left + tooltipWidth + margin > viewportWidth) {
+    left = clientX - tooltipWidth - offset;
+  }
+  left = Math.max(margin, Math.min(left, maxLeft));
+
+  let top = clientY + offset;
+  if (top + tooltipHeight + margin > viewportHeight) {
+    top = clientY - tooltipHeight - offset;
+  }
+  top = Math.max(margin, Math.min(top, maxTop));
+
+  return { left, top };
+}
+
+function TooltipItemIcon({
+  itemClass,
+  itemName,
+  color,
+  isCached,
+}: {
+  itemClass: string;
+  itemName: string;
+  color?: string | null;
+  isCached: boolean;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [itemClass]);
+
+  if (isCached && !failed) {
+    return (
+      <img
+        src={`/api/assets/item-icons/${encodeURIComponent(itemClass)}.png`}
+        alt={itemName}
+        className="h-3.5 w-3.5 shrink-0 rounded-sm object-contain"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <span
+      className="h-2 w-2 shrink-0 rounded-full"
+      style={{ backgroundColor: color || '#94a3b8' }}
+    />
+  );
+}
 
 const MIN_ZOOM = 0.035;
 const MAX_ZOOM = 6.0;
@@ -291,6 +385,7 @@ export function MapCanvas() {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
   const cameraRef = useRef<CameraState>({ x: 0, y: 0, zoom: 0.14 });
   const animRef = useRef<CameraAnimation | null>(null);
   const focusPingRef = useRef<{ x: number; y: number; startTime: number } | null>(null);
@@ -339,6 +434,17 @@ export function MapCanvas() {
     clientX: number;
     clientY: number;
   } | null>(null);
+
+  useLayoutEffect(() => {
+    const el = tooltipRef.current;
+    if (!hovered || !el) return;
+    const { width: viewW, height: viewH } = sizeRef.current;
+    const w = el.offsetWidth || 284;
+    const h = el.offsetHeight || 200;
+    const pos = clampTooltipPosition(hovered.clientX, hovered.clientY, w, h, viewW, viewH);
+    el.style.left = `${pos.left}px`;
+    el.style.top = `${pos.top}px`;
+  }, [hovered]);
   const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number } | null>(null);
   const [hudZoom, setHudZoom] = useState(0.14);
   const [selectedTrainStationIds, setSelectedTrainStationIds] = useState<Set<string>>(
@@ -2286,79 +2392,235 @@ export function MapCanvas() {
       )}
 
       {/* Hover Telemetry Tooltip */}
-      {hovered && (
-        <div
-          className="cad-panel pointer-events-none absolute z-30 w-64 rounded-md p-2.5 text-xs shadow-2xl"
-          style={{
-            left: Math.min(hovered.clientX + 16, sizeRef.current.width - 270),
-            top: Math.min(hovered.clientY + 16, sizeRef.current.height - 190),
-          }}
-        >
-          {hovered.entity.kind === 'factory' && (
-            <div className="space-y-1.5">
-              <div className="flex items-start justify-between gap-2">
-                <span className="font-semibold text-slate-100">{hovered.entity.data.name}</span>
-                <HealthBadge status={hovered.entity.data.health_status} compact />
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {hovered.entity.data.in_plan && (
-                  <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-cyan-200">
-                    <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
-                    IN PLAN
-                  </span>
-                )}
-                {hovered.entity.data.is_legacy && <LegacyBadge />}
-                {(hovered.entity.data.inferred_flags ?? []).map((flag) => (
-                  <InferredBadge key={flag} label={flag} />
-                ))}
-              </div>
-              <div className="grid grid-cols-3 gap-1.5 border-y border-[#1e2a3d] py-1.5 font-mono text-[10px]">
-                <div>
-                  <div className="text-slate-400">Eff</div>
-                  <div className="cad-num text-slate-100">
-                    {formatNumber(hovered.entity.data.avg_efficiency, 1)}%
+      {hovered && (() => {
+        const isFactory = hovered.entity.kind === 'factory';
+        const estWidth = isFactory ? 284 : 256;
+        let estHeight = 190;
+        if (hovered.entity.kind === 'factory') {
+          const fac: HoverFactoryFootprint = hovered.entity.data;
+          const missingCount = Math.min(3, (fac.missing_inputs ?? []).length);
+          const blockedCount = Math.min(2, (fac.blocked_outputs ?? []).length);
+          const outputCount = Math.min(3, (fac.primary_outputs ?? []).length);
+          const hasPowerPill =
+            (fac.unpowered_machines ?? 0) > 0 || (fac.paused_machines ?? 0) > 0;
+          estHeight =
+            140 +
+            (outputCount > 0 ? 22 + outputCount * 18 : 0) +
+            (missingCount > 0 ? 32 + missingCount * 36 : 0) +
+            (blockedCount > 0 ? 30 + blockedCount * 22 : 0) +
+            (hasPowerPill ? 30 : 0);
+        }
+        const initialPos = clampTooltipPosition(
+          hovered.clientX,
+          hovered.clientY,
+          estWidth,
+          estHeight,
+          sizeRef.current.width,
+          sizeRef.current.height,
+        );
+        return (
+          <div
+            ref={tooltipRef}
+            className={`cad-panel pointer-events-none absolute z-30 max-h-[calc(100%-24px)] overflow-y-auto rounded-md p-2.5 text-xs shadow-2xl ${
+              isFactory ? 'w-[284px] max-w-[290px]' : 'w-64'
+            }`}
+            style={{
+              left: initialPos.left,
+              top: initialPos.top,
+            }}
+          >
+            {hovered.entity.kind === 'factory' && (() => {
+              const fac: HoverFactoryFootprint = hovered.entity.data;
+              const missingInputs = fac.missing_inputs ?? [];
+              const blockedOutputs = fac.blocked_outputs ?? [];
+              const unpoweredMachines = fac.unpowered_machines ?? 0;
+              const pausedMachines = fac.paused_machines ?? 0;
+              const hasPowerOrStandby = unpoweredMachines > 0 || pausedMachines > 0;
+
+              return (
+                <div className="space-y-1.5">
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-semibold text-slate-100">{fac.name}</span>
+                    <HealthBadge status={fac.health_status} compact />
                   </div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Machines</div>
-                  <div className="cad-num text-slate-100">
-                    {hovered.entity.data.active_machines}/{hovered.entity.data.machine_count}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-slate-400">Power</div>
-                  <div className="cad-num text-sky-300">
-                    {formatMw(hovered.entity.data.power_mw)}
-                  </div>
-                </div>
-              </div>
-              {(hovered.entity.data.primary_outputs ?? []).length > 0 && (
-                <div className="space-y-0.5">
-                  <div className="font-mono text-[10px] uppercase text-slate-400">Outputs</div>
-                  {(hovered.entity.data.primary_outputs ?? []).slice(0, 3).map((out) => (
-                    <div
-                      key={out.item_class}
-                      className="flex items-center justify-between gap-2 font-mono text-[11px]"
-                    >
-                      <span className="flex items-center gap-1.5 truncate text-slate-200">
-                        <span
-                          className="h-2 w-2 shrink-0 rounded-full"
-                          style={{ backgroundColor: out.color }}
-                        />
-                        <span className="truncate">{out.display_name}</span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {fac.in_plan && (
+                      <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-cyan-200">
+                        <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
+                        IN PLAN
                       </span>
-                      <span className="cad-num shrink-0 text-emerald-300">
-                        {formatRate(out.rate_per_min, out.unit)}
-                      </span>
+                    )}
+                    {fac.is_legacy && <LegacyBadge />}
+                    {(fac.inferred_flags ?? []).map((flag) => (
+                      <InferredBadge key={flag} label={flag} />
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5 border-y border-[#1e2a3d] py-1.5 font-mono text-[10px]">
+                    <div>
+                      <div className="text-slate-400">Eff</div>
+                      <div className="cad-num text-slate-100">
+                        {formatNumber(fac.avg_efficiency, 1)}%
+                      </div>
                     </div>
-                  ))}
+                    <div>
+                      <div className="text-slate-400">Machines</div>
+                      <div className="cad-num text-slate-100">
+                        {fac.active_machines}/{fac.machine_count}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-slate-400">Power</div>
+                      <div className="cad-num text-sky-300">
+                        {formatMw(fac.power_mw)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {missingInputs.length > 0 && (
+                    <div className="space-y-1 rounded border border-rose-500/30 bg-rose-950/20 px-2 py-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-rose-300">
+                          <AlertTriangle className="h-3 w-3 shrink-0 text-rose-400" />
+                          Missing Inputs
+                        </span>
+                        {missingInputs.length > 3 && (
+                          <span className="font-mono text-[9px] text-rose-300/75">
+                            +{missingInputs.length - 3} more
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        {missingInputs.slice(0, 3).map((item, idx) => {
+                          const demandLabel = formatBottleneckDemand(
+                            item.demand_per_min,
+                            item.unit,
+                          );
+                          const isSloshing = Boolean(item.reason && /slosh/i.test(item.reason));
+                          const iconCached =
+                            cachedIconClasses.has(item.item_class) ||
+                            Boolean(itemIconCacheRef.current.get(item.item_class)?.ready);
+                          return (
+                            <div key={`missing-${item.item_class}-${idx}`} className="space-y-0.5">
+                              <div className="flex items-center justify-between gap-1.5 font-mono text-[11px]">
+                                <span className="flex min-w-0 items-center gap-1.5 text-slate-100">
+                                  <TooltipItemIcon
+                                    itemClass={item.item_class}
+                                    itemName={item.item_name}
+                                    color={item.color}
+                                    isCached={iconCached}
+                                  />
+                                  <span className="truncate">{item.item_name}</span>
+                                </span>
+                                {demandLabel && (
+                                  <span className="cad-num shrink-0 text-[10px] text-rose-200/90">
+                                    {demandLabel}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1 pl-5">
+                                <span className="rounded border border-rose-500/35 bg-rose-500/15 px-1 py-0.5 font-mono text-[9px] leading-none text-rose-200">
+                                  {item.affected_machines}/{item.total_recipe_machines} starved
+                                </span>
+                                {isSloshing && (
+                                  <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1 py-0.5 font-mono text-[9px] font-medium leading-none text-amber-300">
+                                    pipe sloshing
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {blockedOutputs.length > 0 && (
+                    <div className="space-y-1 rounded border border-amber-500/30 bg-amber-950/20 px-2 py-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+                          Backed Up Output
+                        </span>
+                        {blockedOutputs.length > 2 && (
+                          <span className="font-mono text-[9px] text-amber-300/75">
+                            +{blockedOutputs.length - 2} more
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1">
+                        {blockedOutputs.slice(0, 2).map((item, idx) => {
+                          const iconCached =
+                            cachedIconClasses.has(item.item_class) ||
+                            Boolean(itemIconCacheRef.current.get(item.item_class)?.ready);
+                          return (
+                            <div
+                              key={`blocked-${item.item_class}-${idx}`}
+                              className="flex items-center justify-between gap-1.5 font-mono text-[11px]"
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5 text-slate-100">
+                                <TooltipItemIcon
+                                  itemClass={item.item_class}
+                                  itemName={item.item_name}
+                                  color={item.color}
+                                  isCached={iconCached}
+                                />
+                                <span className="truncate">{item.item_name}</span>
+                              </span>
+                              <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9px] leading-none text-amber-200">
+                                {item.affected_machines}/{item.total_recipe_machines} full
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {hasPowerOrStandby && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {unpoweredMachines > 0 && (
+                        <span className="rounded border border-rose-500/45 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-rose-200">
+                          Unpowered: {unpoweredMachines}{' '}
+                          {unpoweredMachines === 1 ? 'machine' : 'machines'}
+                        </span>
+                      )}
+                      {pausedMachines > 0 && (
+                        <span className="rounded border border-slate-500/40 bg-slate-600/20 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                          Standby: {pausedMachines}{' '}
+                          {pausedMachines === 1 ? 'machine' : 'machines'}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {(fac.primary_outputs ?? []).length > 0 && (
+                    <div className="space-y-0.5">
+                      <div className="font-mono text-[10px] uppercase text-slate-400">Outputs</div>
+                      {(fac.primary_outputs ?? []).slice(0, 3).map((out) => (
+                        <div
+                          key={out.item_class}
+                          className="flex items-center justify-between gap-2 font-mono text-[11px]"
+                        >
+                          <span className="flex items-center gap-1.5 truncate text-slate-200">
+                            <span
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{ backgroundColor: out.color }}
+                            />
+                            <span className="truncate">{out.display_name}</span>
+                          </span>
+                          <span className="cad-num shrink-0 text-emerald-300">
+                            {formatRate(out.rate_per_min, out.unit)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="font-mono text-[10px] text-slate-400">
+                    Click to inspect factory
+                  </div>
                 </div>
-              )}
-              <div className="font-mono text-[10px] text-slate-400">
-                Click to inspect factory
-              </div>
-            </div>
-          )}
+              );
+            })()}
 
           {hovered.entity.kind === 'train' && (
             <div className="space-y-1">
@@ -2478,8 +2740,9 @@ export function MapCanvas() {
               </div>
             </div>
           )}
-        </div>
-      )}
+          </div>
+        );
+      })()}
 
       {/* Non-intrusive empty-state banner when Plan Only has no matched factories */}
       {!loading && !error && worldMap && planOnly && visibleFactories.length === 0 && (

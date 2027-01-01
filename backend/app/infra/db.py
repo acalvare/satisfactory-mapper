@@ -186,6 +186,42 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON patch_proposals (status);
         """,
     ),
+    (
+        4,
+        """
+        CREATE TABLE IF NOT EXISTS snapshot_alerts (
+            snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+            fingerprint TEXT NOT NULL,
+            code TEXT NOT NULL,
+            category TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            entity_type TEXT NOT NULL DEFAULT '',
+            entity_id TEXT NOT NULL DEFAULT '',
+            related_factory_id TEXT,
+            metrics_json TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (snapshot_id, fingerprint)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_snapshot_alerts_factory
+            ON snapshot_alerts (related_factory_id, snapshot_id);
+
+        CREATE TABLE IF NOT EXISTS snapshot_factory_topology (
+            snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+            factory_key TEXT NOT NULL,
+            factory_name TEXT NOT NULL DEFAULT '',
+            topology_hash TEXT NOT NULL,
+            machine_count INTEGER NOT NULL DEFAULT 0,
+            pipe_count INTEGER NOT NULL DEFAULT 0,
+            generator_count INTEGER NOT NULL DEFAULT 0,
+            circuit_ids_json TEXT NOT NULL DEFAULT '[]',
+            PRIMARY KEY (snapshot_id, factory_key)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_snapshot_topology_factory
+            ON snapshot_factory_topology (factory_key, snapshot_id);
+        """,
+    ),
 ]
 
 
@@ -430,6 +466,233 @@ class Database:
                 result.append(d)
             return result
 
+    def get_factory_metric_history(
+        self, factory_key: str, limit: int = 24
+    ) -> list[dict[str, Any]]:
+        """Return chronological ascending factory metrics joined with snapshot timestamps."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT m.*, s.save_timestamp, s.play_duration_sec
+                FROM snapshot_factory_metrics m
+                JOIN snapshots s ON s.id = m.snapshot_id
+                WHERE m.factory_key = ?
+                ORDER BY s.save_timestamp DESC, s.id DESC
+                LIMIT ?
+                """,
+                (factory_key, int(limit)),
+            ).fetchall()
+            result: list[dict[str, Any]] = []
+            for row in reversed(rows):
+                d = dict(row)
+                d["is_legacy"] = bool(d["is_legacy"])
+                d["inferred_flags"] = json.loads(d["inferred_flags_json"])
+                d["outputs"] = json.loads(d["outputs_json"])
+                d["inputs"] = json.loads(d["inputs_json"])
+                result.append(d)
+            return result
+
+    def get_factory_metrics_for_snapshots(
+        self, snapshot_ids: list[int]
+    ) -> dict[int, dict[str, dict[str, Any]]]:
+        """Bulk-load factory metrics keyed by snapshot_id -> factory_key."""
+        if not snapshot_ids:
+            return {}
+        clean_ids = [int(sid) for sid in snapshot_ids]
+        placeholders = ",".join("?" for _ in clean_ids)
+        result: dict[int, dict[str, dict[str, Any]]] = {sid: {} for sid in clean_ids}
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM snapshot_factory_metrics
+                WHERE snapshot_id IN ({placeholders})
+                """,
+                clean_ids,
+            ).fetchall()
+            for row in rows:
+                d = dict(row)
+                d["is_legacy"] = bool(d["is_legacy"])
+                d["inferred_flags"] = json.loads(d["inferred_flags_json"])
+                d["outputs"] = json.loads(d["outputs_json"])
+                d["inputs"] = json.loads(d["inputs_json"])
+                sid = int(d["snapshot_id"])
+                result.setdefault(sid, {})[str(d["factory_key"])] = d
+        return result
+
+    # ------------------------------------------------------------------
+    # Snapshot Alerts (Automatic Fix Verification)
+    # ------------------------------------------------------------------
+
+    def save_snapshot_alerts(self, snapshot_id: int, rows: list[dict[str, Any]]) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM snapshot_alerts WHERE snapshot_id = ?", (int(snapshot_id),)
+            )
+            conn.executemany(
+                """
+                INSERT INTO snapshot_alerts (
+                    snapshot_id, fingerprint, code, category, severity,
+                    title, entity_type, entity_id, related_factory_id, metrics_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        int(snapshot_id),
+                        str(r["fingerprint"]),
+                        str(r["code"]),
+                        str(r["category"]),
+                        str(r["severity"]),
+                        str(r["title"]),
+                        str(r.get("entity_type") or ""),
+                        str(r.get("entity_id") or ""),
+                        r.get("related_factory_id"),
+                        (
+                            r["metrics_json"]
+                            if isinstance(r.get("metrics_json"), str)
+                            else _dumps(r.get("metrics") or {})
+                        ),
+                    )
+                    for r in rows
+                ],
+            )
+
+    @staticmethod
+    def _row_to_snapshot_alert(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["snapshot_id"] = int(d["snapshot_id"])
+        try:
+            d["metrics"] = json.loads(d.get("metrics_json") or "{}")
+        except json.JSONDecodeError:
+            d["metrics"] = {}
+        return d
+
+    def get_snapshot_alerts(self, snapshot_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM snapshot_alerts
+                WHERE snapshot_id = ?
+                ORDER BY fingerprint
+                """,
+                (int(snapshot_id),),
+            ).fetchall()
+            return [self._row_to_snapshot_alert(r) for r in rows]
+
+    def get_alerts_for_snapshots(
+        self, snapshot_ids: list[int]
+    ) -> dict[int, list[dict[str, Any]]]:
+        """Bulk-load alerts for multiple snapshots in a single SQL query."""
+        if not snapshot_ids:
+            return {}
+        clean_ids = [int(sid) for sid in snapshot_ids]
+        placeholders = ",".join("?" for _ in clean_ids)
+        result: dict[int, list[dict[str, Any]]] = {sid: [] for sid in clean_ids}
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM snapshot_alerts
+                WHERE snapshot_id IN ({placeholders})
+                ORDER BY snapshot_id, fingerprint
+                """,
+                clean_ids,
+            ).fetchall()
+            for row in rows:
+                d = self._row_to_snapshot_alert(row)
+                result.setdefault(d["snapshot_id"], []).append(d)
+        return result
+
+    # ------------------------------------------------------------------
+    # Snapshot Factory Topology (Automatic Build Edit Detection)
+    # ------------------------------------------------------------------
+
+    def save_snapshot_factory_topology(
+        self, snapshot_id: int, rows: list[dict[str, Any]]
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM snapshot_factory_topology WHERE snapshot_id = ?",
+                (int(snapshot_id),),
+            )
+            conn.executemany(
+                """
+                INSERT INTO snapshot_factory_topology (
+                    snapshot_id, factory_key, factory_name, topology_hash,
+                    machine_count, pipe_count, generator_count, circuit_ids_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        int(snapshot_id),
+                        str(r["factory_key"]),
+                        str(r.get("factory_name") or ""),
+                        str(r["topology_hash"]),
+                        int(r.get("machine_count", 0)),
+                        int(r.get("pipe_count", 0)),
+                        int(r.get("generator_count", 0)),
+                        (
+                            r["circuit_ids_json"]
+                            if isinstance(r.get("circuit_ids_json"), str)
+                            else _dumps(sorted(int(c) for c in (r.get("circuit_ids") or [])))
+                        ),
+                    )
+                    for r in rows
+                ],
+            )
+
+    @staticmethod
+    def _row_to_topology(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["snapshot_id"] = int(d["snapshot_id"])
+        d["machine_count"] = int(d.get("machine_count", 0))
+        d["pipe_count"] = int(d.get("pipe_count", 0))
+        d["generator_count"] = int(d.get("generator_count", 0))
+        try:
+            d["circuit_ids"] = [int(c) for c in json.loads(d.get("circuit_ids_json") or "[]")]
+        except (json.JSONDecodeError, TypeError, ValueError):
+            d["circuit_ids"] = []
+        return d
+
+    def get_factory_topology_history(
+        self, factory_key: str, limit: int = 24
+    ) -> list[dict[str, Any]]:
+        """Return chronological ascending topology snapshots for one factory."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT t.*, s.save_timestamp, s.play_duration_sec
+                FROM snapshot_factory_topology t
+                JOIN snapshots s ON s.id = t.snapshot_id
+                WHERE t.factory_key = ?
+                ORDER BY s.save_timestamp DESC, s.id DESC
+                LIMIT ?
+                """,
+                (factory_key, int(limit)),
+            ).fetchall()
+            return [self._row_to_topology(r) for r in reversed(rows)]
+
+    def get_topology_for_snapshots(
+        self, snapshot_ids: list[int]
+    ) -> dict[int, dict[str, dict[str, Any]]]:
+        """Bulk-load factory topology keyed by snapshot_id -> factory_key."""
+        if not snapshot_ids:
+            return {}
+        clean_ids = [int(sid) for sid in snapshot_ids]
+        placeholders = ",".join("?" for _ in clean_ids)
+        result: dict[int, dict[str, dict[str, Any]]] = {sid: {} for sid in clean_ids}
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM snapshot_factory_topology
+                WHERE snapshot_id IN ({placeholders})
+                ORDER BY snapshot_id, factory_key
+                """,
+                clean_ids,
+            ).fetchall()
+            for row in rows:
+                d = self._row_to_topology(row)
+                result.setdefault(d["snapshot_id"], {})[str(d["factory_key"])] = d
+        return result
+
     # ------------------------------------------------------------------
     # Snapshot Item Metrics
     # ------------------------------------------------------------------
@@ -473,6 +736,37 @@ class Database:
                 (snapshot_id,),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def get_item_metric_history_bulk(
+        self, snapshot_ids: list[int]
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Bulk-load item metrics across snapshots in one query for balance sparklines.
+
+        Returns {item_class: [row_dicts]} ordered chronologically according to snapshot_ids.
+        """
+        if not snapshot_ids:
+            return {}
+        clean_ids = [int(sid) for sid in snapshot_ids]
+        order_map = {sid: idx for idx, sid in enumerate(clean_ids)}
+        placeholders = ",".join("?" for _ in clean_ids)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT snapshot_id, item_class, max_prod, live_prod, max_cons,
+                       live_cons, rail_capacity, sink_rate, stored_total
+                FROM snapshot_item_metrics
+                WHERE snapshot_id IN ({placeholders})
+                """,
+                clean_ids,
+            ).fetchall()
+            for row in rows:
+                d = dict(row)
+                d["snapshot_id"] = int(d["snapshot_id"])
+                grouped.setdefault(str(d["item_class"]), []).append(d)
+        for item_rows in grouped.values():
+            item_rows.sort(key=lambda r: order_map.get(int(r["snapshot_id"]), 0))
+        return grouped
 
     # ------------------------------------------------------------------
     # Snapshot Power Metrics (NO fuse_triggered; uses deficit_inferred)
