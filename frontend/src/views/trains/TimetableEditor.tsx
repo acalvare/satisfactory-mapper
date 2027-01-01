@@ -19,6 +19,7 @@ import { CSS } from '@dnd-kit/utilities';
 import {
   AlertTriangle,
   ArrowRight,
+  Bot,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -40,6 +41,7 @@ import {
   type OptimizeLoopResponse,
   type StationDetail,
   type TimetableStopDetailWithStation,
+  type TimetableStopInput,
   type TrainDetail,
   type TrainSummary,
   type Vec2M,
@@ -418,6 +420,46 @@ function stripUidsAndReindex(drafts: DraftStop[]): TimetableStopDetail[] {
     ...rest,
     stop_index: idx,
   }));
+}
+
+function normalizeProposalStops(
+  stops: TimetableStopInput[],
+  stationsById: Map<string, StationDetail>,
+): TimetableStopDetail[] {
+  return stops.map((s, idx) => {
+    const st = stationsById.get(s.station_id);
+    const rule = s.docking_rule_set ?? makeDefaultRuleSet();
+    return {
+      stop_index: idx,
+      station_id: s.station_id,
+      station_identifier_path: s.station_identifier_path || st?.identifier_path || '',
+      station_name: s.station_name || st?.name || s.station_id,
+      is_current_stop: Boolean(s.is_current_stop),
+      docking_rule_set: {
+        docking_definition: rule.docking_definition ?? 'TDD_LoadUnloadOnce',
+        dock_for_duration:
+          typeof rule.dock_for_duration === 'number' ? rule.dock_for_duration : 15.0,
+        is_duration_and_rule: Boolean(rule.is_duration_and_rule),
+        ignore_if_blocked_by_filters: Boolean(rule.ignore_if_blocked_by_filters),
+        load_filter_descriptors: [...(rule.load_filter_descriptors ?? [])],
+        unload_filter_descriptors: [...(rule.unload_filter_descriptors ?? [])],
+      },
+      distance_to_next_m: s.distance_to_next_m ?? null,
+      reachable_from_prev: s.reachable_from_prev ?? true,
+      raw_name: s.raw_name || st?.raw_name || st?.name || s.station_name || s.station_id,
+      concise_label:
+        s.concise_label || st?.concise_label || st?.name || s.station_name || s.station_id,
+      physical_direction: s.physical_direction ?? st?.physical_direction ?? 'empty',
+      direction_mismatch: Boolean(s.direction_mismatch ?? st?.direction_mismatch),
+      parent_factory_id: s.parent_factory_id ?? st?.parent_factory_id ?? null,
+      parent_factory_name: s.parent_factory_name ?? st?.parent_factory_name ?? null,
+      station_override_active: Boolean(
+        s.station_override_active ?? st?.station_override_active,
+      ),
+      bay_strip: s.bay_strip ?? st?.bay_strip,
+      visiting_trains: s.visiting_trains ?? st?.visiting_trains,
+    };
+  });
 }
 
 interface FilterChipEditorProps {
@@ -1213,6 +1255,8 @@ export function TimetableEditor({
   const optimizerMode = useAppStore((s) => s.optimizerMode);
   const setOptimizerMode = useAppStore((s) => s.setOptimizerMode);
   const setPatchReviewOpen = useAppStore((s) => s.setPatchReviewOpen);
+  const pendingDraftTimetable = useAppStore((s) => s.pendingDraftTimetable);
+  const setPendingDraftTimetable = useAppStore((s) => s.setPendingDraftTimetable);
 
   const uidCounterRef = useRef(0);
   const optimizerPanelRef = useRef<HTMLDivElement | null>(null);
@@ -1223,14 +1267,33 @@ export function TimetableEditor({
   const [dirty, setDirty] = useState(false);
   const [stagedFeedback, setStagedFeedback] = useState<string | null>(null);
   const [cloneModalOpen, setCloneModalOpen] = useState(false);
+  const [loadedProposalDraft, setLoadedProposalDraft] = useState<{
+    proposalId: number;
+    proposalTitle: string;
+  } | null>(null);
 
   // Optimizer state
   const [optimizing, setOptimizing] = useState(false);
   const [optError, setOptError] = useState<string | null>(null);
   const [optResult, setOptResult] = useState<OptimizeLoopResponse | null>(null);
 
+  const stationsById = useMemo(() => {
+    const map = new Map<string, StationDetail>();
+    for (const st of stations) {
+      map.set(st.station_id, st);
+    }
+    return map;
+  }, [stations]);
+
+  const stationsByIdRef = useRef(stationsById);
+  stationsByIdRef.current = stationsById;
+
   // Sync draft when switching trains or when a staged timetable exists for this train
   useEffect(() => {
+    const pending = useAppStore.getState().pendingDraftTimetable;
+    if (pending && pending.trainId === train.train_id) {
+      return;
+    }
     const stagedTimetable = stagedOperations.find(
       (op) => op.op === 'set_timetable' && op.train_id === train.train_id,
     );
@@ -1240,24 +1303,38 @@ export function TimetableEditor({
         : train.stops ?? [];
     setDraftStops(cloneStopsWithUid(initialStops, uidCounterRef));
     setDirty(false);
+    setLoadedProposalDraft(null);
     setStagedFeedback(null);
     setOptResult(null);
     setOptError(null);
   }, [train.train_id, train.stops]);
+
+  // Consume handoff draft from Agent Proposals ("Open in Timetable Editor")
+  useEffect(() => {
+    if (!pendingDraftTimetable || pendingDraftTimetable.trainId !== train.train_id) {
+      return;
+    }
+    const normalized = normalizeProposalStops(
+      pendingDraftTimetable.stops,
+      stationsByIdRef.current,
+    );
+    setDraftStops(cloneStopsWithUid(normalized, uidCounterRef));
+    setDirty(true);
+    setLoadedProposalDraft({
+      proposalId: pendingDraftTimetable.proposalId,
+      proposalTitle: pendingDraftTimetable.proposalTitle,
+    });
+    setStagedFeedback(null);
+    setOptResult(null);
+    setOptError(null);
+    setPendingDraftTimetable(null);
+  }, [pendingDraftTimetable, train.train_id, setPendingDraftTimetable]);
 
   useEffect(() => {
     if (focusOptimizerNonce > 0) {
       optimizerPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   }, [focusOptimizerNonce]);
-
-  const stationsById = useMemo(() => {
-    const map = new Map<string, StationDetail>();
-    for (const st of stations) {
-      map.set(st.station_id, st);
-    }
-    return map;
-  }, [stations]);
 
   // Build item class set currently carried by the train's wagons or configured in its timetable filters
   const trainCargoItemKeys = useMemo(() => {
@@ -1355,6 +1432,23 @@ export function TimetableEditor({
   const handleResetDraft = () => {
     setDraftStops(cloneStopsWithUid(train.stops ?? [], uidCounterRef));
     setDirty(false);
+    setLoadedProposalDraft(null);
+    setPendingDraftTimetable(null);
+    setStagedFeedback(null);
+  };
+
+  const handleDiscardProposalDraft = () => {
+    const stagedTimetable = stagedOperations.find(
+      (op) => op.op === 'set_timetable' && op.train_id === train.train_id,
+    );
+    const baseline =
+      stagedTimetable && stagedTimetable.op === 'set_timetable'
+        ? stagedTimetable.stops
+        : train.stops ?? [];
+    setDraftStops(cloneStopsWithUid(baseline, uidCounterRef));
+    setDirty(false);
+    setLoadedProposalDraft(null);
+    setPendingDraftTimetable(null);
     setStagedFeedback(null);
   };
 
@@ -1366,8 +1460,15 @@ export function TimetableEditor({
       train_id: train.train_id,
       stops: normalized,
     });
+    const sourceProposal = loadedProposalDraft;
     setDirty(false);
-    setStagedFeedback(`Staged timetable with ${normalized.length} stops.`);
+    setLoadedProposalDraft(null);
+    setPendingDraftTimetable(null);
+    setStagedFeedback(
+      sourceProposal
+        ? `Staged timetable from Agent Proposal #${sourceProposal.proposalId} (${normalized.length} stops).`
+        : `Staged timetable with ${normalized.length} stops.`,
+    );
   };
 
   const handleRunOptimizer = async () => {
@@ -1440,6 +1541,29 @@ export function TimetableEditor({
         </div>
       )}
 
+      {loadedProposalDraft && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 rounded border border-sky-500/45 bg-sky-500/15 px-3.5 py-2.5 text-xs text-sky-100">
+          <div className="flex items-start gap-2">
+            <Bot className="mt-0.5 h-4 w-4 shrink-0 text-sky-300" />
+            <span>
+              Loaded draft from Agent Proposal #{loadedProposalDraft.proposalId}:{' '}
+              <strong className="font-semibold text-sky-50">
+                {loadedProposalDraft.proposalTitle}
+              </strong>
+              ; tweak stops/filters below and click Stage Timetable Changes when ready.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleDiscardProposalDraft}
+            className="inline-flex shrink-0 items-center gap-1 rounded border border-sky-400/45 bg-[#0b1019]/80 px-2.5 py-1 font-mono text-[11px] text-sky-200 transition hover:border-rose-400/50 hover:text-rose-200"
+          >
+            <X className="h-3 w-3" />
+            Discard Draft
+          </button>
+        </div>
+      )}
+
       {/* Action toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1e2a3d] bg-[#0b1019] px-3 py-2.5">
         <div className="flex flex-wrap items-center gap-2">
@@ -1492,7 +1616,7 @@ export function TimetableEditor({
             className="inline-flex items-center gap-1.5 rounded border border-amber-500/50 bg-amber-500/20 px-3 py-1 font-mono text-xs font-medium text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
           >
             <Check className="h-3.5 w-3.5" />
-            Stage Timetable Patch
+            {loadedProposalDraft ? 'Stage Timetable Changes' : 'Stage Timetable Patch'}
           </button>
         </div>
       </div>

@@ -123,7 +123,15 @@ class HealthResponse(BaseModel):
 
 
 class EventPayload(BaseModel):
-    event_type: Literal["snapshot_ingested", "alert_updated", "export_verified", "watcher_error", "heartbeat"]
+    event_type: Literal[
+        "snapshot_ingested",
+        "alert_updated",
+        "export_verified",
+        "proposal_created",
+        "proposal_updated",
+        "watcher_error",
+        "heartbeat",
+    ]
     timestamp: str
     snapshot_id: int | None = None
     save_hash: str | None = None
@@ -1108,6 +1116,41 @@ class ExportAuditRecord(BaseModel):
 
 class ExportAuditListResponse(BaseModel):
     exports: list[ExportAuditRecord] = Field(default_factory=list)
+
+
+PatchProposalStatus = Literal["pending", "staged", "dismissed"]
+
+
+class PatchProposalCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1, max_length=200)
+    rationale: str = ""
+    created_by: str = "agent"
+    source_snapshot_id: int | None = None
+    operations: list[PatchOperation] = Field(..., min_length=1)
+
+
+class PatchProposalUpdateRequest(BaseModel):
+    status: PatchProposalStatus
+    resolution_note: str | None = None
+
+
+class PatchProposalRecord(BaseModel):
+    id: int
+    title: str
+    rationale: str
+    created_by: str
+    source_snapshot_id: int
+    operations: list[PatchOperation]
+    status: PatchProposalStatus
+    resolution_note: str | None = None
+    created_at: str
+    updated_at: str
+    preview: PatchPreviewResponse | None = None
+
+
+class PatchProposalListResponse(BaseModel):
+    pending_count: int
+    proposals: list[PatchProposalRecord] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

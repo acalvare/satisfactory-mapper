@@ -9,9 +9,10 @@ from __future__ import annotations
 import copy
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import TypeAdapter
 
 from app.analysis.factories import compute_plan_scope
 from app.analysis.rail_graph import RailGraph, build_rail_graph
@@ -31,8 +32,14 @@ from app.schemas import (
     OptimizeLoopResponse,
     PatchExportRequest,
     PatchExportResponse,
+    PatchOperation,
     PatchPreviewRequest,
     PatchPreviewResponse,
+    PatchProposalCreateRequest,
+    PatchProposalListResponse,
+    PatchProposalRecord,
+    PatchProposalStatus,
+    PatchProposalUpdateRequest,
     StationListResponse,
     StationOverrideRequest,
     StationOverrideResponse,
@@ -284,7 +291,6 @@ async def patch_station_override(
 @router.post(
     "/trains/{train_id}/optimize-loop",
     response_model=OptimizeLoopResponse,
-    dependencies=[Depends(require_write_auth)],
 )
 async def optimize_train_loop(
     train_id: str, body: OptimizeLoopRequest
@@ -312,7 +318,6 @@ async def optimize_train_loop(
 @router.post(
     "/patch/preview",
     response_model=PatchPreviewResponse,
-    dependencies=[Depends(require_write_auth)],
 )
 async def preview_patch(body: PatchPreviewRequest) -> PatchPreviewResponse:
     from app.parser.patcher import preview_patches
@@ -334,6 +339,329 @@ async def preview_patch(body: PatchPreviewRequest) -> PatchPreviewResponse:
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+_PATCH_OPS_ADAPTER: TypeAdapter[list[PatchOperation]] = TypeAdapter(list[PatchOperation])
+
+
+def _compute_proposal_preview(
+    rt: Any,
+    world: Any,
+    source_snapshot_id: int,
+    operations: list[PatchOperation],
+    *,
+    reject_structural_errors: bool = False,
+) -> PatchPreviewResponse:
+    """Validate and preview proposal operations, preserving docked and drift warnings.
+
+    When `reject_structural_errors=True`, raises HTTP 400 if any operation has a
+    structural or validation error (unknown train/station ID, >100 stops, forbidden
+    liquid platform flip, missing timetable, invalid filter descriptor, etc.) while
+    allowing docked-entity warnings and snapshot drift to pass through in the preview.
+    """
+    from app.parser.patcher import preview_patches
+
+    latest_id = _get_latest_snapshot_id(rt)
+    base_ts = _get_base_save_timestamp(rt, world, source_snapshot_id)
+
+    try:
+        strict_preview = preview_patches(
+            world,
+            rt.catalog,
+            PatchPreviewRequest(
+                source_snapshot_id=source_snapshot_id,
+                operations=operations,
+                allow_docked_override=False,
+            ),
+            latest_snapshot_id=latest_id,
+            base_save_timestamp=base_ts,
+        )
+    except ValueError as exc:
+        if reject_structural_errors:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        snap_id_cur, save_hash_cur = _get_snapshot_id_and_hash(rt, world)
+        return PatchPreviewResponse(
+            source_snapshot_id=source_snapshot_id,
+            source_save_hash=save_hash_cur,
+            latest_snapshot_id=latest_id if latest_id is not None else snap_id_cur,
+            snapshot_drifted=(latest_id is not None and latest_id != source_snapshot_id),
+            can_export=False,
+            blocking_errors=[str(exc)],
+        )
+
+    if not strict_preview.blocking_errors:
+        return strict_preview
+
+    # Re-run with allow_docked_override=True to separate docked warnings from structural errors
+    try:
+        override_preview = preview_patches(
+            world,
+            rt.catalog,
+            PatchPreviewRequest(
+                source_snapshot_id=source_snapshot_id,
+                operations=operations,
+                allow_docked_override=True,
+            ),
+            latest_snapshot_id=latest_id,
+            base_save_timestamp=base_ts,
+        )
+    except ValueError as exc:
+        if reject_structural_errors:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+        return strict_preview
+
+    if override_preview.blocking_errors:
+        if reject_structural_errors:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="; ".join(override_preview.blocking_errors),
+            )
+        return strict_preview
+
+    # All blocking errors were docked guards: preserve full diffs + docked warnings,
+    # and mark can_export=False so the approval UI clearly surfaces docked status.
+    return override_preview.model_copy(
+        update={
+            "can_export": False,
+            "blocking_errors": list(strict_preview.blocking_errors),
+        }
+    )
+
+
+async def _broadcast_proposal_event(
+    rt: Any,
+    world: Any | None,
+    *,
+    event_type: Literal["proposal_created", "proposal_updated"],
+    message: str,
+    data: dict[str, Any],
+) -> None:
+    broadcaster = getattr(rt, "broadcast_event", None)
+    if not callable(broadcaster):
+        return
+    try:
+        if world is not None:
+            snap_id_ev, save_hash_ev = _get_snapshot_id_and_hash(rt, world)
+        else:
+            snap_id_ev = int(getattr(rt, "active_snapshot_id", None) or 0)
+            save_hash_ev = ""
+        ev = EventPayload(
+            event_type=event_type,
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            snapshot_id=snap_id_ev or None,
+            save_hash=save_hash_ev or None,
+            message=message,
+            data=data,
+        )
+        res_b = broadcaster(ev)
+        if hasattr(res_b, "__await__"):
+            await res_b
+    except Exception:
+        pass
+
+
+def _row_to_proposal_record(
+    row: dict[str, Any],
+    *,
+    preview: PatchPreviewResponse | None = None,
+) -> PatchProposalRecord:
+    ops = _PATCH_OPS_ADAPTER.validate_python(row.get("operations", []))
+    return PatchProposalRecord(
+        id=int(row["id"]),
+        title=str(row["title"]),
+        rationale=str(row.get("rationale") or ""),
+        created_by=str(row.get("created_by") or "agent"),
+        source_snapshot_id=int(row["source_snapshot_id"]),
+        operations=ops,
+        status=row["status"],
+        resolution_note=row.get("resolution_note"),
+        created_at=str(row["created_at"]),
+        updated_at=str(row["updated_at"]),
+        preview=preview,
+    )
+
+
+@router.get("/patch/proposals", response_model=PatchProposalListResponse)
+async def list_patch_proposals(
+    status_filter: Literal["pending", "staged", "dismissed", "all"] = Query(
+        default="pending",
+        alias="status",
+    ),
+) -> PatchProposalListResponse:
+    rt = _get_runtime()
+    db = getattr(rt, "db", None)
+    if db is None:
+        return PatchProposalListResponse(pending_count=0, proposals=[])
+
+    pending_count = db.count_pending_patch_proposals()
+    rows = db.list_patch_proposals(
+        status=None if status_filter == "all" else status_filter
+    )
+    world = getattr(rt, "world", None)
+
+    records: list[PatchProposalRecord] = []
+    for row in rows:
+        ops = _PATCH_OPS_ADAPTER.validate_python(row.get("operations", []))
+        live_preview: PatchPreviewResponse | None = None
+        if row.get("status") == "pending" and world is not None:
+            live_preview = _compute_proposal_preview(
+                rt,
+                world,
+                int(row["source_snapshot_id"]),
+                ops,
+                reject_structural_errors=False,
+            )
+        records.append(
+            PatchProposalRecord(
+                id=int(row["id"]),
+                title=str(row["title"]),
+                rationale=str(row.get("rationale") or ""),
+                created_by=str(row.get("created_by") or "agent"),
+                source_snapshot_id=int(row["source_snapshot_id"]),
+                operations=ops,
+                status=row["status"],
+                resolution_note=row.get("resolution_note"),
+                created_at=str(row["created_at"]),
+                updated_at=str(row["updated_at"]),
+                preview=live_preview,
+            )
+        )
+
+    return PatchProposalListResponse(
+        pending_count=pending_count,
+        proposals=records,
+    )
+
+
+@router.post(
+    "/patch/proposals",
+    response_model=PatchProposalRecord,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_write_auth)],
+)
+async def create_patch_proposal(
+    body: PatchProposalCreateRequest,
+) -> PatchProposalRecord:
+    rt = _get_runtime()
+    db = getattr(rt, "db", None)
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is unavailable.",
+        )
+    world = _require_loaded_world(rt)
+
+    if body.source_snapshot_id is not None:
+        resolved_snap_id = int(body.source_snapshot_id)
+    else:
+        active_id = getattr(rt, "active_snapshot_id", None)
+        if active_id is not None:
+            resolved_snap_id = int(active_id)
+        else:
+            latest_id = _get_latest_snapshot_id(rt)
+            if latest_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="No active snapshot is available to anchor this patch proposal.",
+                )
+            resolved_snap_id = int(latest_id)
+
+    preview = _compute_proposal_preview(
+        rt,
+        world,
+        resolved_snap_id,
+        body.operations,
+        reject_structural_errors=True,
+    )
+
+    clean_title = body.title.strip()
+    if not clean_title:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Proposal title must not be blank.",
+        )
+
+    record = db.create_patch_proposal(
+        title=clean_title,
+        rationale=body.rationale,
+        created_by=(body.created_by.strip() or "agent"),
+        source_snapshot_id=resolved_snap_id,
+        operations=[op.model_dump(mode="json") for op in body.operations],
+        status="pending",
+    )
+    pending_count = db.count_pending_patch_proposals()
+
+    await _broadcast_proposal_event(
+        rt,
+        world,
+        event_type="proposal_created",
+        message=f"Patch proposal #{record['id']} created: {record['title']}",
+        data={"proposal_id": int(record["id"]), "pending_count": pending_count},
+    )
+
+    return _row_to_proposal_record(record, preview=preview)
+
+
+@router.patch(
+    "/patch/proposals/{proposal_id}",
+    response_model=PatchProposalRecord,
+    dependencies=[Depends(require_write_auth)],
+)
+async def update_patch_proposal(
+    proposal_id: int,
+    body: PatchProposalUpdateRequest,
+) -> PatchProposalRecord:
+    rt = _get_runtime()
+    db = getattr(rt, "db", None)
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database is unavailable.",
+        )
+
+    updated = db.update_patch_proposal(
+        proposal_id,
+        body.status,
+        resolution_note=body.resolution_note,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Patch proposal not found: {proposal_id}",
+        )
+
+    pending_count = db.count_pending_patch_proposals()
+    world = getattr(rt, "world", None)
+    live_preview: PatchPreviewResponse | None = None
+    if updated.get("status") == "pending" and world is not None:
+        ops = _PATCH_OPS_ADAPTER.validate_python(updated.get("operations", []))
+        live_preview = _compute_proposal_preview(
+            rt,
+            world,
+            int(updated["source_snapshot_id"]),
+            ops,
+            reject_structural_errors=False,
+        )
+
+    await _broadcast_proposal_event(
+        rt,
+        world,
+        event_type="proposal_updated",
+        message=f"Patch proposal #{proposal_id} marked {body.status}",
+        data={
+            "proposal_id": int(proposal_id),
+            "status": body.status,
+            "pending_count": pending_count,
+        },
+    )
+
+    return _row_to_proposal_record(updated, preview=live_preview)
 
 
 @router.post(

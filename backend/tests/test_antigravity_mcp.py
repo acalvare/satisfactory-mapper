@@ -119,6 +119,9 @@ EXPECTED_TOOL_NAMES = {
     "bulk_set_factory_overrides",
     "set_station_override",
     "upload_plan",
+    "propose_patch",
+    "list_patch_proposals",
+    "dismiss_patch_proposal",
 }
 
 
@@ -158,7 +161,7 @@ def test_mcp_initialize_ping_and_notification() -> None:
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
 
-def test_mcp_tools_list_exposes_exact_14_safe_tools() -> None:
+def test_mcp_tools_list_exposes_exact_17_safe_tools() -> None:
     client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
     resp = mcp_server.handle_jsonrpc_message(
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
@@ -166,7 +169,7 @@ def test_mcp_tools_list_exposes_exact_14_safe_tools() -> None:
     )
     assert resp is not None
     tools = resp["result"]["tools"]
-    assert len(tools) == 14
+    assert len(tools) == 17
     names = {t["name"] for t in tools}
     assert names == EXPECTED_TOOL_NAMES
     tools_by_name = {t["name"]: t for t in tools}
@@ -425,7 +428,7 @@ def test_mcp_stdio_roundtrip_stream() -> None:
     assert first["id"] == 1
     assert first["result"]["serverInfo"]["name"] == "satisfactory-mapper"
     assert second["id"] == 2
-    assert len(second["result"]["tools"]) == 14
+    assert len(second["result"]["tools"]) == 17
 
 
 def test_mcp_plan_only_query_params_passed() -> None:
@@ -704,6 +707,134 @@ def test_mcp_metadata_annotation_and_upload_plan_tools(tmp_path: Path) -> None:
         )
         assert r_up_inline is not None and r_up_inline["result"]["isError"] is False
         assert json.loads(r_up_inline["result"]["content"][0]["text"])["status"] == "ok"
+
+
+def test_mcp_patch_proposal_tools() -> None:
+    ops = [
+        {
+            "op": "rename_train",
+            "train_id": "tr-alum",
+            "new_name": "Aluminum Express",
+        }
+    ]
+    proposal_created = {
+        "id": 42,
+        "title": "Rename Aluminum Train",
+        "rationale": "Match Phase 4 route naming",
+        "created_by": "planner-agent",
+        "source_snapshot_id": 7,
+        "operations": ops,
+        "status": "pending",
+        "resolution_note": None,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "preview": {
+            "source_snapshot_id": 7,
+            "source_save_hash": "h7",
+            "latest_snapshot_id": 7,
+            "snapshot_drifted": False,
+            "can_export": True,
+            "blocking_errors": [],
+            "warnings": [],
+            "diffs": [
+                {
+                    "target_type": "train",
+                    "target_id": "tr-alum",
+                    "target_name": "Train 1",
+                    "field": "mTrainName",
+                    "before": "Train 1",
+                    "after": "Aluminum Express",
+                }
+            ],
+        },
+    }
+    proposal_dismissed = dict(proposal_created)
+    proposal_dismissed["status"] = "dismissed"
+    proposal_dismissed["resolution_note"] = "Superseded"
+    proposal_dismissed["preview"] = None
+
+    router = _MockRouter(
+        {
+            ("GET", "/api/health"): {"status": "ok", "active_snapshot_id": 7},
+            ("POST", "/api/patch/proposals"): proposal_created,
+            ("GET", "/api/patch/proposals?status=pending"): {
+                "pending_count": 1,
+                "proposals": [proposal_created],
+            },
+            ("PATCH", "/api/patch/proposals/42"): proposal_dismissed,
+        }
+    )
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000", api_key="k1")
+
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=router):
+        # 1. propose_patch auto-resolving source_snapshot_id from /api/health
+        r_prop = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 50,
+                "method": "tools/call",
+                "params": {
+                    "name": "propose_patch",
+                    "arguments": {
+                        "title": "Rename Aluminum Train",
+                        "rationale": "Match Phase 4 route naming",
+                        "created_by": "planner-agent",
+                        "operations": ops,
+                    },
+                },
+            },
+            client,
+        )
+        assert r_prop is not None and r_prop["result"]["isError"] is False
+        parsed_prop = json.loads(r_prop["result"]["content"][0]["text"])
+        assert parsed_prop["id"] == 42
+        assert parsed_prop["status"] == "pending"
+        assert len(parsed_prop["preview"]["diffs"]) == 1
+        assert router.calls[0]["method"] == "GET"
+        assert router.calls[0]["url"].endswith("/api/health")
+        assert router.calls[1]["method"] == "POST"
+        assert router.calls[1]["body"]["source_snapshot_id"] == 7
+        assert router.calls[1]["body"]["created_by"] == "planner-agent"
+
+        # 2. list_patch_proposals
+        r_list = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_patch_proposals",
+                    "arguments": {"status": "pending"},
+                },
+            },
+            client,
+        )
+        assert r_list is not None and r_list["result"]["isError"] is False
+        parsed_list = json.loads(r_list["result"]["content"][0]["text"])
+        assert parsed_list["pending_count"] == 1
+        assert len(parsed_list["proposals"]) == 1
+
+        # 3. dismiss_patch_proposal
+        r_dis = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 52,
+                "method": "tools/call",
+                "params": {
+                    "name": "dismiss_patch_proposal",
+                    "arguments": {"proposal_id": 42, "reason": "Superseded"},
+                },
+            },
+            client,
+        )
+        assert r_dis is not None and r_dis["result"]["isError"] is False
+        parsed_dis = json.loads(r_dis["result"]["content"][0]["text"])
+        assert parsed_dis["status"] == "dismissed"
+        assert parsed_dis["resolution_note"] == "Superseded"
+        assert router.calls[-1]["body"] == {
+            "status": "dismissed",
+            "resolution_note": "Superseded",
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1174,6 +1305,109 @@ def test_cli_plan_only_and_metadata_subcommands(
         assert mapper_cli.run_cli(["upload-plan", str(plan_file)], client=client) == 0
         assert "Uploaded plan: CLI Plan" in capsys.readouterr().out
         assert "multipart/form-data" in router.calls[-1]["headers"]["content-type"]
+
+
+def test_cli_patch_proposal_subcommands(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ops_file = tmp_path / "proposal_ops.json"
+    ops_list = [
+        {
+            "op": "set_self_driving",
+            "train_id": "tr-steel",
+            "enabled": True,
+        }
+    ]
+    ops_file.write_text(json.dumps(ops_list), encoding="utf-8")
+
+    proposal_rec = {
+        "id": 11,
+        "title": "Enable Steel Train Self-Driving",
+        "rationale": "Train was left manual after debugging",
+        "created_by": "cli-agent",
+        "source_snapshot_id": 5,
+        "operations": ops_list,
+        "status": "pending",
+        "resolution_note": None,
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "preview": {
+            "source_snapshot_id": 5,
+            "source_save_hash": "h5",
+            "latest_snapshot_id": 5,
+            "snapshot_drifted": False,
+            "can_export": True,
+            "blocking_errors": [],
+            "warnings": [],
+            "diffs": [
+                {
+                    "target_type": "train",
+                    "target_id": "tr-steel",
+                    "target_name": "Steel Hauler",
+                    "field": "mIsSelfDrivingEnabled",
+                    "before": False,
+                    "after": True,
+                }
+            ],
+        },
+    }
+    dismissed_rec = dict(proposal_rec)
+    dismissed_rec["status"] = "dismissed"
+    dismissed_rec["resolution_note"] = "Handled in-game"
+    dismissed_rec["preview"] = None
+
+    router = _MockRouter(
+        {
+            ("GET", "/api/health"): {"status": "ok", "active_snapshot_id": 5},
+            ("POST", "/api/patch/proposals"): proposal_rec,
+            ("GET", "/api/patch/proposals?status=all"): {
+                "pending_count": 1,
+                "proposals": [proposal_rec],
+            },
+            ("PATCH", "/api/patch/proposals/11"): dismissed_rec,
+        }
+    )
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000", api_key="k1")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        rc1 = mapper_cli.run_cli(
+            [
+                "propose-patch",
+                str(ops_file),
+                "--title",
+                "Enable Steel Train Self-Driving",
+                "--rationale",
+                "Train was left manual after debugging",
+                "--created-by",
+                "cli-agent",
+            ],
+            client=client,
+        )
+        out1 = capsys.readouterr().out
+        assert rc1 == 0
+        assert "Proposal #11 [pending]: Enable Steel Train Self-Driving" in out1
+        assert "False -> True" in out1
+        assert router.calls[1]["body"]["source_snapshot_id"] == 5
+
+        rc2 = mapper_cli.run_cli(["proposals", "--status", "all"], client=client)
+        out2 = capsys.readouterr().out
+        assert rc2 == 0
+        assert "Patch Proposals: 1 shown (pending total: 1)" in out2
+        assert "Enable Steel Train Self-Driving" in out2
+
+        rc3 = mapper_cli.run_cli(
+            ["dismiss-proposal", "11", "--reason", "Handled in-game"],
+            client=client,
+        )
+        out3 = capsys.readouterr().out
+        assert rc3 == 0
+        assert "Proposal #11 [dismissed]" in out3
+        assert "Handled in-game" in out3
+        assert router.calls[-1]["body"] == {
+            "status": "dismissed",
+            "resolution_note": "Handled in-game",
+        }
 
 
 def test_skill_frontmatter_and_zero_em_dashes() -> None:

@@ -573,12 +573,29 @@ def test_routes_trains_endpoints_and_write_auth(
             assert r_stations.status_code == 200
             assert len(r_stations.json()["stations"]) == 78
 
-            # Mutating optimize-loop route MUST enforce API key when MAPPER_API_KEY is set
-            r_unauth = client.post(
+            # Read-only compute route optimize-loop MUST succeed without API key even when MAPPER_API_KEY is set
+            r_opt_noauth = client.post(
                 f"/api/trains/{first_tid}/optimize-loop",
                 json={"mode": "car_simulated"},
             )
-            assert r_unauth.status_code == 401
+            assert r_opt_noauth.status_code == 200
+            assert r_opt_noauth.json()["train_id"] == first_tid
+
+            # Mutating proposal route MUST enforce API key when MAPPER_API_KEY is set
+            r_prop_unauth = client.post(
+                "/api/patch/proposals",
+                json={
+                    "title": "Unauthorized proposal check",
+                    "operations": [
+                        {
+                            "op": "rename_train",
+                            "train_id": first_tid,
+                            "new_name": "Should Fail Auth",
+                        }
+                    ],
+                },
+            )
+            assert r_prop_unauth.status_code == 401
 
             r_opt = client.post(
                 f"/api/trains/{first_tid}/optimize-loop",

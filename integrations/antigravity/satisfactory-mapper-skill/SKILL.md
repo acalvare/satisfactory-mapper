@@ -9,7 +9,7 @@ Use this skill whenever the user asks about their live Satisfactory 1.2.6 factor
 
 ## 1. Access Methods
 
-Prefer the configured `satisfactory-mapper` MCP server tools (14 tools total) when available. If MCP tools are not connected in the current session, fall back to the zero-dependency Python 3 CLI (uses only Python stdlib):
+Prefer the configured `satisfactory-mapper` MCP server tools (17 tools total) when available. If MCP tools are not connected in the current session, fall back to the zero-dependency Python 3 CLI (uses only Python stdlib):
 
 - Environment variables:
   - `MAPPER_URL` (default `http://localhost:8000`, or the Unraid LAN URL such as `http://<unraid-ip>:8000`)
@@ -40,6 +40,16 @@ These 4 tools modify ONLY Satisfactory Mapper's own SQLite metadata (`factory_ov
 | Batch-update multiple factory overrides | `bulk_set_factory_overrides` | (loop `set-factory` calls in CLI) |
 | Attach or detach a station to/from a factory | `set_station_override` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py set-station "<id-or-name>" [--factory "<id-or-name>" \| --detach]` |
 | Upload/validate `factory-plan.v1.json` | `upload_plan` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py upload-plan path/to/factory-plan.v1.json` |
+
+### Patch Proposal Inbox Tools (3 tools; Mapper SQLite ONLY, human approval required)
+
+These 3 tools submit, inspect, and dismiss validated surgical patch proposals stored ONLY in Satisfactory Mapper's SQLite `patch_proposals` table. They NEVER write, export, or upload `.sav` files. A human reviews each proposal in the Web UI Approval Inbox (`Approve & Stage`, `Open in Timetable Editor`, or `Dismiss`) before manually exporting and running the offline Windows client load test.
+
+| Goal | MCP Tool | CLI Fallback |
+| --- | --- | --- |
+| Submit validated patch proposal for human review | `propose_patch` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py propose-patch ops.json --title "..." [--rationale "..."] [--created-by agent] [--snapshot-id N]` |
+| List patch proposals and live diffs | `list_patch_proposals` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py proposals [--status pending\|staged\|dismissed\|all]` |
+| Dismiss a patch proposal with optional note | `dismiss_patch_proposal` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py dismiss-proposal <id> [--reason "..."]` |
 
 ## 2. "In Plan" Scope Filtering (`plan_only=true` / `--plan-only`)
 
@@ -72,7 +82,15 @@ Pass `plan_only: true` in MCP tools (`get_triage_summary`, `list_factories`, `li
 Whenever diagnosing bottlenecks or planning Phase 4 fixes, present **2 to 3 prioritized, concrete options** with explicit trade-offs:
 - Root cause being solved and downstream factories/items unlocked (`downstream_count`).
 - Throughput gained, power impact (MW), and rail/logistics complexity.
-- Execution path: quick surgical save patch (previewable via `preview_patch`, exported manually by the user) vs in-game factory/train/belt build.
+- Execution path: quick surgical save patch (simulated with `optimize_train_loop`, dry-run verified via `preview_patch`, and queued in the human-approval inbox via `propose_patch` for review in the Web UI) vs in-game factory/train/belt build.
+
+### Agent Patch Proposal Workflow (`optimize_train_loop` -> `propose_patch` -> Human Approval)
+
+When recommending a surgical timetable, platform-mode, rename, or self-driving fix:
+1. Run `inspect_train` and `optimize_train_loop` (`mode: "car_simulated"`) to confirm distance/time savings with zero cargo overflow or contamination hazards.
+2. Optionally call `preview_patch` to inspect exact before/after diffs and docked/drift warnings (read-only; works without an API key).
+3. Call `propose_patch(title, rationale, operations)` (which auto-resolves `source_snapshot_id` from `/api/health` if omitted) to validate and queue the proposal in Satisfactory Mapper's SQLite approval inbox.
+4. Report the proposal ID, verified diff summary, and any docked or snapshot-drift warnings to the user. The user reviews the proposal in the Web UI (`Agent Proposals` tab inside the Patch Review modal) to either **Approve & Stage**, **Open in Timetable Editor** to tweak stops/filters first, or **Dismiss**, and then manually exports, runs the mandatory offline local Windows client load test, and uploads with `LoadSaveGame=false`.
 
 ## 6. Phase 4 Plan Schema Compliance
 
@@ -84,7 +102,7 @@ When authoring or updating factory and rail plan JSON files, strictly adhere to 
 
 ## 7. Hard Safety Rules
 
-- **Mapper metadata vs `.sav` files**: `set_factory_override`, `bulk_set_factory_overrides`, `set_station_override`, and `upload_plan` write ONLY to Satisfactory Mapper's own SQLite metadata database and local plan JSON file.
+- **Mapper metadata & proposal inbox vs `.sav` files**: `set_factory_override`, `bulk_set_factory_overrides`, `set_station_override`, `upload_plan`, `propose_patch`, and `dismiss_patch_proposal` write ONLY to Satisfactory Mapper's own SQLite database and local plan JSON file.
 - **Strictly read-only / preview-only for `.sav` files and Dedicated Server**: Never auto-export, auto-upload, or auto-load `.sav` files on the Dedicated Server.
 - **Never touch live saves on disk**: Never modify `/mnt/unraid/satisfactory/` or local Windows save folders.
-- You may call `preview_patch` to validate proposed timetable/platform/train patch operations and show exact diffs and warnings to the user. Any actual `.sav` export, mandatory offline local Windows client load test, and `LoadSaveGame=false` server upload must be executed manually by the user through the Satisfactory Mapper Web UI.
+- You may call `preview_patch` (read-only) and `propose_patch` (SQLite approval inbox only) to validate proposed timetable/platform/train patch operations and queue them for human review. Any actual `.sav` export, mandatory offline local Windows client load test, and `LoadSaveGame=false` server upload must be executed manually by the user through the Satisfactory Mapper Web UI.

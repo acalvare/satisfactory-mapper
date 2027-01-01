@@ -124,6 +124,8 @@ export function Layout({ children }: { children: ReactNode }) {
   const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
   const setActiveSnapshot = useAppStore((s) => s.setActiveSnapshot);
   const stagedOperations = useAppStore((s) => s.stagedOperations);
+  const pendingProposalCount = useAppStore((s) => s.pendingProposalCount);
+  const setPendingProposalCount = useAppStore((s) => s.setPendingProposalCount);
   const setPatchReviewOpen = useAppStore((s) => s.setPatchReviewOpen);
   const sseStatus = useAppStore((s) => s.sseStatus);
   const setSseStatus = useAppStore((s) => s.setSseStatus);
@@ -170,7 +172,9 @@ export function Layout({ children }: { children: ReactNode }) {
       if (
         evt.event_type === 'snapshot_ingested' ||
         evt.event_type === 'alert_updated' ||
-        evt.event_type === 'export_verified'
+        evt.event_type === 'export_verified' ||
+        evt.event_type === 'proposal_created' ||
+        evt.event_type === 'proposal_updated'
       ) {
         bumpDataVersion();
       }
@@ -244,6 +248,17 @@ export function Layout({ children }: { children: ReactNode }) {
         // Ignore when backend offline
       });
 
+    api
+      .getPatchProposals('pending', ctrl.signal)
+      .then((res) => {
+        if (typeof res.pending_count === 'number') {
+          setPendingProposalCount(res.pending_count);
+        }
+      })
+      .catch(() => {
+        // Ignore when backend offline
+      });
+
     return () => ctrl.abort();
   }, [
     dataVersion,
@@ -253,6 +268,7 @@ export function Layout({ children }: { children: ReactNode }) {
     setActiveSnapshot,
     setAlertCounts,
     setInPlanFactoryCount,
+    setPendingProposalCount,
   ]);
 
   // Cmd+K / Ctrl+K shortcut for Global Quick-Search
@@ -700,28 +716,64 @@ export function Layout({ children }: { children: ReactNode }) {
             <span className="text-[10px] font-semibold">{showRawStationNames ? 'ON' : 'OFF'}</span>
           </button>
 
-          {/* Staged Patches Pill */}
+          {/* Staged Patches & Agent Proposals Pill */}
           <button
             type="button"
             onClick={() => setPatchReviewOpen(true)}
             className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition sm:px-2.5 ${
-              stagedOperations.length > 0
-                ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.18)]'
-                : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:border-slate-500 hover:text-slate-200'
+              stagedOperations.length > 0 && pendingProposalCount > 0
+                ? 'border-amber-400/60 bg-gradient-to-r from-amber-500/20 to-sky-500/20 text-amber-100 shadow-[0_0_12px_rgba(245,158,11,0.2)]'
+                : pendingProposalCount > 0
+                  ? 'border-sky-400/60 bg-sky-500/20 text-sky-100 shadow-[0_0_12px_rgba(56,189,248,0.22)]'
+                  : stagedOperations.length > 0
+                    ? 'border-amber-400/60 bg-amber-500/20 text-amber-200 shadow-[0_0_12px_rgba(245,158,11,0.18)]'
+                    : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:border-slate-500 hover:text-slate-200'
             }`}
-            title="Review staged surgical .sav patch operations"
+            title={
+              pendingProposalCount > 0
+                ? `Review ${stagedOperations.length} staged patch ops and ${pendingProposalCount} pending agent proposals`
+                : 'Review staged surgical .sav patch operations'
+            }
           >
             <Wrench className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">Staged Patches</span>
-            <span
-              className={`cad-num rounded px-1.5 py-0.2 text-[10px] font-semibold ${
-                stagedOperations.length > 0
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'bg-slate-800 text-slate-300'
-              }`}
-            >
-              {stagedOperations.length}
-            </span>
+            {pendingProposalCount > 0 ? (
+              <>
+                <span className="hidden items-center gap-1.5 lg:inline-flex">
+                  <span>Patches</span>
+                  <span className="text-slate-500">·</span>
+                  <span className="cad-num text-amber-200">
+                    {stagedOperations.length} staged
+                  </span>
+                  <span className="text-slate-500">·</span>
+                  <span className="cad-num rounded bg-sky-400 px-1.5 py-0.2 text-[10px] font-semibold text-slate-950">
+                    {pendingProposalCount} proposed
+                  </span>
+                </span>
+                <span className="inline-flex items-center gap-1 lg:hidden">
+                  {stagedOperations.length > 0 && (
+                    <span className="cad-num rounded bg-amber-400 px-1.5 py-0.2 text-[10px] font-semibold text-slate-950">
+                      {stagedOperations.length}
+                    </span>
+                  )}
+                  <span className="cad-num rounded bg-sky-400 px-1.5 py-0.2 text-[10px] font-semibold text-slate-950">
+                    {pendingProposalCount}P
+                  </span>
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="hidden lg:inline">Staged Patches</span>
+                <span
+                  className={`cad-num rounded px-1.5 py-0.2 text-[10px] font-semibold ${
+                    stagedOperations.length > 0
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {stagedOperations.length}
+                </span>
+              </>
+            )}
           </button>
 
           {/* Optional API Key quick popover */}

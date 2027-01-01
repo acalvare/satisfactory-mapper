@@ -2,8 +2,9 @@
 """Zero-dependency JSON-RPC 2.0 Stdio MCP Server for Satisfactory Mapper.
 
 Read-only/preview-only for `.sav` files and the Dedicated Server (never exports,
-uploads, or loads saves). The 4 metadata/plan annotation tools modify ONLY
-Satisfactory Mapper's own SQLite metadata and local factory-plan.v1.json file.
+uploads, or loads saves). The 4 metadata/plan annotation tools and 3 patch
+proposal inbox tools modify ONLY Satisfactory Mapper's own SQLite database and
+local factory-plan.v1.json file.
 Uses only Python 3 standard library modules so any system python3 can run it.
 
 Environment variables:
@@ -553,6 +554,91 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "propose_patch",
+        "description": (
+            "Submit a validated surgical save patch proposal to Satisfactory Mapper's human-approval "
+            "inbox (POST /api/patch/proposals). Auto-resolves source_snapshot_id from /api/health if "
+            "omitted and returns proposal ID, status, verified diffs, and any docked/drift warnings. "
+            "Stored ONLY in Mapper's SQLite DB; NEVER writes, exports, or uploads .sav files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "Concise human-readable title for the proposed patch.",
+                },
+                "rationale": {
+                    "type": "string",
+                    "default": "",
+                    "description": "Explanation of root cause, expected impact, and trade-offs for human review.",
+                },
+                "operations": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "object"},
+                    "description": "Non-empty list of PatchOperation objects to validate and propose.",
+                },
+                "source_snapshot_id": {
+                    "type": "integer",
+                    "description": "Optional base snapshot ID (auto-resolved from /api/health if omitted).",
+                },
+                "created_by": {
+                    "type": "string",
+                    "default": "agent",
+                    "description": "Optional author identifier (default: 'agent').",
+                },
+            },
+            "required": ["title", "operations"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_patch_proposals",
+        "description": (
+            "List surgical save patch proposals in Satisfactory Mapper's human-approval inbox "
+            "(GET /api/patch/proposals), including pending_count and live preview diffs for pending "
+            "proposals (read-only)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["pending", "staged", "dismissed", "all"],
+                    "default": "pending",
+                    "description": "Filter proposals by status (default: 'pending').",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dismiss_patch_proposal",
+        "description": (
+            "Dismiss a patch proposal in Satisfactory Mapper's approval inbox "
+            "(PATCH /api/patch/proposals/{proposal_id} with status='dismissed'). "
+            "Modifies ONLY Mapper's SQLite DB; never touches .sav files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "proposal_id": {
+                    "type": "integer",
+                    "description": "Numeric ID of the patch proposal to dismiss.",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional dismissal reason stored as resolution_note.",
+                },
+            },
+            "required": ["proposal_id"],
+            "additionalProperties": False,
+        },
+    },
 ]
 
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
@@ -713,7 +799,7 @@ def execute_tool(
     arguments: dict[str, Any],
     client: MapperHttpClient,
 ) -> tuple[str, bool]:
-    """Execute one of the 14 Mapper telemetry, preview, or metadata-annotation tools.
+    """Execute one of the 17 Mapper telemetry, preview, metadata, or proposal tools.
 
     Returns (text, is_error).
     """
@@ -942,6 +1028,71 @@ def execute_tool(
                 filename=filename,
                 content=raw_bytes,
                 content_type="application/json",
+            )
+            return json.dumps(data, indent=2), False
+
+        if name == "propose_patch":
+            title = str(arguments.get("title", "")).strip()
+            if not title:
+                return "title is required and must not be empty.", True
+            operations = arguments.get("operations")
+            if not isinstance(operations, list) or not operations:
+                return "operations must be a non-empty array.", True
+
+            raw_snap = arguments.get("source_snapshot_id")
+            if raw_snap is not None:
+                try:
+                    snap_id = int(raw_snap)
+                except (TypeError, ValueError):
+                    return "source_snapshot_id must be an integer.", True
+            else:
+                health = client.request_json("GET", "/api/health")
+                active_snap = health.get("active_snapshot_id") if isinstance(health, dict) else None
+                if active_snap is None:
+                    return (
+                        "source_snapshot_id was omitted and no active snapshot is loaded.",
+                        True,
+                    )
+                snap_id = int(active_snap)
+
+            payload: dict[str, Any] = {
+                "title": title,
+                "rationale": str(arguments.get("rationale") or ""),
+                "created_by": str(arguments.get("created_by") or "agent").strip() or "agent",
+                "source_snapshot_id": snap_id,
+                "operations": operations,
+            }
+            data = client.request_json("POST", "/api/patch/proposals", json_body=payload)
+            return json.dumps(data, indent=2), False
+
+        if name == "list_patch_proposals":
+            status_val = str(arguments.get("status", "pending")).strip().lower()
+            if status_val not in ("pending", "staged", "dismissed", "all"):
+                return (
+                    f"Invalid status '{status_val}'. Expected 'pending', 'staged', 'dismissed', or 'all'.",
+                    True,
+                )
+            data = client.request_json(
+                "GET",
+                "/api/patch/proposals",
+                params={"status": status_val},
+            )
+            return json.dumps(data, indent=2), False
+
+        if name == "dismiss_patch_proposal":
+            if "proposal_id" not in arguments or arguments["proposal_id"] is None:
+                return "proposal_id is required.", True
+            try:
+                proposal_id = int(arguments["proposal_id"])
+            except (TypeError, ValueError):
+                return "proposal_id must be an integer.", True
+            body: dict[str, Any] = {"status": "dismissed"}
+            if arguments.get("reason") is not None:
+                body["resolution_note"] = str(arguments["reason"])
+            data = client.request_json(
+                "PATCH",
+                f"/api/patch/proposals/{proposal_id}",
+                json_body=body,
             )
             return json.dumps(data, indent=2), False
 

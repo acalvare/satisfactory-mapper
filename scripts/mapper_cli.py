@@ -2,8 +2,10 @@
 """Zero-dependency CLI for Satisfactory Mapper.
 
 Read-only / preview-only for `.sav` files and the Dedicated Server. Metadata
-annotation subcommands (`set-factory`, `set-station`, `upload-plan`) modify ONLY
-Satisfactory Mapper's own SQLite metadata and local factory-plan.v1.json file.
+annotation subcommands (`set-factory`, `set-station`, `upload-plan`) and patch
+proposal inbox subcommands (`propose-patch`, `proposals`, `dismiss-proposal`)
+modify ONLY Satisfactory Mapper's own SQLite database and local
+factory-plan.v1.json file.
 
 Uses only Python 3 standard library modules so any system python3 can run it.
 Environment variables:
@@ -920,6 +922,102 @@ def format_plan_upload(resp: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_patch_proposal(prop: dict[str, Any]) -> str:
+    """Render concise human/LLM-friendly summary of a PatchProposalRecord."""
+    ops = prop.get("operations") or []
+    lines = [
+        f"Proposal #{prop.get('id')} [{prop.get('status', 'unknown')}]: {prop.get('title')}",
+        f"  by={prop.get('created_by', 'agent')} | snapshot={prop.get('source_snapshot_id')} | "
+        f"ops={len(ops)} | updated={prop.get('updated_at', 'n/a')}",
+    ]
+    if prop.get("rationale"):
+        lines.append(f"  rationale: {prop.get('rationale')}")
+    if prop.get("resolution_note"):
+        lines.append(f"  resolution_note: {prop.get('resolution_note')}")
+    preview = prop.get("preview")
+    if isinstance(preview, dict):
+        lines.append(
+            f"  preview: can_export={preview.get('can_export')}, "
+            f"drifted={preview.get('snapshot_drifted')}, "
+            f"diffs={len(preview.get('diffs') or [])}"
+        )
+        for err in preview.get("blocking_errors") or []:
+            lines.append(f"    [BLOCKER] {err}")
+        for w in preview.get("warnings") or []:
+            lines.append(f"    [WARN] {w}")
+        for d in preview.get("diffs") or []:
+            w_part = f" [WARN: {d.get('warning')}]" if d.get("warning") else ""
+            lines.append(
+                f"    - {d.get('target_type')} {d.get('target_name')} ({d.get('target_id')}) "
+                f".{d.get('field')}: {d.get('before')} -> {d.get('after')}{w_part}"
+            )
+    return "\n".join(lines)
+
+
+def format_patch_proposal_list(payload: dict[str, Any]) -> str:
+    """Render concise summary of PatchProposalListResponse."""
+    proposals = payload.get("proposals") or []
+    lines = [
+        f"Patch Proposals: {len(proposals)} shown (pending total: {payload.get('pending_count', 0)})"
+    ]
+    if not proposals:
+        lines.append("  (none)")
+        return "\n".join(lines)
+    for prop in proposals:
+        lines.append("")
+        lines.append(format_patch_proposal(prop))
+    return "\n".join(lines)
+
+
+def _load_proposal_ops_and_snapshot(
+    client: MapperClient,
+    ops_path: str,
+    explicit_snapshot_id: int | None = None,
+) -> tuple[list[Any], int]:
+    if ops_path == "-":
+        raw_text = sys.stdin.read()
+    else:
+        path = Path(ops_path)
+        if not path.is_file():
+            raise MapperClientError(f"Patch operations file not found: {ops_path}")
+        raw_text = path.read_text(encoding="utf-8")
+
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise MapperClientError(f"Invalid JSON in {ops_path}: {exc}") from exc
+
+    file_snap_id: int | None = None
+    if isinstance(parsed, dict) and "operations" in parsed:
+        operations = parsed["operations"]
+        if parsed.get("source_snapshot_id") is not None:
+            file_snap_id = int(parsed["source_snapshot_id"])
+    elif isinstance(parsed, list):
+        operations = parsed
+    else:
+        raise MapperClientError(
+            "Patch JSON must be either an object with 'operations' or a JSON array of operations."
+        )
+
+    if not isinstance(operations, list) or not operations:
+        raise MapperClientError("operations must be a non-empty JSON array.")
+
+    if explicit_snapshot_id is not None:
+        snap_id = int(explicit_snapshot_id)
+    elif file_snap_id is not None:
+        snap_id = file_snap_id
+    else:
+        health = client.request_json("GET", "/api/health")
+        active_snap = health.get("active_snapshot_id") if isinstance(health, dict) else None
+        if active_snap is None:
+            raise MapperClientError(
+                "No active snapshot is loaded; cannot infer source_snapshot_id."
+            )
+        snap_id = int(active_snap)
+
+    return operations, snap_id
+
+
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -1136,6 +1234,67 @@ def build_parser() -> argparse.ArgumentParser:
         help="Upload a factory-plan.v1.json file to Satisfactory Mapper.",
     )
     p_upload_plan.add_argument("plan_path", help="Path to factory-plan.v1.json file.")
+
+    p_propose = sub.add_parser(
+        "propose-patch",
+        parents=[common],
+        help="Submit a validated surgical patch proposal to Mapper's human-approval inbox (never exports .sav).",
+    )
+    p_propose.add_argument(
+        "ops_json",
+        help="Path to JSON file with operations array or object containing 'operations' (or '-' for stdin).",
+    )
+    p_propose.add_argument(
+        "--title",
+        required=True,
+        help="Concise human-readable title for the proposal.",
+    )
+    p_propose.add_argument(
+        "--rationale",
+        default="",
+        help="Explanation of root cause, expected impact, and trade-offs.",
+    )
+    p_propose.add_argument(
+        "--created-by",
+        dest="created_by",
+        default="agent",
+        help="Author label (default: agent).",
+    )
+    p_propose.add_argument(
+        "--snapshot-id",
+        dest="snapshot_id",
+        type=int,
+        default=None,
+        help="Optional base snapshot ID (auto-resolved from /api/health if omitted).",
+    )
+
+    p_proposals = sub.add_parser(
+        "proposals",
+        parents=[common],
+        help="List surgical patch proposals in Mapper's human-approval inbox.",
+    )
+    p_proposals.add_argument(
+        "--status",
+        choices=("pending", "staged", "dismissed", "all"),
+        default="pending",
+        help="Filter by proposal status (default: pending).",
+    )
+
+    p_dismiss = sub.add_parser(
+        "dismiss-proposal",
+        parents=[common],
+        help="Dismiss a patch proposal in Mapper's human-approval inbox.",
+    )
+    p_dismiss.add_argument(
+        "proposal_id",
+        type=int,
+        help="Numeric ID of the proposal to dismiss.",
+    )
+    p_dismiss.add_argument(
+        "--reason",
+        default=None,
+        help="Optional dismissal reason stored as resolution_note.",
+    )
 
     return parser
 
@@ -1355,6 +1514,53 @@ def run_cli(argv: list[str] | None = None, client: MapperClient | None = None) -
                 print(json.dumps(resp, indent=2))
             else:
                 print(format_plan_upload(resp))
+            return 0
+
+        if args.command == "propose-patch":
+            operations, snap_id = _load_proposal_ops_and_snapshot(
+                api,
+                args.ops_json,
+                explicit_snapshot_id=args.snapshot_id,
+            )
+            body = {
+                "title": args.title,
+                "rationale": args.rationale or "",
+                "created_by": args.created_by or "agent",
+                "source_snapshot_id": snap_id,
+                "operations": operations,
+            }
+            resp = api.request_json("POST", "/api/patch/proposals", json_body=body)
+            if raw_json:
+                print(json.dumps(resp, indent=2))
+            else:
+                print(format_patch_proposal(resp))
+            return 0
+
+        if args.command == "proposals":
+            resp = api.request_json(
+                "GET",
+                "/api/patch/proposals",
+                params={"status": args.status},
+            )
+            if raw_json:
+                print(json.dumps(resp, indent=2))
+            else:
+                print(format_patch_proposal_list(resp))
+            return 0
+
+        if args.command == "dismiss-proposal":
+            body: dict[str, Any] = {"status": "dismissed"}
+            if args.reason is not None:
+                body["resolution_note"] = args.reason
+            resp = api.request_json(
+                "PATCH",
+                f"/api/patch/proposals/{args.proposal_id}",
+                json_body=body,
+            )
+            if raw_json:
+                print(json.dumps(resp, indent=2))
+            else:
+                print(format_patch_proposal(resp))
             return 0
 
         raise MapperClientError(f"Unsupported command: {args.command}")

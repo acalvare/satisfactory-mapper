@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
+  Check,
   CheckCircle2,
   Clock,
   CloudUpload,
   Copy,
   Download,
+  Edit3,
   FileCheck2,
   History,
   Info,
@@ -14,6 +17,7 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Wrench,
   X,
@@ -23,7 +27,10 @@ import {
   api,
   type ExportAuditRecord,
   type PatchExportResponse,
+  type PatchOperation,
   type PatchPreviewResponse,
+  type PatchProposalRecord,
+  type PatchProposalStatus,
   type ServerStateResponse,
   type ServerUploadResponse,
 } from '../../api/client';
@@ -36,18 +43,27 @@ import {
   formatDurationSec,
 } from './trainUtils';
 
+type ProposalFilter = PatchProposalStatus | 'all';
+
 export function PatchReviewModal() {
   const open = useAppStore((s) => s.patchReviewOpen);
   const setOpen = useAppStore((s) => s.setPatchReviewOpen);
   const stagedOperations = useAppStore((s) => s.stagedOperations);
   const stagedSourceSnapshotId = useAppStore((s) => s.stagedSourceSnapshotId);
   const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
+  const pendingProposalCount = useAppStore((s) => s.pendingProposalCount);
+  const setPendingProposalCount = useAppStore((s) => s.setPendingProposalCount);
+  const stageOperationsBatch = useAppStore((s) => s.stageOperationsBatch);
+  const setPendingDraftTimetable = useAppStore((s) => s.setPendingDraftTimetable);
+  const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
+  const setActiveView = useAppStore((s) => s.setActiveView);
   const removeStagedOperation = useAppStore((s) => s.removeStagedOperation);
   const clearStagedOperations = useAppStore((s) => s.clearStagedOperations);
   const rebaseStagedSnapshot = useAppStore((s) => s.rebaseStagedSnapshot);
+  const dataVersion = useAppStore((s) => s.dataVersion);
   const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
 
-  const [tab, setTab] = useState<'staged' | 'exports'>('staged');
+  const [tab, setTab] = useState<'staged' | 'proposals' | 'exports'>('staged');
   const [allowDockedOverride, setAllowDockedOverride] = useState(false);
   const [acknowledgeDrift, setAcknowledgeDrift] = useState(false);
   const [outputSaveName, setOutputSaveName] = useState(() => buildDefaultExportName('patched'));
@@ -59,6 +75,14 @@ export function PatchReviewModal() {
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [lastExport, setLastExport] = useState<PatchExportResponse | null>(null);
+
+  // Agent proposals approval inbox state
+  const [proposalFilter, setProposalFilter] = useState<ProposalFilter>('pending');
+  const [proposals, setProposals] = useState<PatchProposalRecord[]>([]);
+  const [proposalsLoading, setProposalsLoading] = useState(false);
+  const [proposalsError, setProposalsError] = useState<string | null>(null);
+  const [actingProposalId, setActingProposalId] = useState<number | null>(null);
+  const [proposalActionError, setProposalActionError] = useState<string | null>(null);
 
   // Audit exports list & local-client test gate / server upload
   const [exportsList, setExportsList] = useState<ExportAuditRecord[]>([]);
@@ -100,9 +124,34 @@ export function PatchReviewModal() {
     }
   }, []);
 
+  const loadProposals = useCallback(
+    async (filter: ProposalFilter, signal?: AbortSignal) => {
+      setProposalsLoading(true);
+      setProposalsError(null);
+      try {
+        const res = await api.getPatchProposals(filter, signal);
+        if (signal?.aborted) return;
+        setProposals(res.proposals ?? []);
+        if (typeof res.pending_count === 'number') {
+          setPendingProposalCount(res.pending_count);
+        }
+      } catch (err: unknown) {
+        if (signal?.aborted) return;
+        setProposalsError(
+          err instanceof Error ? err.message : 'Unable to load agent patch proposals.',
+        );
+      } finally {
+        if (!signal?.aborted) setProposalsLoading(false);
+      }
+    },
+    [setPendingProposalCount],
+  );
+
   useEffect(() => {
     if (!open) return;
-    if (stagedOperations.length === 0 && !lastExport) {
+    if (stagedOperations.length === 0 && pendingProposalCount > 0) {
+      setTab('proposals');
+    } else if (stagedOperations.length === 0 && !lastExport) {
       setTab('exports');
     } else {
       setTab('staged');
@@ -111,6 +160,14 @@ export function PatchReviewModal() {
     loadExportsAndServer(ctrl.signal);
     return () => ctrl.abort();
   }, [open, loadExportsAndServer]);
+
+  // Fetch agent proposals whenever modal opens, filter changes, or live SSE bumps dataVersion
+  useEffect(() => {
+    if (!open) return;
+    const ctrl = new AbortController();
+    loadProposals(proposalFilter, ctrl.signal);
+    return () => ctrl.abort();
+  }, [open, proposalFilter, dataVersion, loadProposals]);
 
   // Fetch patch preview whenever staged ops, snapshot, or docked override changes
   useEffect(() => {
@@ -280,6 +337,60 @@ export function PatchReviewModal() {
     }
   };
 
+  const handleApproveAndStage = async (proposal: PatchProposalRecord) => {
+    setActingProposalId(proposal.id);
+    setProposalActionError(null);
+    try {
+      await api.updatePatchProposal(proposal.id, { status: 'staged' });
+      stageOperationsBatch(
+        activeSnapshotId ?? proposal.source_snapshot_id,
+        proposal.operations,
+      );
+      bumpDataVersion();
+      await loadProposals(proposalFilter);
+      setTab('staged');
+    } catch (err: unknown) {
+      setProposalActionError(
+        err instanceof Error ? err.message : 'Could not approve and stage proposal.',
+      );
+    } finally {
+      setActingProposalId(null);
+    }
+  };
+
+  const handleOpenProposalInTimetableEditor = (proposal: PatchProposalRecord) => {
+    const timetableOp = proposal.operations.find(
+      (op): op is Extract<PatchOperation, { op: 'set_timetable' }> =>
+        op.op === 'set_timetable',
+    );
+    if (!timetableOp) return;
+    setPendingDraftTimetable({
+      trainId: timetableOp.train_id,
+      stops: timetableOp.stops,
+      proposalId: proposal.id,
+      proposalTitle: proposal.title,
+    });
+    setSelectedTrainId(timetableOp.train_id);
+    setOpen(false);
+    setActiveView('trains');
+  };
+
+  const handleDismissProposal = async (proposal: PatchProposalRecord) => {
+    setActingProposalId(proposal.id);
+    setProposalActionError(null);
+    try {
+      await api.updatePatchProposal(proposal.id, { status: 'dismissed' });
+      await loadProposals(proposalFilter);
+      bumpDataVersion();
+    } catch (err: unknown) {
+      setProposalActionError(
+        err instanceof Error ? err.message : 'Could not dismiss proposal.',
+      );
+    } finally {
+      setActingProposalId(null);
+    }
+  };
+
   const copyToClipboard = (text: string) => {
     if (!navigator.clipboard) return;
     navigator.clipboard
@@ -317,8 +428,8 @@ export function PatchReviewModal() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="flex rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-xs">
               <button
                 type="button"
                 onClick={() => setTab('staged')}
@@ -328,7 +439,21 @@ export function PatchReviewModal() {
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Staged ({stagedOperations.length})
+                Staged Patches ({stagedOperations.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('proposals')}
+                className={`flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                  tab === 'proposals'
+                    ? 'bg-sky-500/20 text-sky-200'
+                    : pendingProposalCount > 0
+                      ? 'text-sky-300 hover:text-sky-100'
+                      : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Agent Proposals ({pendingProposalCount})</span>
               </button>
               <button
                 type="button"
@@ -740,6 +865,354 @@ export function PatchReviewModal() {
                 </div>
               )}
             </>
+          )}
+
+          {tab === 'proposals' && (
+            <div className="space-y-4">
+              {/* Filter bar */}
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1e2a3d] bg-[#0b1019] px-3.5 py-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-[11px] font-semibold uppercase text-slate-400">
+                    Filter:
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Filter agent proposals by status"
+                    className="inline-flex rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]"
+                  >
+                    {(
+                      [
+                        { id: 'pending', label: 'Pending' },
+                        { id: 'staged', label: 'Staged' },
+                        { id: 'dismissed', label: 'Dismissed' },
+                        { id: 'all', label: 'All' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setProposalFilter(opt.id)}
+                        className={`rounded px-2.5 py-1 transition ${
+                          proposalFilter === opt.id
+                            ? 'bg-sky-500/20 font-semibold text-sky-200'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {opt.label}
+                        {opt.id === 'pending' && pendingProposalCount > 0 && (
+                          <span className="cad-num ml-1 text-[10px] text-sky-300">
+                            ({pendingProposalCount})
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => loadProposals(proposalFilter)}
+                  disabled={proposalsLoading}
+                  className="inline-flex items-center gap-1.5 rounded border border-[#243349] bg-[#0e141f] px-2.5 py-1 font-mono text-[11px] text-slate-300 hover:border-slate-500 hover:text-slate-100 disabled:opacity-50"
+                >
+                  <RefreshCw className={`h-3 w-3 ${proposalsLoading ? 'animate-spin text-sky-400' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+
+              {proposalActionError && (
+                <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 font-mono text-xs text-rose-300">
+                  {proposalActionError}
+                </div>
+              )}
+
+              {proposalsError && (
+                <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 font-mono text-xs text-rose-300">
+                  Failed to load proposals: {proposalsError}
+                </div>
+              )}
+
+              {proposalsLoading && proposals.length === 0 ? (
+                <div className="flex items-center gap-2 py-8 font-mono text-xs text-slate-400">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                  Loading agent patch proposals...
+                </div>
+              ) : proposals.length === 0 ? (
+                <div className="rounded border border-dashed border-[#1e2a3d] bg-[#0b1019] p-8 text-center">
+                  <p className="text-sm text-slate-300">
+                    No {proposalFilter === 'all' ? '' : `${proposalFilter} `}agent patch proposals found.
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    External AI agents (MCP) can propose timetable edits, platform flips, or renames for your review here before anything touches a save file.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3.5">
+                  {proposals.map((proposal) => {
+                    const isActing = actingProposalId === proposal.id;
+                    const hasTimetableOp = proposal.operations.some(
+                      (op) => op.op === 'set_timetable',
+                    );
+                    const propPreview = proposal.preview ?? null;
+                    const propBlockingErrors = propPreview?.blocking_errors ?? [];
+                    const propWarnings = propPreview?.warnings ?? [];
+                    const propDockedMessages = [
+                      ...propBlockingErrors.filter((m) => m.toLowerCase().includes('dock')),
+                      ...propWarnings.filter((m) => m.toLowerCase().includes('dock')),
+                    ];
+                    const propOtherBlocking = propBlockingErrors.filter(
+                      (m) => !m.toLowerCase().includes('dock'),
+                    );
+                    const propOtherWarnings = propWarnings.filter(
+                      (m) => !m.toLowerCase().includes('dock'),
+                    );
+                    const propDiffs = propPreview?.diffs ?? [];
+
+                    const statusClasses =
+                      proposal.status === 'pending'
+                        ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                        : proposal.status === 'staged'
+                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                          : 'border-slate-600/50 bg-slate-800/60 text-slate-400';
+
+                    return (
+                      <div
+                        key={proposal.id}
+                        className="rounded border border-[#1e2a3d] bg-[#0b1019] p-4 space-y-3"
+                      >
+                        {/* Proposal Header */}
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="cad-num rounded border border-[#243349] bg-[#0e141f] px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-300">
+                                #{proposal.id}
+                              </span>
+                              <h3 className="text-sm font-semibold text-slate-100">
+                                {proposal.title}
+                              </h3>
+                              <span
+                                className={`rounded border px-2 py-0.5 font-mono text-[10px] uppercase ${statusClasses}`}
+                              >
+                                {proposal.status}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-400">
+                              <span className="inline-flex items-center gap-1 rounded border border-violet-500/35 bg-violet-500/10 px-1.5 py-0.5 text-[10px] text-violet-200">
+                                <Bot className="h-3 w-3" />
+                                {proposal.created_by}
+                              </span>
+                              <span title={proposal.created_at}>
+                                {formatRelativeAge(proposal.created_at)}
+                              </span>
+                              <span className="text-slate-600">·</span>
+                              <span className="cad-num text-slate-400">
+                                Snapshot #{proposal.source_snapshot_id}
+                              </span>
+                              <span className="text-slate-600">·</span>
+                              <span className="cad-num text-slate-400">
+                                {proposal.operations.length} op{proposal.operations.length === 1 ? '' : 's'}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Action buttons for pending proposals */}
+                          {proposal.status === 'pending' && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isActing}
+                                onClick={() => handleApproveAndStage(proposal)}
+                                className="inline-flex items-center gap-1.5 rounded border border-emerald-500/55 bg-emerald-500/20 px-3 py-1.5 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                {isActing ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <Check className="h-3.5 w-3.5" />
+                                )}
+                                Approve & Stage
+                              </button>
+
+                              {hasTimetableOp && (
+                                <button
+                                  type="button"
+                                  disabled={isActing}
+                                  onClick={() => handleOpenProposalInTimetableEditor(proposal)}
+                                  className="inline-flex items-center gap-1.5 rounded border border-sky-500/50 bg-sky-500/15 px-3 py-1.5 font-mono text-xs font-medium text-sky-200 transition hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-40"
+                                >
+                                  <Edit3 className="h-3.5 w-3.5" />
+                                  Open in Timetable Editor
+                                </button>
+                              )}
+
+                              <button
+                                type="button"
+                                disabled={isActing}
+                                onClick={() => handleDismissProposal(proposal)}
+                                className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 font-mono text-xs text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                <XCircle className="h-3.5 w-3.5" />
+                                Dismiss
+                              </button>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Rationale box */}
+                        <div className="rounded border border-[#1a2538] bg-[#080c12] px-3 py-2">
+                          <div className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                            Rationale
+                          </div>
+                          <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-slate-200">
+                            {proposal.rationale || 'No rationale provided.'}
+                          </p>
+                          {proposal.resolution_note && (
+                            <p className="mt-1.5 border-t border-[#1a2538] pt-1.5 font-mono text-[11px] text-slate-400">
+                              Resolution note: {proposal.resolution_note}
+                            </p>
+                          )}
+                        </div>
+
+                        {/* Snapshot drift warning */}
+                        {propPreview?.snapshot_drifted && (
+                          <div className="flex items-start gap-2 rounded border border-amber-500/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                            <span>
+                              <strong className="font-mono uppercase text-amber-300">
+                                Snapshot Drift:
+                              </strong>{' '}
+                              Proposed against snapshot #{proposal.source_snapshot_id}, while newer snapshot #{propPreview.latest_snapshot_id} is active. Approving will stage against your active snapshot (you can review diffs before exporting).
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Docked entity warnings */}
+                        {propDockedMessages.length > 0 && (
+                          <div className="rounded border border-rose-500/45 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                            <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase text-rose-300">
+                              <AlertTriangle className="h-3.5 w-3.5 text-rose-400" />
+                              <span>Docked Entity Warning</span>
+                            </div>
+                            <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs text-rose-200/90">
+                              {propDockedMessages.map((msg, i) => (
+                                <li key={`dock-${proposal.id}-${i}`}>{msg}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {/* Other preview blocking errors / warnings */}
+                        {propOtherBlocking.length > 0 && (
+                          <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                            <div className="font-mono text-[11px] font-semibold uppercase text-rose-300">
+                              Blocking Checks ({propOtherBlocking.length})
+                            </div>
+                            <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs">
+                              {propOtherBlocking.map((err, i) => (
+                                <li key={`pblk-${proposal.id}-${i}`}>{err}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {propOtherWarnings.length > 0 && (
+                          <div className="rounded border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                            <div className="font-mono text-[11px] font-semibold uppercase text-amber-300">
+                              Warnings ({propOtherWarnings.length})
+                            </div>
+                            <ul className="mt-1 list-disc space-y-0.5 pl-5 text-xs">
+                              {propOtherWarnings.map((w, i) => (
+                                <li key={`pwarn-${proposal.id}-${i}`}>{w}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                        {/* Proposed Operations Summary */}
+                        <div className="flex flex-wrap gap-1.5">
+                          {proposal.operations.map((op, opIdx) => {
+                            const meta = describeStagedOp(op);
+                            return (
+                              <div
+                                key={`pop-${proposal.id}-${opIdx}`}
+                                className="inline-flex items-center gap-1.5 rounded border border-[#1e2a3d] bg-[#0e141f] px-2 py-1 font-mono text-[11px] text-slate-200"
+                              >
+                                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-amber-300">
+                                  {meta.badge}
+                                </span>
+                                <span>{meta.title}</span>
+                                <span className="text-slate-500">({meta.detail})</span>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {/* Structured Before / After Diffs from Proposal Preview */}
+                        {propDiffs.length > 0 && (
+                          <div className="rounded border border-[#1e2a3d] bg-[#080c12]">
+                            <div className="flex items-center justify-between border-b border-[#1e2a3d] px-3 py-1.5">
+                              <span className="font-mono text-[10px] font-semibold uppercase text-slate-300">
+                                Proposed Before / After Diff ({propDiffs.length})
+                              </span>
+                              {propPreview && (
+                                <span
+                                  className={`font-mono text-[10px] ${
+                                    propPreview.can_export ? 'text-emerald-300' : 'text-amber-300'
+                                  }`}
+                                >
+                                  {propPreview.can_export ? 'Preview Clean' : 'Needs Review'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="divide-y divide-[#1a2538]">
+                              {propDiffs.map((diff, dIdx) => (
+                                <div
+                                  key={`pdiff-${proposal.id}-${dIdx}`}
+                                  className="space-y-1.5 px-3 py-2 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2">
+                                      <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
+                                        {diff.target_type}
+                                      </span>
+                                      <span className="font-medium text-slate-100">
+                                        {diff.target_name}
+                                      </span>
+                                      <code className="font-mono text-[11px] text-slate-400">
+                                        {diff.field}
+                                      </code>
+                                    </div>
+                                    {diff.warning && (
+                                      <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                                        {diff.warning}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                                    <div className="rounded border border-rose-500/25 bg-rose-500/5 px-2.5 py-1.5 font-mono text-[11px] text-rose-200">
+                                      <span className="mr-1.5 text-[10px] uppercase text-rose-400">
+                                        Before:
+                                      </span>
+                                      <span className="break-all">{formatDiffValue(diff.before)}</span>
+                                    </div>
+                                    <div className="rounded border border-emerald-500/25 bg-emerald-500/5 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200">
+                                      <span className="mr-1.5 text-[10px] uppercase text-emerald-400">
+                                        After:
+                                      </span>
+                                      <span className="break-all">{formatDiffValue(diff.after)}</span>
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           )}
 
           {tab === 'exports' && (

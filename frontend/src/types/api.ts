@@ -412,6 +412,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/patch/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Patch Proposals */
+        get: operations["list_patch_proposals_api_patch_proposals_get"];
+        put?: never;
+        /** Create Patch Proposal */
+        post: operations["create_patch_proposal_api_patch_proposals_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/patch/proposals/{proposal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update Patch Proposal */
+        patch: operations["update_patch_proposal_api_patch_proposals__proposal_id__patch"];
+        trace?: never;
+    };
     "/api/patch/export": {
         parameters: {
             query?: never;
@@ -1175,7 +1210,7 @@ export interface components {
              * Event Type
              * @enum {string}
              */
-            event_type: "snapshot_ingested" | "alert_updated" | "export_verified" | "watcher_error" | "heartbeat";
+            event_type: "snapshot_ingested" | "alert_updated" | "export_verified" | "proposal_created" | "proposal_updated" | "watcher_error" | "heartbeat";
             /** Timestamp */
             timestamp: string;
             /** Snapshot Id */
@@ -2815,6 +2850,69 @@ export interface components {
             affected_stations?: string[];
             /** Affected Platforms */
             affected_platforms?: string[];
+        };
+        /** PatchProposalCreateRequest */
+        PatchProposalCreateRequest: {
+            /** Title */
+            title: string;
+            /**
+             * Rationale
+             * @default
+             */
+            rationale: string;
+            /**
+             * Created By
+             * @default agent
+             */
+            created_by: string;
+            /** Source Snapshot Id */
+            source_snapshot_id?: number | null;
+            /** Operations */
+            operations: (components["schemas"]["PatchOpSetTimetable"] | components["schemas"]["PatchOpCloneTimetable"] | components["schemas"]["PatchOpFlipPlatformMode"] | components["schemas"]["PatchOpRenameTrain"] | components["schemas"]["PatchOpRenameStation"] | components["schemas"]["PatchOpSetSelfDriving"])[];
+        };
+        /** PatchProposalListResponse */
+        PatchProposalListResponse: {
+            /** Pending Count */
+            pending_count: number;
+            /** Proposals */
+            proposals?: components["schemas"]["PatchProposalRecord"][];
+        };
+        /** PatchProposalRecord */
+        PatchProposalRecord: {
+            /** Id */
+            id: number;
+            /** Title */
+            title: string;
+            /** Rationale */
+            rationale: string;
+            /** Created By */
+            created_by: string;
+            /** Source Snapshot Id */
+            source_snapshot_id: number;
+            /** Operations */
+            operations: (components["schemas"]["PatchOpSetTimetable"] | components["schemas"]["PatchOpCloneTimetable"] | components["schemas"]["PatchOpFlipPlatformMode"] | components["schemas"]["PatchOpRenameTrain"] | components["schemas"]["PatchOpRenameStation"] | components["schemas"]["PatchOpSetSelfDriving"])[];
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "staged" | "dismissed";
+            /** Resolution Note */
+            resolution_note?: string | null;
+            /** Created At */
+            created_at: string;
+            /** Updated At */
+            updated_at: string;
+            preview?: components["schemas"]["PatchPreviewResponse"] | null;
+        };
+        /** PatchProposalUpdateRequest */
+        PatchProposalUpdateRequest: {
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "pending" | "staged" | "dismissed";
+            /** Resolution Note */
+            resolution_note?: string | null;
         };
         /** PatchVerificationCheck */
         PatchVerificationCheck: {
@@ -5165,10 +5263,7 @@ export interface operations {
     optimize_train_loop_api_trains__train_id__optimize_loop_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-                "X-API-Key"?: string | null;
-            };
+            header?: never;
             path: {
                 train_id: string;
             };
@@ -5203,10 +5298,7 @@ export interface operations {
     preview_patch_api_patch_preview_post: {
         parameters: {
             query?: never;
-            header?: {
-                authorization?: string | null;
-                "X-API-Key"?: string | null;
-            };
+            header?: never;
             path?: never;
             cookie?: never;
         };
@@ -5223,6 +5315,111 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PatchPreviewResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_patch_proposals_api_patch_proposals_get: {
+        parameters: {
+            query?: {
+                status?: "pending" | "staged" | "dismissed" | "all";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PatchProposalListResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_patch_proposal_api_patch_proposals_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchProposalCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PatchProposalRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_patch_proposal_api_patch_proposals__proposal_id__patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                authorization?: string | null;
+                "X-API-Key"?: string | null;
+            };
+            path: {
+                proposal_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PatchProposalUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PatchProposalRecord"];
                 };
             };
             /** @description Validation Error */

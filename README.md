@@ -139,32 +139,47 @@ Standard Unraid Satisfactory Dedicated Server saves are owned by `nobody:users` 
 
 ## Antigravity Agent Integration (CLI, MCP Server & Skill)
 
-Satisfactory Mapper ships with zero-dependency Python 3 stdlib tooling so Antigravity agents (including a Phase 4 planner in another workspace) can inspect live save telemetry without installing extra Python packages. Both the CLI and MCP server are **strictly read-only / preview-only**: they never auto-export, auto-upload, or auto-load saves on the Dedicated Server.
+Satisfactory Mapper ships with zero-dependency Python 3 stdlib tooling so Antigravity agents (including a Phase 4 planner in another workspace) can inspect live save telemetry, curate Mapper metadata, and submit validated surgical patch proposals for human approval without installing extra Python packages. Both the CLI and MCP server **never** write, export, upload, or load `.sav` files on disk or on the Dedicated Server: metadata annotations and patch proposals are persisted strictly in Satisfactory Mapper's own SQLite database and local plan file.
 
 ### Zero-Dependency CLI (`scripts/mapper_cli.py`)
 
-Configure `MAPPER_URL` (default `http://localhost:8000`) and optional `MAPPER_API_KEY` (sent as `X-API-Key`):
+Configure `MAPPER_URL` (default `http://localhost:8000`) and optional `MAPPER_API_KEY` (sent as `X-API-Key` for mutating metadata/proposal endpoints; read-only compute endpoints like `optimize-train` and `preview-patch` do not require an API key):
 
 ```bash
 export MAPPER_URL="http://<unraid-ip>:8000"
 export MAPPER_API_KEY="your-key-if-configured"
 
-python3 scripts/mapper_cli.py triage --format md
+python3 scripts/mapper_cli.py triage --format md [--plan-only]
 python3 scripts/mapper_cli.py factory "rubber"
 python3 scripts/mapper_cli.py train "aluminum"
 python3 scripts/mapper_cli.py optimize-train <train_id> --mode car_simulated
-python3 scripts/mapper_cli.py balance --deficits-only
+python3 scripts/mapper_cli.py balance --deficits-only [--plan-only]
 python3 scripts/mapper_cli.py balance --item "Heavy Modular Frame"
 python3 scripts/mapper_cli.py power
 python3 scripts/mapper_cli.py plan-compare
 python3 scripts/mapper_cli.py preview-patch ops.json
+python3 scripts/mapper_cli.py propose-patch ops.json --title "Optimize Aluminum Loop" --rationale "Saves 1.2 min/loop"
+python3 scripts/mapper_cli.py proposals --status pending
+python3 scripts/mapper_cli.py dismiss-proposal 1 --reason "Superseded by revised loop"
 ```
 
 Pass `--json` on any subcommand for raw JSON output.
 
 ### Stdio MCP Server (`integrations/antigravity/mcp_server.py`)
 
-Implements MCP over newline-delimited JSON-RPC 2.0 on stdin/stdout using only Python 3 stdlib, exposing 10 read-only/preview tools: `get_triage_summary`, `list_factories`, `inspect_factory`, `list_trains`, `inspect_train`, `optimize_train_loop`, `get_item_balance`, `get_power_grid`, `get_plan_comparison`, and `preview_patch`.
+Implements MCP over newline-delimited JSON-RPC 2.0 on stdin/stdout using only Python 3 stdlib, exposing 17 safe tools:
+- **10 read-only telemetry & preview tools**: `get_triage_summary`, `list_factories`, `inspect_factory`, `list_trains`, `inspect_train`, `optimize_train_loop`, `get_item_balance`, `get_power_grid`, `get_plan_comparison`, and `preview_patch`.
+- **4 Mapper metadata & plan annotation tools** (Mapper SQLite / local plan JSON only): `set_factory_override`, `bulk_set_factory_overrides`, `set_station_override`, and `upload_plan`.
+- **3 patch proposal approval-inbox tools** (Mapper SQLite only): `propose_patch`, `list_patch_proposals`, and `dismiss_patch_proposal`.
+
+### Agent-to-Human Patch Approval Workflow
+
+Agents can safely propose timetable, platform-mode, rename, or self-driving fixes without ever touching a `.sav` file:
+
+1. **Simulate & verify**: Run `optimize_train_loop` (`POST /api/trains/{id}/optimize-loop`, read-only) and optionally `preview_patch` (`POST /api/patch/preview`, read-only) to confirm loop savings and inspect diffs.
+2. **Propose to approval inbox**: Call `propose_patch` (`POST /api/patch/proposals`, API-key protected). Mapper validates all operations through `preview_patches` (rejecting structural errors like invalid station IDs, >100 stops, or forbidden liquid platform flips while preserving docked/drift warnings), stores the proposal as `pending` in SQLite, and broadcasts an SSE `proposal_created` event.
+3. **Human review in Web UI**: Open the **Agent Proposals** tab inside the Patch Review modal to inspect the rationale, warnings, and live before/after diffs, then click **Approve & Stage**, **Open in Timetable Editor** (to tweak stops/filters first), or **Dismiss**.
+4. **Manual export & offline test gate**: Staged proposals follow the standard verified `.sav` export, mandatory offline local Windows client load test, and `LoadSaveGame=false` server upload workflow below.
 
 ### Opt-In Skill & MCP Config Installer
 

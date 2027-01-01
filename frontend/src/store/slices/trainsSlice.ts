@@ -1,25 +1,31 @@
 import type { StateCreator } from 'zustand';
-import type { components } from '../../types/api';
+import type { PatchOperation, TimetableStopInput } from '../../api/client';
 
-export type StagedPatchOperation =
-  | components['schemas']['PatchOpSetTimetable']
-  | components['schemas']['PatchOpCloneTimetable']
-  | components['schemas']['PatchOpFlipPlatformMode']
-  | components['schemas']['PatchOpRenameTrain']
-  | components['schemas']['PatchOpRenameStation']
-  | components['schemas']['PatchOpSetSelfDriving'];
+export type StagedPatchOperation = PatchOperation;
+
+export interface PendingDraftTimetable {
+  trainId: string;
+  stops: TimetableStopInput[];
+  proposalId: number;
+  proposalTitle: string;
+}
 
 export interface TrainsSlice {
   stagedSourceSnapshotId: number | null;
   stagedOperations: StagedPatchOperation[];
   patchReviewOpen: boolean;
   optimizerMode: 'cyclic' | 'car_simulated';
+  pendingProposalCount: number;
+  pendingDraftTimetable: PendingDraftTimetable | null;
   stageOperation: (snapshotId: number, op: StagedPatchOperation) => void;
+  stageOperationsBatch: (snapshotId: number, ops: StagedPatchOperation[]) => void;
   removeStagedOperation: (index: number) => void;
   clearStagedOperations: () => void;
   rebaseStagedSnapshot: (snapshotId: number) => void;
   setPatchReviewOpen: (open: boolean) => void;
   setOptimizerMode: (mode: 'cyclic' | 'car_simulated') => void;
+  setPendingProposalCount: (count: number) => void;
+  setPendingDraftTimetable: (draft: PendingDraftTimetable | null) => void;
 }
 
 function getOperationDedupeKey(op: StagedPatchOperation): string {
@@ -44,6 +50,8 @@ export const createTrainsSlice: StateCreator<TrainsSlice, [], [], TrainsSlice> =
   stagedOperations: [],
   patchReviewOpen: false,
   optimizerMode: 'car_simulated',
+  pendingProposalCount: 0,
+  pendingDraftTimetable: null,
   stageOperation: (snapshotId, op) =>
     set((state) => {
       const key = getOperationDedupeKey(op);
@@ -54,6 +62,26 @@ export const createTrainsSlice: StateCreator<TrainsSlice, [], [], TrainsSlice> =
         existingIdx >= 0
           ? state.stagedOperations.map((item, idx) => (idx === existingIdx ? op : item))
           : [...state.stagedOperations, op];
+      return {
+        stagedSourceSnapshotId: state.stagedSourceSnapshotId ?? snapshotId,
+        stagedOperations: nextOps,
+      };
+    }),
+  stageOperationsBatch: (snapshotId, ops) =>
+    set((state) => {
+      if (ops.length === 0) return state;
+      const nextOps = [...state.stagedOperations];
+      for (const op of ops) {
+        const key = getOperationDedupeKey(op);
+        const existingIdx = nextOps.findIndex(
+          (item) => getOperationDedupeKey(item) === key,
+        );
+        if (existingIdx >= 0) {
+          nextOps[existingIdx] = op;
+        } else {
+          nextOps.push(op);
+        }
+      }
       return {
         stagedSourceSnapshotId: state.stagedSourceSnapshotId ?? snapshotId,
         stagedOperations: nextOps,
@@ -79,4 +107,7 @@ export const createTrainsSlice: StateCreator<TrainsSlice, [], [], TrainsSlice> =
     })),
   setPatchReviewOpen: (patchReviewOpen) => set({ patchReviewOpen }),
   setOptimizerMode: (optimizerMode) => set({ optimizerMode }),
+  setPendingProposalCount: (pendingProposalCount) =>
+    set({ pendingProposalCount: Math.max(0, pendingProposalCount) }),
+  setPendingDraftTimetable: (pendingDraftTimetable) => set({ pendingDraftTimetable }),
 });

@@ -9,6 +9,7 @@ Implements Section 6 of the architecture plan:
 - factory_overrides
 - alert_mutes
 - export_audit_log (with source_snapshot_id and local_client_tested)
+- patch_proposals (agent-proposed surgical patches for human approval inbox)
 - app_settings (forbids storing server API tokens or secrets)
 """
 
@@ -163,6 +164,26 @@ MIGRATIONS: list[tuple[int, str]] = [
             notes TEXT,
             updated_at TEXT NOT NULL
         );
+        """,
+    ),
+    (
+        3,
+        """
+        CREATE TABLE IF NOT EXISTS patch_proposals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            rationale TEXT NOT NULL DEFAULT '',
+            created_by TEXT NOT NULL DEFAULT 'agent',
+            source_snapshot_id INTEGER NOT NULL,
+            operations_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            resolution_note TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_patch_proposals_status
+            ON patch_proposals (status);
         """,
     ),
 ]
@@ -841,6 +862,103 @@ class Database:
             if cur.rowcount == 0:
                 return None
         return self.get_export(export_id)
+
+    # ------------------------------------------------------------------
+    # Patch Proposals (Human Approval Inbox)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_patch_proposal(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["id"] = int(d["id"])
+        d["source_snapshot_id"] = int(d["source_snapshot_id"])
+        d["operations"] = json.loads(d["operations_json"])
+        return d
+
+    def create_patch_proposal(
+        self,
+        *,
+        title: str,
+        rationale: str = "",
+        created_by: str = "agent",
+        source_snapshot_id: int,
+        operations: list[dict[str, Any]],
+        status: str = "pending",
+        resolution_note: str | None = None,
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO patch_proposals (
+                    title, rationale, created_by, source_snapshot_id,
+                    operations_json, status, resolution_note, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    title,
+                    rationale,
+                    created_by,
+                    int(source_snapshot_id),
+                    _dumps(operations),
+                    status,
+                    resolution_note,
+                    now,
+                    now,
+                ),
+            )
+            proposal_id = int(cur.lastrowid)
+        result = self.get_patch_proposal(proposal_id)
+        assert result is not None
+        return result
+
+    def list_patch_proposals(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if status is None or status == "all":
+                rows = conn.execute(
+                    "SELECT * FROM patch_proposals ORDER BY id DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM patch_proposals WHERE status = ? ORDER BY id DESC",
+                    (status,),
+                ).fetchall()
+            return [self._row_to_patch_proposal(r) for r in rows]
+
+    def get_patch_proposal(self, proposal_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM patch_proposals WHERE id = ?",
+                (int(proposal_id),),
+            ).fetchone()
+            return self._row_to_patch_proposal(row) if row else None
+
+    def update_patch_proposal(
+        self,
+        proposal_id: int,
+        status: str,
+        resolution_note: str | None = None,
+    ) -> dict[str, Any] | None:
+        now = _utc_now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE patch_proposals
+                SET status = ?, resolution_note = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, resolution_note, now, int(proposal_id)),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get_patch_proposal(proposal_id)
+
+    def count_pending_patch_proposals(self) -> int:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM patch_proposals WHERE status = 'pending'"
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
 
     # ------------------------------------------------------------------
     # App Settings (strictly forbids storing server API tokens)

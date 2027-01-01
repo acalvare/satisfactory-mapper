@@ -129,6 +129,14 @@ export type TrainDetail = Omit<Schemas['TrainDetail'], 'stops'> & {
 };
 export type OptimizeLoopRequest = Schemas['OptimizeLoopRequest'];
 export type OptimizeLoopResponse = Schemas['OptimizeLoopResponse'];
+export type PatchOperation =
+  | Schemas['PatchOpSetTimetable']
+  | Schemas['PatchOpCloneTimetable']
+  | Schemas['PatchOpFlipPlatformMode']
+  | Schemas['PatchOpRenameTrain']
+  | Schemas['PatchOpRenameStation']
+  | Schemas['PatchOpSetSelfDriving'];
+export type TimetableStopInput = Schemas['TimetableStopDetail'];
 export type PatchPreviewRequest = Schemas['PatchPreviewRequest'];
 export type PatchPreviewResponse = Schemas['PatchPreviewResponse'];
 export type PatchExportRequest = Schemas['PatchExportRequest'];
@@ -136,6 +144,18 @@ export type PatchExportResponse = Schemas['PatchExportResponse'];
 export type ExportAuditListResponse = Schemas['ExportAuditListResponse'];
 export type ExportAuditRecord = Schemas['ExportAuditRecord'];
 export type MarkTestedRequest = Schemas['MarkTestedRequest'];
+
+export type PatchProposalRecord = Schemas['PatchProposalRecord'];
+export type PatchProposalStatus = PatchProposalRecord['status'];
+export type PatchProposalListResponse = Schemas['PatchProposalListResponse'];
+export type PatchProposalCreateRequest = Omit<
+  Schemas['PatchProposalCreateRequest'],
+  'rationale' | 'created_by'
+> & {
+  rationale?: string;
+  created_by?: string;
+};
+export type PatchProposalUpdateRequest = Schemas['PatchProposalUpdateRequest'];
 export type BalanceSheetResponse = Schemas['BalanceSheetResponse'] & {
   plan_only?: boolean;
 };
@@ -165,7 +185,13 @@ export type TriageResponse = Schemas['TriageResponse'] & {
   plan_only?: boolean;
 };
 export type PlanCompareResponse = Schemas['PlanCompareResponse'];
-export type EventPayload = Schemas['EventPayload'];
+export type MapperEventType =
+  | Schemas['EventPayload']['event_type']
+  | 'proposal_created'
+  | 'proposal_updated';
+export type EventPayload = Omit<Schemas['EventPayload'], 'event_type'> & {
+  event_type: MapperEventType;
+};
 export type CatalogUploadResponse = Schemas['CatalogUploadResponse'];
 export type TerrainMapUploadResponse = Schemas['TerrainMapUploadResponse'];
 export type ResourceLookupUploadResponse = Schemas['ResourceLookupUploadResponse'];
@@ -490,6 +516,32 @@ export const api = {
       { method: 'POST', body, signal },
     ),
 
+  getPatchProposals: (
+    status: PatchProposalStatus | 'all' = 'pending',
+    signal?: AbortSignal,
+  ) =>
+    requestJson<PatchProposalListResponse>(
+      `/api/patch/proposals${buildQuery({ status })}`,
+      { signal },
+    ),
+
+  createPatchProposal: (body: PatchProposalCreateRequest, signal?: AbortSignal) =>
+    requestJson<PatchProposalRecord>('/api/patch/proposals', {
+      method: 'POST',
+      body,
+      signal,
+    }),
+
+  updatePatchProposal: (
+    proposalId: number,
+    body: PatchProposalUpdateRequest,
+    signal?: AbortSignal,
+  ) =>
+    requestJson<PatchProposalRecord>(
+      `/api/patch/proposals/${encodeURIComponent(String(proposalId))}`,
+      { method: 'PATCH', body, signal },
+    ),
+
   // Observability Suite
   getBalanceSheet: (
     params?: { hide_legacy?: boolean; plan_only?: boolean },
@@ -562,10 +614,12 @@ export interface UseEventStreamResult {
   reconnectAttempt: number;
 }
 
-const KNOWN_SSE_EVENT_NAMES: ReadonlyArray<EventPayload['event_type']> = [
+const KNOWN_SSE_EVENT_NAMES: ReadonlyArray<MapperEventType> = [
   'snapshot_ingested',
   'alert_updated',
   'export_verified',
+  'proposal_created',
+  'proposal_updated',
   'watcher_error',
   'heartbeat',
 ];
