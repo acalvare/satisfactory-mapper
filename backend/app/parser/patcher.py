@@ -35,6 +35,7 @@ import json
 import math
 import re
 import shutil
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +43,10 @@ from typing import Any
 
 from app.infra.catalog import GameCatalog
 from app.schemas import (
+    ConsistAlignmentWarning,
+    DockingRuleSetSchema,
+    ItemThroughputImpact,
+    MainlineObstructionWarning,
     PatchDiffItem,
     PatchExportRequest,
     PatchExportResponse,
@@ -54,8 +59,11 @@ from app.schemas import (
     PatchOperation,
     PatchPreviewRequest,
     PatchPreviewResponse,
+    PatchTrainRouteMetrics,
     PatchVerificationCheck,
     TimetableStopDetail,
+    UnreachableLegSchema,
+    Vec2M,
 )
 
 from .domain_extract import (
@@ -72,6 +80,7 @@ from .domain_extract import (
     extract_train_stations,
     extract_trains,
     short_class_name,
+    unreal_cm_to_m,
 )
 from .reader import ObjRef
 from .save_model import SaveWorld
@@ -460,6 +469,551 @@ def _rule_equal(a: DockingRuleSetData, b: DockingRuleSetData) -> bool:
     )
 
 
+@dataclass(slots=True)
+class _GuardrailBayInfo:
+    bay_index: int
+    platform_actor_id: str | None
+    kind: str
+    mode: str
+    item_class: str | None
+    item_name: str | None
+
+
+def _build_station_bays_for_guardrails(
+    world: SaveWorld,
+    catalog: GameCatalog,
+    ctx: _WorldPatchContext,
+    trains_analysis: Any | None,
+    working_platform_load_mode: dict[str, bool | None],
+) -> tuple[dict[str, list[_GuardrailBayInfo]], dict[str, tuple[str, str]]]:
+    """Build station identifier -> bay list and station identifier -> (station_id, name)."""
+    bays_by_key: dict[str, list[_GuardrailBayInfo]] = {}
+    sid_name_by_key: dict[str, tuple[str, str]] = {}
+
+    if trains_analysis is not None and getattr(trains_analysis, "stations", None):
+        for st in trains_analysis.stations:
+            plat_by_idx = {p.bay_index: p for p in getattr(st, "platforms", [])}
+            bays: list[_GuardrailBayInfo] = []
+            for chip in getattr(st, "bay_strip", []):
+                plat = plat_by_idx.get(chip.bay_index)
+                p_aid = plat.actor_id if plat is not None else None
+                mode = chip.mode
+                if p_aid and p_aid in working_platform_load_mode and chip.kind != "empty":
+                    w_mode = working_platform_load_mode[p_aid]
+                    if w_mode is not None:
+                        mode = "load" if w_mode else "unload"
+                bays.append(
+                    _GuardrailBayInfo(
+                        bay_index=int(chip.bay_index),
+                        platform_actor_id=p_aid,
+                        kind=str(chip.kind),
+                        mode=str(mode),
+                        item_class=chip.item_class,
+                        item_name=chip.item_name,
+                    )
+                )
+            pair = (st.station_id, st.name)
+            for k in (st.identifier_path, st.station_id, st.actor_id):
+                if k:
+                    bays_by_key[k] = bays
+                    sid_name_by_key[k] = pair
+                    short_k = short_class_name(k)
+                    if short_k:
+                        bays_by_key.setdefault(short_k, bays)
+                        sid_name_by_key.setdefault(short_k, pair)
+        return bays_by_key, sid_name_by_key
+
+    # Lightweight fallback when trains_analysis is not passed: decode platform inventories directly
+    raw_plats = extract_train_platforms(world, include_inventories=True)
+    plat_by_id = {p.actor_id: p for p in raw_plats}
+    for st in ctx.stations:
+        sid = short_class_name(st.actor_id)
+        pair = (sid, st.name)
+        bays = []
+        for bay_idx, plat_aid in enumerate(st.platform_chain, start=1):
+            plat = plat_by_id.get(plat_aid)
+            if plat is None:
+                continue
+            kind = "fluid" if plat.platform_kind == "liquid" else plat.platform_kind
+            is_load = working_platform_load_mode.get(plat.actor_id, plat.is_in_load_mode)
+            mode = (
+                "empty"
+                if (kind == "empty" or is_load is None)
+                else ("load" if is_load else "unload")
+            )
+            item_cls: str | None = None
+            item_name: str | None = None
+            if kind != "empty" and plat.inventory:
+                top = max(plat.inventory, key=lambda x: x.quantity)
+                item_cls = top.item_short_class
+                try:
+                    item_name = str(catalog.get_item(item_cls).get("display_name", item_cls))
+                except Exception:
+                    item_name = item_cls
+            bays.append(
+                _GuardrailBayInfo(
+                    bay_index=bay_idx,
+                    platform_actor_id=plat.actor_id,
+                    kind=kind,
+                    mode=mode,
+                    item_class=item_cls,
+                    item_name=item_name,
+                )
+            )
+        for k in (st.identifier_path, sid, st.actor_id):
+            if k:
+                bays_by_key[k] = bays
+                sid_name_by_key[k] = pair
+                short_k = short_class_name(k)
+                if short_k:
+                    bays_by_key.setdefault(short_k, bays)
+                    sid_name_by_key.setdefault(short_k, pair)
+    return bays_by_key, sid_name_by_key
+
+
+def _reachable_wagon_bay_indices(train: TrainData) -> set[int]:
+    """Return all station bay indices (>=1) reachable by a freight wagon on this train.
+
+    Models lead locomotives, multiple lead locomotives, rear locomotives, and push-pull
+    reverse docking slot mapping.
+    """
+    n_veh = len(train.vehicles)
+    forward = {
+        idx
+        for idx, v in enumerate(train.vehicles)
+        if idx >= 1 and v.vehicle_kind == "freight_wagon"
+    }
+    if not train.is_push_pull:
+        return forward
+    reverse = {
+        n_veh - 1 - idx
+        for idx, v in enumerate(train.vehicles)
+        if v.vehicle_kind == "freight_wagon" and (n_veh - 1 - idx) >= 1
+    }
+    return forward | reverse
+
+
+def _compute_stops_route_metrics(
+    stops: list[TimetableStopData],
+    rail_graph: Any,
+    *,
+    is_push_pull: bool,
+    load_cycle_sec: float,
+    sid_name_by_key: dict[str, tuple[str, str]],
+) -> tuple[float, float, list[UnreachableLegSchema]]:
+    """Compute directed loop distance (m), estimated loop time (min), and unreachable legs."""
+    from app.analysis.trains import _estimate_loop_time_min, _schema_rule_from_data
+
+    n = len(stops)
+    if n < 2:
+        return 0.0, 0.0, []
+
+    leg_dists: list[float] = []
+    unreachable: list[UnreachableLegSchema] = []
+    total_m = 0.0
+    rules: list[DockingRuleSetSchema] = [_schema_rule_from_data(s.docking_rule_set) for s in stops]
+
+    for i in range(n):
+        nxt = (i + 1) % n
+        src_ident = stops[i].station_identifier_path
+        dst_ident = stops[nxt].station_identifier_path
+        src_sid, src_name = sid_name_by_key.get(
+            src_ident, (short_class_name(src_ident), short_class_name(src_ident))
+        )
+        dst_sid, dst_name = sid_name_by_key.get(
+            dst_ident, (short_class_name(dst_ident), short_class_name(dst_ident))
+        )
+        path = rail_graph.shortest_path(
+            src_sid,
+            dst_sid,
+            allow_reverse_departure=is_push_pull,
+            include_polyline=False,
+        )
+        if path is None:
+            leg_dists.append(0.0)
+            unreachable.append(
+                UnreachableLegSchema(
+                    from_station_id=src_sid,
+                    from_station_name=src_name,
+                    to_station_id=dst_sid,
+                    to_station_name=dst_name,
+                    reason="no directed rail path",
+                )
+            )
+        else:
+            total_m += path.distance_m
+            leg_dists.append(path.distance_m)
+
+    est_min = _estimate_loop_time_min(leg_dists, rules, load_cycle_sec)
+    return round(total_m, 2), est_min, unreachable
+
+
+def _check_consist_alignment_for_train(
+    train: TrainData,
+    train_name: str,
+    stops: list[TimetableStopData],
+    bays_by_key: dict[str, list[_GuardrailBayInfo]],
+    sid_name_by_key: dict[str, tuple[str, str]],
+    catalog: GameCatalog,
+) -> list[ConsistAlignmentWarning]:
+    """Run full vehicle-slot consist alignment against every stop's bays and active filters."""
+    from app.analysis.trains import _classify_filter, _safe_item_display_name, canonical_train_id
+
+    tid = canonical_train_id(train.actor_id)
+    reachable_bays = _reachable_wagon_bay_indices(train)
+    reachable_sorted = sorted(reachable_bays)
+    emitted: list[ConsistAlignmentWarning] = []
+    seen_keys: set[tuple[str, int, int, str | None]] = set()
+
+    def describe_unreachability(bay_idx: int) -> str:
+        if bay_idx < len(train.vehicles) and train.vehicles[bay_idx].vehicle_kind == "locomotive":
+            return (
+                f"slot {bay_idx} is occupied by a locomotive in consist {train.consist}, "
+                "not a freight wagon"
+            )
+        if reachable_sorted:
+            slots_str = ", ".join(str(s) for s in reachable_sorted)
+            return f"consist {train.consist} only aligns freight wagons to bay slot(s) {slots_str}"
+        return f"consist {train.consist} has no freight wagons"
+
+    def record_warning(
+        *,
+        st_sid: str,
+        st_name: str,
+        stop_idx: int,
+        bay_idx: int,
+        item_cls: str | None,
+        item_name: str | None,
+        side: str,
+    ) -> None:
+        key = (st_sid, stop_idx, bay_idx, item_cls)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        item_label = item_name or (
+            _safe_item_display_name(catalog, item_cls) if item_cls else "cargo"
+        )
+        reason = describe_unreachability(bay_idx)
+        msg = (
+            f"Train {train_name!r} ({train.consist}, {train.wagon_count} wagon(s)) "
+            f"cannot {side} {item_label} at stop {stop_idx} ({st_name}) Bay {bay_idx}: {reason}."
+        )
+        emitted.append(
+            ConsistAlignmentWarning(
+                train_id=tid,
+                train_name=train_name,
+                station_id=st_sid,
+                station_name=st_name,
+                stop_index=stop_idx,
+                wagon_count=train.wagon_count,
+                bay_index=bay_idx,
+                item_class=item_cls,
+                item_name=item_label if item_cls else None,
+                message=msg,
+            )
+        )
+
+    for stop in stops:
+        ident = stop.station_identifier_path
+        st_sid, st_name = sid_name_by_key.get(
+            ident, (short_class_name(ident), short_class_name(ident))
+        )
+        station_bays = bays_by_key.get(ident) or bays_by_key.get(st_sid) or []
+        if not station_bays:
+            continue
+
+        rule = stop.docking_rule_set
+        l_kind, l_items = _classify_filter(rule.load_filter_descriptors)
+        u_kind, u_items = _classify_filter(rule.unload_filter_descriptors)
+
+        for side, f_kind, f_items in (
+            ("load", l_kind, l_items),
+            ("unload", u_kind, u_items),
+        ):
+            if f_kind == "none":
+                continue
+            mode_bays = [b for b in station_bays if b.mode == side]
+            if not mode_bays:
+                continue
+            reachable_mode_bays = [b for b in mode_bays if b.bay_index in reachable_bays]
+            unreachable_mode_bays = [b for b in mode_bays if b.bay_index not in reachable_bays]
+            if not unreachable_mode_bays:
+                continue
+
+            if f_kind == "explicit":
+                for item_cls in f_items:
+                    item_bays = [b for b in mode_bays if b.item_class == item_cls]
+                    if item_bays:
+                        if not any(b.bay_index in reachable_bays for b in item_bays):
+                            for b in item_bays:
+                                record_warning(
+                                    st_sid=st_sid,
+                                    st_name=st_name,
+                                    stop_idx=stop.stop_index,
+                                    bay_idx=b.bay_index,
+                                    item_cls=item_cls,
+                                    item_name=b.item_name,
+                                    side=side,
+                                )
+                    elif not reachable_mode_bays:
+                        # All active bays for this side are empty and outside reachable slots
+                        for b in unreachable_mode_bays:
+                            record_warning(
+                                st_sid=st_sid,
+                                st_name=st_name,
+                                stop_idx=stop.stop_index,
+                                bay_idx=b.bay_index,
+                                item_cls=item_cls,
+                                item_name=_safe_item_display_name(catalog, item_cls),
+                                side=side,
+                            )
+            else:
+                # Filter is ALL ([])
+                reachable_items = {
+                    b.item_class for b in reachable_mode_bays if b.item_class is not None
+                }
+                for b in unreachable_mode_bays:
+                    if b.item_class is not None:
+                        if b.item_class not in reachable_items:
+                            record_warning(
+                                st_sid=st_sid,
+                                st_name=st_name,
+                                stop_idx=stop.stop_index,
+                                bay_idx=b.bay_index,
+                                item_cls=b.item_class,
+                                item_name=b.item_name,
+                                side=side,
+                            )
+                    elif not reachable_mode_bays:
+                        record_warning(
+                            st_sid=st_sid,
+                            st_name=st_name,
+                            stop_idx=stop.stop_index,
+                            bay_idx=b.bay_index,
+                            item_cls=None,
+                            item_name=None,
+                            side=side,
+                        )
+
+    return emitted
+
+
+def _extract_train_unload_deliveries(
+    train: TrainData,
+    stops: list[TimetableStopData],
+    bays_by_key: dict[str, list[_GuardrailBayInfo]],
+    sid_name_by_key: dict[str, tuple[str, str]],
+    *,
+    seed_slot_items: dict[int, set[str]] | None = None,
+) -> dict[str, tuple[int, set[str]]]:
+    """Return `item_short_class -> (cars_for_item, set_of_unload_station_ids)` for a train's stops."""
+    from app.analysis.trains import _classify_filter, _filter_allows_item
+
+    if len(stops) < 2:
+        return {}
+
+    reachable_bays = _reachable_wagon_bay_indices(train)
+    if not reachable_bays:
+        return {}
+
+    # Pass 1: infer which items are loaded into each wagon slot along this timetable
+    slot_loaded_items: dict[int, set[str]] = {
+        s: set(seed_slot_items.get(s, ())) if seed_slot_items else set()
+        for s in reachable_bays
+    }
+    for stop in stops:
+        ident = stop.station_identifier_path
+        st_sid, _ = sid_name_by_key.get(
+            ident, (short_class_name(ident), short_class_name(ident))
+        )
+        station_bays = bays_by_key.get(ident) or bays_by_key.get(st_sid) or []
+        rule = stop.docking_rule_set
+        l_kind, l_items = _classify_filter(rule.load_filter_descriptors)
+        if l_kind == "none":
+            continue
+        for b in station_bays:
+            if b.mode != "load" or b.bay_index not in reachable_bays:
+                continue
+            if b.item_class and _filter_allows_item(rule.load_filter_descriptors, b.item_class):
+                slot_loaded_items[b.bay_index].add(b.item_class)
+            elif b.item_class is None and l_kind == "explicit" and len(l_items) == 1:
+                slot_loaded_items[b.bay_index].add(l_items[0])
+
+    # Pass 2: collect consumer (UNLOAD) stations and freight car slots per unloaded item
+    item_slots: dict[str, set[int]] = {}
+    item_unload_sids: dict[str, set[str]] = {}
+    for stop in stops:
+        ident = stop.station_identifier_path
+        st_sid, _ = sid_name_by_key.get(
+            ident, (short_class_name(ident), short_class_name(ident))
+        )
+        station_bays = bays_by_key.get(ident) or bays_by_key.get(st_sid) or []
+        rule = stop.docking_rule_set
+        u_kind, u_items = _classify_filter(rule.unload_filter_descriptors)
+        if u_kind == "none":
+            continue
+        for b in station_bays:
+            if b.mode != "unload" or b.bay_index not in reachable_bays:
+                continue
+            unloaded: list[str] = []
+            if b.item_class and _filter_allows_item(rule.unload_filter_descriptors, b.item_class):
+                unloaded = [b.item_class]
+            elif b.item_class is None:
+                carried = slot_loaded_items.get(b.bay_index, set())
+                if u_kind == "explicit":
+                    matched = [it for it in u_items if it in carried]
+                    if matched:
+                        unloaded = matched
+                    elif len(u_items) == 1:
+                        unloaded = list(u_items)
+                else:
+                    unloaded = sorted(carried)
+            for item_cls in unloaded:
+                item_slots.setdefault(item_cls, set()).add(b.bay_index)
+                item_unload_sids.setdefault(item_cls, set()).add(st_sid)
+
+    return {
+        item_cls: (len(slots), item_unload_sids[item_cls])
+        for item_cls, slots in item_slots.items()
+        if slots and item_unload_sids.get(item_cls)
+    }
+
+
+def _compute_required_demand_for_consumer_stations(
+    item_cls: str,
+    consumer_sids: set[str],
+    sid_name_by_key: dict[str, tuple[str, str]],
+    factories_result: Any | None,
+    plan_compare: Any | None,
+) -> float:
+    """Sum factory consumer demand (items/min or m3/min) for `item_cls` across `consumer_sids`.
+
+    Deduplicates per unique factory so a factory with multiple attached stations is
+    never double-counted, and supplements from `plan_compare` when available.
+    """
+    from app.analysis.trains import _extract_factory_demand_by_station
+
+    required = 0.0
+    if factories_result is not None:
+        all_facs = (
+            getattr(factories_result, "all_factories", None)
+            or getattr(factories_result, "factories", None)
+        )
+        if all_facs is None and isinstance(factories_result, list):
+            all_facs = factories_result
+
+        if all_facs:
+            matched_fac_ids: set[str] = set()
+            s2f = getattr(factories_result, "station_to_factory", None) or {}
+            fac_by_id: dict[str, Any] = {}
+            for fac in all_facs:
+                fid = str(getattr(fac, "factory_id", "") or id(fac))
+                fac_by_id[fid] = fac
+                serving = list(getattr(fac, "serving_stations", None) or [])
+                attached = list(getattr(fac, "attached_station_ids", None) or [])
+                fac_sids = {short_class_name(str(ref)) for ref in serving + attached if ref}
+                fac_sids.update(str(ref) for ref in serving + attached if ref)
+                if fac_sids & consumer_sids:
+                    matched_fac_ids.add(fid)
+
+            for sid in consumer_sids:
+                fid = s2f.get(sid) or s2f.get(short_class_name(sid))
+                if fid and str(fid) in fac_by_id:
+                    matched_fac_ids.add(str(fid))
+
+            for fid in matched_fac_ids:
+                fac = fac_by_id[fid]
+                for ir in getattr(fac, "inputs", None) or []:
+                    if short_class_name(getattr(ir, "item_class", "")) == item_cls:
+                        rate = float(
+                            getattr(ir, "max_rate_per_min", None)
+                            or getattr(ir, "rate_per_min", 0.0)
+                            or 0.0
+                        )
+                        if rate > 0.0:
+                            required += rate
+        else:
+            dem_by_st = _extract_factory_demand_by_station(factories_result)
+            for sid in consumer_sids:
+                _, st_name = sid_name_by_key.get(sid, (sid, sid))
+                st_dem = dem_by_st.get(sid) or dem_by_st.get(st_name) or {}
+                required += float(st_dem.get(item_cls, 0.0))
+
+    # Supplement with active plan targets if factory demand was unavailable
+    if required <= 0.0 and plan_compare is not None:
+        for gt in getattr(plan_compare, "global_targets", None) or []:
+            if short_class_name(getattr(gt, "item_class", "")) == item_cls:
+                target = float(getattr(gt, "target_net_per_min", 0.0) or 0.0)
+                if target > required:
+                    required = target
+
+    return round(required, 2)
+
+
+def _expand_undirected_signal_block(
+    rail_graph: Any,
+    seed_tracks: set[str],
+) -> set[str]:
+    """Expand seed track actor IDs within the same signal block, bounded by rail signals."""
+    if not seed_tracks:
+        return set()
+    sig_pairs: set[tuple[str, str]] = (
+        set(getattr(rail_graph, "allowed_signal_transitions", ()))
+        | set(getattr(rail_graph, "blocked_transitions", ()))
+    )
+    sig_pairs |= {(b, a) for a, b in list(sig_pairs)}
+
+    tracks = getattr(rail_graph, "tracks", {})
+    conns = getattr(rail_graph, "connections", {})
+    conn_to_track = getattr(rail_graph, "_conn_to_track", {})
+
+    visited: set[str] = set(seed_tracks)
+    queue: deque[str] = deque(seed_tracks)
+    while queue:
+        tid = queue.popleft()
+        tr_obj = tracks.get(tid)
+        if tr_obj is None:
+            continue
+        for c_id in (tr_obj.connection_0, tr_obj.connection_1):
+            if not c_id:
+                continue
+            c_obj = conns.get(c_id)
+            if c_obj is None:
+                continue
+            for nb_c in c_obj.connected_components:
+                if (c_id, nb_c) in sig_pairs:
+                    continue
+                nb_tid = conn_to_track.get(nb_c)
+                if nb_tid and nb_tid not in visited:
+                    visited.add(nb_tid)
+                    queue.append(nb_tid)
+    return visited
+
+
+def _compute_train_traversed_tracks(
+    rail_graph: Any,
+    stops: list[TimetableStopData],
+    *,
+    is_push_pull: bool,
+) -> set[str]:
+    """Compute all track actor IDs traversed along a train's directed cyclic loop."""
+    n = len(stops)
+    if n < 2:
+        return set()
+    traversed: set[str] = set()
+    for i in range(n):
+        nxt = (i + 1) % n
+        path = rail_graph.shortest_path(
+            stops[i].station_identifier_path,
+            stops[nxt].station_identifier_path,
+            allow_reverse_departure=is_push_pull,
+            include_polyline=False,
+        )
+        if path is not None:
+            traversed.update(path.track_ids)
+    return traversed
+
+
 # ---------------------------------------------------------------------------
 # Patch compilation (shared by preview_patches and export_patched_save)
 # ---------------------------------------------------------------------------
@@ -475,6 +1029,10 @@ def _compile_patch_plan(
     latest_snapshot_id: int | None = None,
     base_save_timestamp: str | None = None,
     build_payloads: bool = True,
+    rail_graph: Any | None = None,
+    trains_analysis: Any | None = None,
+    factories_result: Any | None = None,
+    plan_compare: Any | None = None,
 ) -> _CompiledPatchPlan:
     ctx = _WorldPatchContext(world, catalog)
 
@@ -523,6 +1081,17 @@ def _compile_patch_plan(
         return ed
 
     # Working state so chained ops (e.g. set_timetable then clone_timetable) see updated state
+    original_timetables: dict[str, list[TimetableStopData]] = {
+        tr.timetable.actor_id: list(tr.timetable.stops)
+        for tr in ctx.trains
+        if tr.timetable is not None
+    }
+    original_self_driving: dict[str, bool] = {
+        tr.actor_id: tr.is_self_driving_enabled for tr in ctx.trains
+    }
+    timetable_mutated_trains: list[str] = []
+    self_driving_mutated_trains: list[str] = []
+
     working_timetables: dict[str, TimetableData] = {
         tr.timetable.actor_id: TimetableData(
             actor_id=tr.timetable.actor_id,
@@ -729,6 +1298,8 @@ def _compile_patch_plan(
             expected_current_stop=new_current_stop,
             expected_stops=compiled_stops,
         )
+        if train.actor_id not in timetable_mutated_trains:
+            timetable_mutated_trains.append(train.actor_id)
         mark_train(train.actor_id)
 
     # Process every operation in order
@@ -1030,10 +1601,352 @@ def _compile_patch_plan(
                 train_actor_id=train.actor_id,
                 expected_enabled=target_sd,
             )
+            if train.actor_id not in self_driving_mutated_trains:
+                self_driving_mutated_trains.append(train.actor_id)
             mark_train(train.actor_id)
 
         else:
             blocking_errors.append(f"Unsupported patch operation: {op!r}")
+
+    # ------------------------------------------------------------------
+    # Guardrails (#1 Route Metrics & Consist Alignment, #2 Throughput, #3 Mainline Blockage)
+    # ------------------------------------------------------------------
+    route_metrics: list[PatchTrainRouteMetrics] = []
+    consist_alignment_warnings: list[ConsistAlignmentWarning] = []
+    item_throughput_impacts: list[ItemThroughputImpact] = []
+    mainline_obstruction_warnings: list[MainlineObstructionWarning] = []
+
+    disabled_self_driving_trains = [
+        tid
+        for tid in self_driving_mutated_trains
+        if working_self_driving.get(tid) is False
+    ]
+
+    needs_guardrails = (not build_payloads or rail_graph is not None) and bool(
+        timetable_mutated_trains or self_driving_mutated_trains
+    )
+
+    if needs_guardrails:
+        from app.analysis.rail_graph import build_rail_graph
+        from app.analysis.trains import (
+            FLUID_CAR_CAPACITY_M3,
+            FREIGHT_WAGON_SLOTS,
+            _safe_is_fluid,
+            _safe_item_display_name,
+            _safe_stack_size,
+            canonical_train_id,
+        )
+
+        rg = rail_graph
+        if rg is None:
+            rg = build_rail_graph(world, snapshot_id=source_snapshot_id)
+
+        load_cycle_sec = catalog.get_platform_load_cycle_sec()
+        bays_by_key, sid_name_by_key = _build_station_bays_for_guardrails(
+            world, catalog, ctx, trains_analysis, working_platform_load_mode
+        )
+
+        # Cached before loop time & car items from trains_analysis when available
+        analysis_train_by_actor: dict[str, Any] = {}
+        if trains_analysis is not None and getattr(trains_analysis, "trains", None):
+            for td in trains_analysis.trains:
+                analysis_train_by_actor[td.actor_id] = td
+
+        # Cache per-train route metrics computed during Guardrail #1 for reuse in Guardrail #2
+        mutated_before_loop_min: dict[str, float] = {}
+        mutated_after_loop_min: dict[str, float] = {}
+
+        # Guardrail #1: route_metrics + full vehicle-slot consist alignment
+        for tr_actor_id in timetable_mutated_trains:
+            tr_obj = ctx.resolve_train(tr_actor_id)
+            if tr_obj is None or not tr_obj.timetable_id:
+                continue
+            tr_name = working_train_names.get(tr_actor_id, tr_obj.name)
+            orig_stops = original_timetables.get(tr_obj.timetable_id, [])
+            after_stops = working_timetables[tr_obj.timetable_id].stops
+
+            before_dist, before_min, _ = _compute_stops_route_metrics(
+                orig_stops,
+                rg,
+                is_push_pull=tr_obj.is_push_pull,
+                load_cycle_sec=load_cycle_sec,
+                sid_name_by_key=sid_name_by_key,
+            )
+            after_dist, after_min, after_unreach = _compute_stops_route_metrics(
+                after_stops,
+                rg,
+                is_push_pull=tr_obj.is_push_pull,
+                load_cycle_sec=load_cycle_sec,
+                sid_name_by_key=sid_name_by_key,
+            )
+            mutated_before_loop_min[tr_actor_id] = before_min
+            mutated_after_loop_min[tr_actor_id] = after_min
+
+            route_metrics.append(
+                PatchTrainRouteMetrics(
+                    train_id=canonical_train_id(tr_actor_id),
+                    train_name=tr_name,
+                    before_distance_m=before_dist,
+                    after_distance_m=after_dist,
+                    before_est_loop_min=before_min,
+                    after_est_loop_min=after_min,
+                    unreachable_legs=after_unreach,
+                )
+            )
+            if after_unreach:
+                leg_strs = [
+                    f"{u.from_station_name} -> {u.to_station_name}" for u in after_unreach[:4]
+                ]
+                suffix = f" (+{len(after_unreach) - 4} more)" if len(after_unreach) > 4 else ""
+                warnings.append(
+                    f"Route unreachable for train {tr_name!r}: {len(after_unreach)} leg(s) "
+                    f"have no legal directed rail path ({', '.join(leg_strs)}{suffix})."
+                )
+
+            c_warns = _check_consist_alignment_for_train(
+                tr_obj,
+                tr_name,
+                after_stops,
+                bays_by_key,
+                sid_name_by_key,
+                catalog,
+            )
+            for cw in c_warns:
+                consist_alignment_warnings.append(cw)
+                warnings.append(cw.message)
+
+        # Guardrail #2: fleet-wide item_throughput_impacts across all active self-driving trains
+        mutated_fleet_ids = set(timetable_mutated_trains) | set(self_driving_mutated_trains)
+        if mutated_fleet_ids:
+            # Build BEFORE and AFTER deliveries + loop times for every train in the fleet
+            before_deliveries_by_train: dict[str, dict[str, tuple[int, set[str]]]] = {}
+            after_deliveries_by_train: dict[str, dict[str, tuple[int, set[str]]]] = {}
+            before_loop_by_train: dict[str, float] = {}
+            after_loop_by_train: dict[str, float] = {}
+
+            for tr_obj in ctx.trains:
+                aid = tr_obj.actor_id
+                tt_id = tr_obj.timetable_id
+                orig_stops = original_timetables.get(tt_id, []) if tt_id else []
+                after_stops = (
+                    working_timetables[tt_id].stops
+                    if (tt_id and tt_id in working_timetables)
+                    else orig_stops
+                )
+
+                # Optional seed slot items from existing car_capacities (for BEFORE only)
+                seed_items: dict[int, set[str]] = {}
+                td_existing = analysis_train_by_actor.get(aid)
+                if td_existing is not None:
+                    for cc in getattr(td_existing, "car_capacities", []):
+                        if cc.item_class:
+                            seed_items.setdefault(int(cc.slot_index), set()).add(cc.item_class)
+
+                b_deliv = _extract_train_unload_deliveries(
+                    tr_obj,
+                    orig_stops,
+                    bays_by_key,
+                    sid_name_by_key,
+                    seed_slot_items=seed_items,
+                )
+                before_deliveries_by_train[aid] = b_deliv
+
+                if aid in timetable_mutated_trains:
+                    a_deliv = _extract_train_unload_deliveries(
+                        tr_obj,
+                        after_stops,
+                        bays_by_key,
+                        sid_name_by_key,
+                        seed_slot_items=None,
+                    )
+                else:
+                    a_deliv = b_deliv
+                after_deliveries_by_train[aid] = a_deliv
+
+                # Resolve BEFORE loop time
+                if aid in mutated_before_loop_min:
+                    b_min = mutated_before_loop_min[aid]
+                elif td_existing is not None and float(getattr(td_existing, "est_loop_min", 0.0)) > 0:
+                    b_min = float(td_existing.est_loop_min)
+                elif len(orig_stops) >= 2 and (b_deliv or aid in mutated_fleet_ids):
+                    _, b_min, _ = _compute_stops_route_metrics(
+                        orig_stops,
+                        rg,
+                        is_push_pull=tr_obj.is_push_pull,
+                        load_cycle_sec=load_cycle_sec,
+                        sid_name_by_key=sid_name_by_key,
+                    )
+                else:
+                    b_min = 0.0
+                before_loop_by_train[aid] = b_min
+
+                if aid in mutated_after_loop_min:
+                    after_loop_by_train[aid] = mutated_after_loop_min[aid]
+                else:
+                    after_loop_by_train[aid] = b_min
+
+            # Identify cargo items affected by mutated trains and their affected consumer stations
+            affected_items_to_sids: dict[str, set[str]] = {}
+            for aid in mutated_fleet_ids:
+                b_d = before_deliveries_by_train.get(aid, {})
+                a_d = after_deliveries_by_train.get(aid, {})
+                for item_cls in set(b_d.keys()) | set(a_d.keys()):
+                    sids = set()
+                    if item_cls in b_d:
+                        sids.update(b_d[item_cls][1])
+                    if item_cls in a_d:
+                        sids.update(a_d[item_cls][1])
+                    if sids:
+                        affected_items_to_sids.setdefault(item_cls, set()).update(sids)
+
+            for item_cls in sorted(affected_items_to_sids.keys()):
+                consumer_sids = affected_items_to_sids[item_cls]
+                is_fl = _safe_is_fluid(catalog, item_cls)
+                unit: str = "m3/min" if is_fl else "items/min"
+                car_cap = (
+                    FLUID_CAR_CAPACITY_M3
+                    if is_fl
+                    else float(FREIGHT_WAGON_SLOTS * _safe_stack_size(catalog, item_cls))
+                )
+                item_name = _safe_item_display_name(catalog, item_cls)
+
+                before_cap = 0.0
+                after_cap = 0.0
+                serving_names: list[str] = []
+
+                for tr_obj in ctx.trains:
+                    aid = tr_obj.actor_id
+                    if original_self_driving.get(aid, False):
+                        b_entry = before_deliveries_by_train.get(aid, {}).get(item_cls)
+                        b_min = before_loop_by_train.get(aid, 0.0)
+                        if b_entry and b_min > 0.0 and (b_entry[1] & consumer_sids):
+                            before_cap += (b_entry[0] * car_cap) / b_min
+
+                    if working_self_driving.get(aid, False):
+                        a_entry = after_deliveries_by_train.get(aid, {}).get(item_cls)
+                        a_min = after_loop_by_train.get(aid, 0.0)
+                        if a_entry and a_min > 0.0 and (a_entry[1] & consumer_sids):
+                            after_cap += (a_entry[0] * car_cap) / a_min
+                            serving_names.append(working_train_names.get(aid, tr_obj.name))
+
+                before_cap_r = round(before_cap, 2)
+                after_cap_r = round(after_cap, 2)
+                required = _compute_required_demand_for_consumer_stations(
+                    item_cls,
+                    consumer_sids,
+                    sid_name_by_key,
+                    factories_result,
+                    plan_compare,
+                )
+                margin_pct: float | None = (
+                    round(((after_cap_r - required) / required) * 100.0, 1)
+                    if required > 0.0
+                    else None
+                )
+                is_shortfall = bool(required > 0.0 and after_cap_r < required * 1.05)
+
+                st_names = sorted(
+                    {
+                        sid_name_by_key.get(sid, (sid, sid))[1]
+                        for sid in consumer_sids
+                    }
+                )
+                impact_warn: str | None = None
+                if is_shortfall:
+                    margin_str = f"{margin_pct:+.1f}%" if margin_pct is not None else "N/A"
+                    impact_warn = (
+                        f"Throughput shortfall for {item_name}: fleet rail capacity "
+                        f"{before_cap_r:.1f} -> {after_cap_r:.1f} {unit} vs {required:.1f} {unit} "
+                        f"required ({margin_str} margin, below 5% safety buffer) at "
+                        f"{', '.join(st_names)}."
+                    )
+                    warnings.append(impact_warn)
+
+                item_throughput_impacts.append(
+                    ItemThroughputImpact(
+                        item_class=item_cls,
+                        item_name=item_name,
+                        unit="m3/min" if is_fl else "items/min",
+                        before_capacity_per_min=before_cap_r,
+                        after_capacity_per_min=after_cap_r,
+                        required_per_min=required,
+                        margin_pct=margin_pct,
+                        affected_station_names=st_names,
+                        serving_train_names=serving_names,
+                        is_shortfall=is_shortfall,
+                        warning=impact_warn,
+                    )
+                )
+
+        # Guardrail #3: MAINLINE_OBSTRUCTION_RISK when disabling self-driving
+        if disabled_self_driving_trains:
+            traversed_by_other: dict[str, set[str]] = {}
+            for other in ctx.trains:
+                o_aid = other.actor_id
+                if not working_self_driving.get(o_aid, False):
+                    continue
+                if not other.timetable_id or other.timetable_id not in working_timetables:
+                    continue
+                o_stops = working_timetables[other.timetable_id].stops
+                if len(o_stops) < 2:
+                    continue
+                traversed_by_other[o_aid] = _compute_train_traversed_tracks(
+                    rg, o_stops, is_push_pull=other.is_push_pull
+                )
+
+            for tr_actor_id in disabled_self_driving_trains:
+                tr_obj = ctx.resolve_train(tr_actor_id)
+                if tr_obj is None:
+                    continue
+                seed_tracks = {
+                    v.track_position.track_path
+                    for v in tr_obj.vehicles
+                    if v.track_position is not None and v.track_position.track_path
+                }
+                if not seed_tracks:
+                    continue
+                block_tracks = _expand_undirected_signal_block(rg, seed_tracks)
+                blocked_ids: list[str] = []
+                blocked_names: list[str] = []
+                for other in ctx.trains:
+                    o_aid = other.actor_id
+                    if o_aid == tr_actor_id:
+                        continue
+                    o_tracks = traversed_by_other.get(o_aid)
+                    if o_tracks and (block_tracks & o_tracks):
+                        blocked_ids.append(canonical_train_id(o_aid))
+                        blocked_names.append(working_train_names.get(o_aid, other.name))
+
+                if blocked_ids:
+                    if tr_obj.vehicles:
+                        vx, vy, _ = unreal_cm_to_m(tr_obj.vehicles[0].pos_cm)
+                    else:
+                        vx, vy = 0.0, 0.0
+                    pos_2d = Vec2M(x=round(vx, 1), y=round(vy, 1))
+                    tr_name = working_train_names.get(tr_actor_id, tr_obj.name)
+                    preview_names = ", ".join(blocked_names[:6])
+                    extra = (
+                        f" (+{len(blocked_names) - 6} more)"
+                        if len(blocked_names) > 6
+                        else ""
+                    )
+                    msg = (
+                        f"[MAINLINE_OBSTRUCTION_RISK] Disabling self-driving on {tr_name!r} "
+                        f"at ({pos_2d.x:.0f}m, {pos_2d.y:.0f}m) stops it on a shared signal block "
+                        f"traversed by {len(blocked_ids)} active train(s): {preview_names}{extra}."
+                    )
+                    mainline_obstruction_warnings.append(
+                        MainlineObstructionWarning(
+                            code="MAINLINE_OBSTRUCTION_RISK",
+                            train_id=canonical_train_id(tr_actor_id),
+                            train_name=tr_name,
+                            pos_m=pos_2d,
+                            blocked_train_ids=blocked_ids,
+                            blocked_train_names=blocked_names,
+                            message=msg,
+                        )
+                    )
+                    warnings.append(msg)
 
     can_export = len(blocking_errors) == 0
 
@@ -1062,6 +1975,10 @@ def _compile_patch_plan(
         affected_trains=affected_trains,
         affected_stations=affected_stations,
         affected_platforms=affected_platforms,
+        route_metrics=route_metrics,
+        consist_alignment_warnings=consist_alignment_warnings,
+        item_throughput_impacts=item_throughput_impacts,
+        mainline_obstruction_warnings=mainline_obstruction_warnings,
     )
 
     return _CompiledPatchPlan(
@@ -1400,6 +2317,10 @@ def preview_patches(
     *,
     latest_snapshot_id: int | None = None,
     base_save_timestamp: str | None = None,
+    rail_graph: Any | None = None,
+    trains_analysis: Any | None = None,
+    factories_result: Any | None = None,
+    plan_compare: Any | None = None,
 ) -> PatchPreviewResponse:
     """Validate staged patch operations and return a structured preview with diffs and guards."""
     plan = _compile_patch_plan(
@@ -1411,6 +2332,10 @@ def preview_patches(
         latest_snapshot_id=latest_snapshot_id,
         base_save_timestamp=base_save_timestamp,
         build_payloads=False,
+        rail_graph=rail_graph,
+        trains_analysis=trains_analysis,
+        factories_result=factories_result,
+        plan_compare=plan_compare,
     )
     return plan.preview
 

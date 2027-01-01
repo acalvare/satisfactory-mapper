@@ -1,12 +1,15 @@
 """Actionable Triage & Causal Root-Cause Collapse Engine.
 
-Transforms the raw AlertListResponse into three operator-focused buckets:
+Transforms the raw AlertListResponse into four operator-focused buckets:
 - `action_required`: root-cause fixes ranked by deterministic blast-radius score (0..100),
   with causally downstream starving factories and starved generators collapsed onto
   their upstream root-cause incidents.
 - `expected_backpressure`: healthy full-buffer back-pressure alerts where no non-legacy
   downstream consumer is starving for the factory's outputs and no multi-output
   byproduct jam is blocking main production.
+- `expected_overbuild`: factory starvation/degradation alerts on plan-linked factories
+  that are already meeting >=100% of all planned output targets (extra machines are
+  overbuilt capacity). Critical fluid, power, and train/rail alerts are never downgraded.
 - `advisory`: rail signal hygiene alerts (excluding UNREACHABLE_STOP) and low-priority
   informational notices.
 
@@ -22,6 +25,7 @@ from app.schemas import (
     AlertItem,
     AlertListResponse,
     AlertSeverity,
+    PlanCompareResponse,
     TriageBucket,
     TriageDownstreamImpact,
     TriageIncident,
@@ -68,6 +72,28 @@ _FLUID_ROOT_CAUSE_CODES: frozenset[str] = frozenset(
         "MK1_PIPE_BOTTLENECK",
         "HEADLIFT_DEFICIT",
         "FLUID_MANIFOLD_SLOSHING",
+    }
+)
+
+# Factory starvation/degradation codes eligible for expected_overbuild downgrade
+# when a plan-linked factory meets all planned output targets.
+_OVERBUILD_ELIGIBLE_CODES: frozenset[str] = frozenset(
+    {
+        "FACTORY_STARVING",
+        "FACTORY_DEGRADED",
+        "FACTORY_WARNING",
+        "MACHINE_STARVING",
+    }
+)
+
+# Safety guard: critical fluid, power, and logistics alerts are NEVER downgraded
+_OVERBUILD_NEVER_DOWNGRADE_CODES: frozenset[str] = frozenset(
+    {
+        "FLUID_MANIFOLD_SLOSHING",
+        "MK1_PIPE_BOTTLENECK",
+        "HEADLIFT_DEFICIT",
+        "GENERATOR_ISOLATED_BURNING_FUEL",
+        "FACTORY_UNPOWERED",
     }
 )
 
@@ -368,20 +394,60 @@ def _detect_byproduct_jam(alert: AlertItem, fac: Any | None) -> tuple[bool, str]
     return False, ""
 
 
+def _format_rate_compact(value: float) -> str:
+    rounded = round(float(value), 1)
+    if abs(rounded - round(rounded)) < 0.05:
+        return f"{int(round(rounded))}"
+    return f"{rounded:.1f}"
+
+
+def _format_overbuild_summary(plan_fac: Any) -> str:
+    output_comps = list(getattr(plan_fac, "output_comparisons", None) or [])
+    if output_comps:
+        parts: list[str] = []
+        for oc in output_comps[:3]:
+            actual_str = _format_rate_compact(getattr(oc, "actual_per_min", 0.0))
+            target_str = _format_rate_compact(getattr(oc, "target_per_min", 0.0))
+            parts.append(f"{oc.item_name} {actual_str}/{target_str} /min")
+        if len(output_comps) > 3:
+            parts.append(f"+{len(output_comps) - 3} more")
+        detail_str = ", ".join(parts)
+        return (
+            "Expected overbuild: factory is meeting >=100% of all planned output targets "
+            f"({detail_str}); idle/starving extra machines are overbuilt capacity."
+        )
+    primary_name = getattr(plan_fac, "primary_item_name", None)
+    if primary_name:
+        actual_str = _format_rate_compact(getattr(plan_fac, "actual_per_min", 0.0))
+        target_str = _format_rate_compact(getattr(plan_fac, "target_per_min", 0.0))
+        return (
+            "Expected overbuild: factory is meeting >=100% of all planned output targets "
+            f"({primary_name} {actual_str}/{target_str} /min); idle/starving extra machines "
+            "are overbuilt capacity."
+        )
+    return (
+        "Expected overbuild: factory is meeting >=100% of all planned output targets; "
+        "idle/starving extra machines are overbuilt capacity."
+    )
+
+
 def _build_starving_consumer_index(
     alerts: list[AlertItem],
     fac_by_id: dict[str, Any],
+    *,
+    overbuild_ok_by_fid: dict[str, Any] | None = None,
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     """Return (item_class -> non-legacy starving factory_ids, lower_item_name -> factory_ids)."""
     by_class: dict[str, set[str]] = defaultdict(set)
     by_name: dict[str, set[str]] = defaultdict(set)
     alerted_fids: set[str] = set()
+    overbuild_ok = overbuild_ok_by_fid or {}
 
     for a in alerts:
         if a.category != "factory" or a.code != "FACTORY_STARVING":
             continue
         fid = a.related_factory_id or a.entity_id
-        if not fid:
+        if not fid or fid in overbuild_ok:
             continue
         fac = fac_by_id.get(fid)
         if a.is_legacy or (fac is not None and bool(getattr(fac, "is_legacy", False))):
@@ -395,7 +461,7 @@ def _build_starving_consumer_index(
     # Also scan factories_res directly for non-legacy factories with starving machines
     # that did not already specify a highlight item in alerts_res
     for fid, fac in fac_by_id.items():
-        if fid in alerted_fids or bool(getattr(fac, "is_legacy", False)):
+        if fid in alerted_fids or fid in overbuild_ok or bool(getattr(fac, "is_legacy", False)):
             continue
         for m in getattr(fac, "machines", None) or []:
             if getattr(m, "health_status", "") != "starving":
@@ -486,6 +552,7 @@ def _classify_alert(
     starving_by_class: dict[str, set[str]],
     starving_by_name: dict[str, set[str]],
     macro_edges_by_source: dict[str, list[Any]],
+    overbuild_ok_by_fid: dict[str, Any] | None = None,
 ) -> tuple[TriageBucket, str]:
     """Classify a single alert into (bucket, classification_note)."""
     # 1. Back-pressured factory alerts (checked before generic severity == "info" rule)
@@ -517,19 +584,32 @@ def _classify_alert(
             ),
         )
 
-    # 2. Rail signal hygiene -> advisory (except UNREACHABLE_STOP)
+    # 2. Plan-aware overbuild downgrade for factory starvation/degradation alerts ONLY
+    # Critical fluid, power, and train/rail alerts are strictly excluded.
+    if (
+        overbuild_ok_by_fid
+        and alert.category == "factory"
+        and alert.code in _OVERBUILD_ELIGIBLE_CODES
+        and alert.code not in _OVERBUILD_NEVER_DOWNGRADE_CODES
+    ):
+        fid = alert.related_factory_id or alert.entity_id
+        if fid and str(fid) in overbuild_ok_by_fid:
+            plan_fac = overbuild_ok_by_fid[str(fid)]
+            return "expected_overbuild", _format_overbuild_summary(plan_fac)
+
+    # 3. Rail signal hygiene -> advisory (except UNREACHABLE_STOP)
     if alert.category == "rail":
         if alert.code == "UNREACHABLE_STOP":
             return "action_required", ""
         return "advisory", ""
 
-    # 3. Info-severity alerts -> advisory (unless critical power/train code)
+    # 4. Info-severity alerts -> advisory (unless critical power/train code)
     if alert.severity == "info":
         if alert.category in ("power", "train") and alert.code in _CRITICAL_POWER_TRAIN_CODES:
             return "action_required", ""
         return "advisory", ""
 
-    # 4. Everything else is action_required
+    # 5. Everything else is action_required
     return "action_required", ""
 
 
@@ -1166,15 +1246,27 @@ def build_triage(
     balance_res: Any | None = None,
     macro_graph: Any | None = None,
     power_res: Any | None = None,
-    plan_compare: Any | None = None,
+    plan_compare: PlanCompareResponse | Any | None = None,
     hide_legacy: bool = True,
     include_muted: bool = False,
     plan_only: bool = False,
+    play_duration_sec: int = 0,
+    delta_play_sec: int | None = None,
+    simulation_paused: bool = False,
 ) -> TriageResponse:
     """Classify, causally collapse, and score alerts into an actionable TriageResponse."""
     _ = power_res  # Reserved for future circuit-level enrichment; alerts already carry circuit IDs
     raw_alerts = list(alerts_res.alerts)
     fac_by_id = _extract_factories(factories_res)
+
+    # Build lookup of plan-linked factories meeting >=100% of all planned outputs
+    overbuild_ok_by_fid: dict[str, Any] = {}
+    if plan_compare is not None and bool(getattr(plan_compare, "plan_loaded", False)):
+        for pf in getattr(plan_compare, "factories", None) or []:
+            mfid = getattr(pf, "matched_factory_id", None)
+            if mfid and bool(getattr(pf, "all_outputs_on_target", False)):
+                overbuild_ok_by_fid[str(mfid)] = pf
+
     if plan_only:
         plan_matched_ids: set[str] = set()
         if plan_compare is not None and bool(getattr(plan_compare, "plan_loaded", False)):
@@ -1207,11 +1299,16 @@ def build_triage(
             if tgt:
                 macro_edges_by_target[str(tgt)].append(edge)
 
-    starving_by_class, starving_by_name = _build_starving_consumer_index(raw_alerts, fac_by_id)
+    starving_by_class, starving_by_name = _build_starving_consumer_index(
+        raw_alerts,
+        fac_by_id,
+        overbuild_ok_by_fid=overbuild_ok_by_fid,
+    )
 
-    # Step 1: 3-Bucket Classification
+    # Step 1: 4-Bucket Classification
     action_alerts: list[AlertItem] = []
     expected_bp_alerts: list[AlertItem] = []
+    expected_overbuild_alerts: list[AlertItem] = []
     advisory_alerts: list[AlertItem] = []
     notes_by_fp: dict[str, str] = {}
 
@@ -1222,12 +1319,15 @@ def build_triage(
             starving_by_class=starving_by_class,
             starving_by_name=starving_by_name,
             macro_edges_by_source=macro_edges_by_source,
+            overbuild_ok_by_fid=overbuild_ok_by_fid,
         )
         notes_by_fp[alert.fingerprint] = note
         if bucket == "action_required":
             action_alerts.append(alert)
         elif bucket == "expected_backpressure":
             expected_bp_alerts.append(alert)
+        elif bucket == "expected_overbuild":
+            expected_overbuild_alerts.append(alert)
         else:
             advisory_alerts.append(alert)
 
@@ -1326,7 +1426,33 @@ def build_triage(
     for idx, inc in enumerate(expected_bp_incidents, start=1):
         inc.rank = idx
 
-    # Step 5: Build advisory bucket incidents
+    # Step 5: Build expected_overbuild bucket incidents
+    expected_overbuild_incidents: list[TriageIncident] = []
+    for alert in expected_overbuild_alerts:
+        ob_score = 12 if alert.severity == "critical" else (10 if alert.severity == "warning" else 5)
+        ob_reasons = [
+            f"{alert.severity.capitalize()} severity",
+            "Expected overbuild (all planned outputs on target)",
+        ]
+        expected_overbuild_incidents.append(
+            TriageIncident(
+                rank=0,
+                bucket="expected_overbuild",
+                priority_score=ob_score,
+                score_reasons=ob_reasons,
+                alert=alert,
+                downstream_count=0,
+                downstream_impacts=[],
+                root_cause_summary=_sanitize_text(
+                    notes_by_fp.get(alert.fingerprint) or alert.diagnosis or alert.detail
+                ),
+            )
+        )
+    expected_overbuild_incidents.sort(key=lambda inc: (-inc.priority_score, inc.alert.title))
+    for idx, inc in enumerate(expected_overbuild_incidents, start=1):
+        inc.rank = idx
+
+    # Step 6: Build advisory bucket incidents
     advisory_incidents: list[TriageIncident] = []
     for alert in advisory_alerts:
         adv_score = 12 if alert.severity == "warning" else 5
@@ -1356,6 +1482,7 @@ def build_triage(
         action_required_count=len(top_fixes),
         collapsed_downstream_count=total_collapsed,
         expected_backpressure_count=len(expected_bp_incidents),
+        expected_overbuild_count=len(expected_overbuild_incidents),
         advisory_count=len(advisory_incidents),
     )
 
@@ -1365,10 +1492,33 @@ def build_triage(
         hide_legacy=hide_legacy,
         include_muted=include_muted,
         plan_only=plan_only,
+        play_duration_sec=int(play_duration_sec),
+        delta_play_sec=delta_play_sec,
+        simulation_paused=bool(simulation_paused),
         summary=summary,
         top_fixes=top_fixes,
         expected_backpressure=expected_bp_incidents,
+        expected_overbuild=expected_overbuild_incidents,
         advisory=advisory_incidents,
+    )
+
+
+def _format_play_duration(play_duration_sec: int) -> str:
+    total_sec = max(0, int(play_duration_sec))
+    hours = total_sec // 3600
+    minutes = (total_sec % 3600) // 60
+    return f"{hours}h {minutes:02d}m"
+
+
+def _format_simulation_clock_line(triage: TriageResponse) -> str:
+    dur_str = _format_play_duration(triage.play_duration_sec)
+    if triage.delta_play_sec is None:
+        return f"- **Simulation Clock:** {dur_str} (no prior snapshot)"
+    sign = "+" if triage.delta_play_sec >= 0 else ""
+    paused_suffix = ", SERVER PAUSED" if triage.simulation_paused else ""
+    return (
+        f"- **Simulation Clock:** {dur_str} "
+        f"(delta {sign}{triage.delta_play_sec}s since prev save{paused_suffix})"
     )
 
 
@@ -1382,6 +1532,7 @@ def render_triage_markdown(triage: TriageResponse) -> str:
         "# Satisfactory Factory Triage Brief",
         "",
         f"- **Snapshot:** #{triage.snapshot_id} (`{short_hash}`)",
+        _format_simulation_clock_line(triage),
         (
             f"- **Filters:** `hide_legacy={triage.hide_legacy}`, "
             f"`include_muted={triage.include_muted}`, `plan_only={triage.plan_only}`"
@@ -1391,6 +1542,7 @@ def render_triage_markdown(triage: TriageResponse) -> str:
             f"**{s.action_required_count} action_required** "
             f"(+{s.collapsed_downstream_count} collapsed downstream, "
             f"{s.expected_backpressure_count} expected_backpressure, "
+            f"{s.expected_overbuild_count} expected_overbuild, "
             f"{s.advisory_count} advisory)"
         ),
         "",
@@ -1464,6 +1616,21 @@ def render_triage_markdown(triage: TriageResponse) -> str:
                     lines.append(f"  {act_idx}. {_sanitize_text(act)}")
             lines.append("")
 
+    if triage.expected_overbuild:
+        lines.append(f"## Expected Overbuild ({len(triage.expected_overbuild)})")
+        lines.append("")
+        for inc in triage.expected_overbuild[:10]:
+            a = inc.alert
+            summary_txt = _sanitize_text(inc.root_cause_summary)
+            lines.append(
+                f"- **{_sanitize_text(a.title)}** (`{a.code}`): {summary_txt}"
+            )
+        if len(triage.expected_overbuild) > 10:
+            lines.append(
+                f"- ... and {len(triage.expected_overbuild) - 10} more expected overbuild alert(s)"
+            )
+        lines.append("")
+
     lines.extend(
         [
             "## Non-Actionable & Deferred Summary",
@@ -1471,6 +1638,10 @@ def render_triage_markdown(triage: TriageResponse) -> str:
             (
                 f"- **Expected Back-Pressure:** {s.expected_backpressure_count} alert(s) "
                 "(full output buffers with no starving downstream consumers or byproduct jams)"
+            ),
+            (
+                f"- **Expected Overbuild:** {s.expected_overbuild_count} alert(s) "
+                "(plan-linked factories meeting >=100% of all planned output targets)"
             ),
             (
                 f"- **Advisory:** {s.advisory_count} alert(s) "

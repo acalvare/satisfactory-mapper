@@ -21,6 +21,7 @@ from app.parser.domain_extract import short_class_name
 from app.schemas import (
     PlanCompareResponse,
     PlanFactoryComparison,
+    PlanOutputComparison,
     PlanStationComparison,
     PlanTargetComparison,
     PlanTrainComparison,
@@ -37,10 +38,120 @@ def _norm(text: str) -> str:
     return " ".join(text.strip().lower().split())
 
 
-def _factory_output_rate(factory: Any, item_class: str) -> float:
+def _factory_output_rate(factory: Any, item_class: str) -> float | None:
     for out in getattr(factory, "outputs", []) or []:
         if out.item_class == item_class:
             return float(out.rate_per_min)
+    return None
+
+
+def _factory_live_output_rate(
+    factory: Any,
+    detail: Any | None,
+    item_class: str,
+    *,
+    catalog: GameCatalog | None = None,
+    net_item_flows: dict[str, dict[str, dict[str, float]]] | None = None,
+    balance_result: Any | None = None,
+) -> float:
+    """Resolve live output rate (/min) for item_class inside a matched factory.
+
+    Checks net factory outputs first, then net_item_flows, then per-machine or
+    recipe_summary production inside the factory, and finally balance_result
+    locations so secondary outputs on combined plants are measured accurately.
+    """
+    direct = _factory_output_rate(factory, item_class)
+    if direct is not None:
+        return direct
+
+    if detail is not None and detail is not factory:
+        det_direct = _factory_output_rate(detail, item_class)
+        if det_direct is not None:
+            return det_direct
+
+    fid = str(getattr(factory, "factory_id", ""))
+    if net_item_flows and fid:
+        flow_outs = (net_item_flows.get(fid) or {}).get("outputs") or {}
+        if item_class in flow_outs:
+            return float(flow_outs[item_class])
+
+    # Inspect live per-machine recipes inside FactoryDetail
+    target_detail = detail if detail is not None else factory
+    machines = list(getattr(target_detail, "machines", None) or [])
+    if machines and catalog is not None:
+        prod_live = 0.0
+        cons_live = 0.0
+        matched_any_prod = False
+        for m in machines:
+            rc = getattr(m, "recipe_class", None)
+            if not rc:
+                continue
+            rc_short = short_class_name(str(rc))
+            rec = catalog.recipes.get(rc_short) or catalog.recipes.get(str(rc))
+            if not rec:
+                continue
+            clock = max(0.0, float(getattr(m, "clock_pct", 100.0)) / 100.0)
+            boost = max(1.0, float(getattr(m, "production_boost_pct", 100.0)) / 100.0)
+            eff = max(0.0, float(getattr(m, "efficiency_5m", 0.0)) / 100.0)
+            for prod in rec.get("products", []):
+                if short_class_name(str(prod.get("item_class", ""))) == item_class:
+                    prod_live += float(prod.get("per_min", 0.0)) * clock * boost * eff
+                    matched_any_prod = True
+            for ing in rec.get("ingredients", []):
+                if short_class_name(str(ing.get("item_class", ""))) == item_class:
+                    cons_live += float(ing.get("per_min", 0.0)) * clock * eff
+        if matched_any_prod:
+            return max(0.0, prod_live - cons_live)
+
+    # Fallback: recipe_summary when per-machine list is omitted
+    recipe_summary = list(getattr(target_detail, "recipe_summary", None) or [])
+    if recipe_summary and catalog is not None:
+        prod_live = 0.0
+        cons_live = 0.0
+        matched_any_prod = False
+        for rs in recipe_summary:
+            rc = rs.get("recipe_class") if isinstance(rs, dict) else getattr(rs, "recipe_class", None)
+            if not rc:
+                continue
+            rc_short = short_class_name(str(rc))
+            rec = catalog.recipes.get(rc_short) or catalog.recipes.get(str(rc))
+            if not rec:
+                continue
+            m_count = int(rs.get("machine_count", 0) if isinstance(rs, dict) else getattr(rs, "machine_count", 0))
+            eff = max(
+                0.0,
+                float(rs.get("avg_efficiency", 0.0) if isinstance(rs, dict) else getattr(rs, "avg_efficiency", 0.0))
+                / 100.0,
+            )
+            for prod in rec.get("products", []):
+                if short_class_name(str(prod.get("item_class", ""))) == item_class:
+                    prod_live += float(prod.get("per_min", 0.0)) * m_count * eff
+                    matched_any_prod = True
+            for ing in rec.get("ingredients", []):
+                if short_class_name(str(ing.get("item_class", ""))) == item_class:
+                    cons_live += float(ing.get("per_min", 0.0)) * m_count * eff
+        if matched_any_prod:
+            return max(0.0, prod_live - cons_live)
+
+    # Fallback: balance_result.locations_by_item scoped to this factory
+    if balance_result is not None and fid:
+        locs_by_item = getattr(balance_result, "locations_by_item", None) or {}
+        locs = locs_by_item.get(item_class) or []
+        prod_loc = 0.0
+        cons_loc = 0.0
+        matched_any_prod = False
+        for loc in locs:
+            if getattr(loc, "factory_id", None) != fid:
+                continue
+            kind = getattr(loc, "kind", None)
+            if kind == "producer":
+                prod_loc += float(getattr(loc, "rate_per_min", 0.0))
+                matched_any_prod = True
+            elif kind == "consumer":
+                cons_loc += float(getattr(loc, "rate_per_min", 0.0))
+        if matched_any_prod:
+            return max(0.0, prod_loc - cons_loc)
+
     return 0.0
 
 
@@ -89,14 +200,30 @@ def _compare_factories(
     plan: ResolvedFactoryPlan,
     factories_result: Any | None,
     overrides: dict[str, dict[str, Any]] | None,
+    *,
+    catalog: GameCatalog | None = None,
+    balance_result: Any | None = None,
 ) -> tuple[list[PlanFactoryComparison], dict[str, int]]:
     live_factories: list[Any] = []
+    detail_by_id: dict[str, Any] = {}
+    net_item_flows: dict[str, dict[str, dict[str, float]]] = {}
     if factories_result is not None:
         live_factories = list(
             getattr(factories_result, "summaries", None)
             or getattr(factories_result, "factories", None)
             or []
         )
+        net_item_flows = dict(getattr(factories_result, "net_item_flows", None) or {})
+        for attr in ("all_factories", "factories"):
+            det_list = getattr(factories_result, attr, None)
+            if det_list:
+                for det in det_list:
+                    dfid = getattr(det, "factory_id", None)
+                    if dfid and str(dfid) not in detail_by_id:
+                        detail_by_id[str(dfid)] = det
+    for lf in live_factories:
+        if lf.factory_id not in detail_by_id:
+            detail_by_id[lf.factory_id] = lf
 
     ov_map = overrides or {}
     # Index manual SQLite linked_plan_id -> factory_key
@@ -124,15 +251,17 @@ def _compare_factories(
         priority = str(pf.get("priority", "medium"))
         planned_status = str(pf.get("status", "planned"))
         hints = pf.get("match_hints") or {}
+        planned_outputs = list(pf.get("outputs", []))
 
         # Primary output target
         primary_out: dict[str, Any] | None = None
-        for out in pf.get("outputs", []):
+        has_explicit_primary = any(bool(out.get("is_primary")) for out in planned_outputs)
+        for out in planned_outputs:
             if out.get("is_primary"):
                 primary_out = out
                 break
-        if primary_out is None and pf.get("outputs"):
-            primary_out = pf["outputs"][0]
+        if primary_out is None and planned_outputs:
+            primary_out = planned_outputs[0]
 
         primary_cls: str | None = (
             hints.get("primary_output_item_class")
@@ -184,7 +313,15 @@ def _compare_factories(
                 for lf in live_factories:
                     if lf.factory_id in used_live_ids:
                         continue
-                    if _factory_output_rate(lf, primary_cls) <= 0.0:
+                    rate = _factory_live_output_rate(
+                        lf,
+                        detail_by_id.get(lf.factory_id),
+                        primary_cls,
+                        catalog=catalog,
+                        net_item_flows=net_item_flows,
+                        balance_result=balance_result,
+                    )
+                    if rate <= 0.0:
                         continue
                     d = _dist_2d_m(lf.centroid_m.x, lf.centroid_m.y, ax, ay)
                     if d <= best_dist:
@@ -198,7 +335,14 @@ def _compare_factories(
             for lf in live_factories:
                 if lf.factory_id in used_live_ids:
                     continue
-                rate = _factory_output_rate(lf, primary_cls)
+                rate = _factory_live_output_rate(
+                    lf,
+                    detail_by_id.get(lf.factory_id),
+                    primary_cls,
+                    catalog=catalog,
+                    net_item_flows=net_item_flows,
+                    balance_result=balance_result,
+                )
                 if rate <= 0.0:
                     continue
                 diff = abs(rate - target_rate)
@@ -210,7 +354,72 @@ def _compare_factories(
         if matched is not None:
             used_live_ids.add(matched.factory_id)
             built_count += 1
-            actual_rate = _factory_output_rate(matched, primary_cls) if primary_cls else 0.0
+            matched_detail = detail_by_id.get(matched.factory_id)
+
+            output_comparisons: list[PlanOutputComparison] = []
+            for out in planned_outputs:
+                oc_cls = str(out["item_class"])
+                oc_name = str(out.get("display_name") or out.get("item") or oc_cls)
+                oc_is_primary = (
+                    bool(out.get("is_primary", False))
+                    if has_explicit_primary
+                    else (out is primary_out)
+                )
+                oc_target = float(out.get("target_per_min", 0.0))
+                oc_actual = _factory_live_output_rate(
+                    matched,
+                    matched_detail,
+                    oc_cls,
+                    catalog=catalog,
+                    net_item_flows=net_item_flows,
+                    balance_result=balance_result,
+                )
+                oc_delta = oc_actual - oc_target
+                if oc_target > 0.0:
+                    oc_delta_pct = (oc_delta / oc_target) * 100.0
+                else:
+                    oc_delta_pct = 0.0 if oc_actual <= 0.0 else 100.0
+                oc_tol = abs(oc_target) * tol_frac
+                if oc_target <= 0.0:
+                    oc_status: Literal[
+                        "on_target", "under_producing", "over_producing", "not_built"
+                    ] = "on_target"
+                elif oc_actual < oc_target - oc_tol - 1e-9:
+                    oc_status = "under_producing"
+                elif oc_actual > oc_target + oc_tol + 1e-9:
+                    oc_status = "over_producing"
+                else:
+                    oc_status = "on_target"
+
+                output_comparisons.append(
+                    PlanOutputComparison(
+                        item_class=oc_cls,
+                        item_name=oc_name,
+                        is_primary=oc_is_primary,
+                        target_per_min=round(oc_target, 2),
+                        actual_per_min=round(oc_actual, 2),
+                        delta_per_min=round(oc_delta, 2),
+                        delta_pct=round(oc_delta_pct, 2),
+                        status=oc_status,
+                    )
+                )
+
+            all_outputs_on_target = bool(output_comparisons) and all(
+                oc.status in ("on_target", "over_producing") for oc in output_comparisons
+            )
+
+            actual_rate = (
+                _factory_live_output_rate(
+                    matched,
+                    matched_detail,
+                    primary_cls,
+                    catalog=catalog,
+                    net_item_flows=net_item_flows,
+                    balance_result=balance_result,
+                )
+                if primary_cls
+                else 0.0
+            )
             delta_rate = actual_rate - target_rate
             actual_power = round(float(matched.power_mw), 2)
             tol = abs(target_rate) * tol_frac
@@ -218,14 +427,18 @@ def _compare_factories(
                 status: Literal[
                     "on_target", "under_producing", "over_producing", "missing", "unmatched"
                 ] = "on_target"
-                on_target_count += 1
-            elif actual_rate < target_rate - tol:
+            elif actual_rate < target_rate - tol - 1e-9:
                 status = "under_producing"
-            elif actual_rate > target_rate + tol:
+            elif actual_rate > target_rate + tol + 1e-9:
                 status = "over_producing"
-                on_target_count += 1
             else:
                 status = "on_target"
+
+            # Upgrade overall factory status if any secondary planned output is under-producing
+            if any(oc.status == "under_producing" for oc in output_comparisons):
+                status = "under_producing"
+
+            if status in ("on_target", "over_producing"):
                 on_target_count += 1
 
             comparisons.append(
@@ -244,9 +457,34 @@ def _compare_factories(
                     target_power_mw=round(target_power, 2) if target_power is not None else None,
                     actual_power_mw=actual_power,
                     status=status,
+                    output_comparisons=output_comparisons,
+                    all_outputs_on_target=all_outputs_on_target,
                 )
             )
         else:
+            unmatched_outputs: list[PlanOutputComparison] = []
+            for out in planned_outputs:
+                oc_cls = str(out["item_class"])
+                oc_name = str(out.get("display_name") or out.get("item") or oc_cls)
+                oc_is_primary = (
+                    bool(out.get("is_primary", False))
+                    if has_explicit_primary
+                    else (out is primary_out)
+                )
+                oc_target = float(out.get("target_per_min", 0.0))
+                unmatched_outputs.append(
+                    PlanOutputComparison(
+                        item_class=oc_cls,
+                        item_name=oc_name,
+                        is_primary=oc_is_primary,
+                        target_per_min=round(oc_target, 2),
+                        actual_per_min=0.0,
+                        delta_per_min=round(-oc_target, 2),
+                        delta_pct=-100.0 if oc_target > 0.0 else 0.0,
+                        status="not_built",
+                    )
+                )
+
             comparisons.append(
                 PlanFactoryComparison(
                     plan_id=plan_id,
@@ -263,6 +501,8 @@ def _compare_factories(
                     target_power_mw=round(target_power, 2) if target_power is not None else None,
                     actual_power_mw=None,
                     status="missing" if planned_status == "planned" else "unmatched",
+                    output_comparisons=unmatched_outputs,
+                    all_outputs_on_target=False,
                 )
             )
 
@@ -466,9 +706,11 @@ def compare_plan(
     trains_result: Any | None = None,
     balance_result: Any | None = None,
     overrides: dict[str, dict[str, Any]] | None = None,
+    play_duration_sec: int = 0,
+    delta_play_sec: int | None = None,
+    simulation_paused: bool = False,
 ) -> PlanCompareResponse:
     """Compare live save analysis results against a loaded factory-plan.v1.json."""
-    _ = catalog
     if plan is None:
         return PlanCompareResponse(
             snapshot_id=snapshot_id,
@@ -477,6 +719,9 @@ def compare_plan(
             plan_name=None,
             phase=None,
             tolerance_pct=5.0,
+            play_duration_sec=int(play_duration_sec),
+            delta_play_sec=delta_play_sec,
+            simulation_paused=bool(simulation_paused),
             global_targets=[],
             factories=[],
             trains=[],
@@ -485,7 +730,13 @@ def compare_plan(
         )
 
     targets = _compare_global_targets(plan, balance_result)
-    factories, fac_stats = _compare_factories(plan, factories_result, overrides)
+    factories, fac_stats = _compare_factories(
+        plan,
+        factories_result,
+        overrides,
+        catalog=catalog,
+        balance_result=balance_result,
+    )
     stations = _compare_stations(plan, trains_result)
     trains = _compare_trains(plan, trains_result)
 
@@ -507,6 +758,9 @@ def compare_plan(
         plan_name=plan.plan_name,
         phase=plan.phase,
         tolerance_pct=plan.tolerance_pct,
+        play_duration_sec=int(play_duration_sec),
+        delta_play_sec=delta_play_sec,
+        simulation_paused=bool(simulation_paused),
         global_targets=targets,
         factories=factories,
         trains=trains,

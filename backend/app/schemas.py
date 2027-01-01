@@ -50,6 +50,18 @@ class Bounds3D(BaseModel):
     max_z: float
 
 
+class InputSupplySource(BaseModel):
+    source_type: Literal["station_bay", "extractor", "factory"]
+    station_id: str | None = None
+    station_name: str | None = None
+    bay_index: int | None = None
+    is_mixed_sushi_bay: bool = False
+    visiting_trains: list[str] = Field(default_factory=list)
+    upstream_factory_ids: list[str] = Field(default_factory=list)
+    upstream_factory_names: list[str] = Field(default_factory=list)
+    includes_legacy: bool = False
+
+
 class ItemRate(BaseModel):
     item_class: str
     display_name: str
@@ -58,6 +70,7 @@ class ItemRate(BaseModel):
     unit: Literal["items/min", "m3/min"] = "items/min"
     color: str = "#94a3b8"
     inferred: bool = False
+    sources: list[InputSupplySource] = Field(default_factory=list)
 
 
 class InventoryEntry(BaseModel):
@@ -342,6 +355,9 @@ class StationBayChip(BaseModel):
     item_name: str | None = None
     fill_pct: float = 0.0
     is_reversed: bool = False
+    belt_count: int = 0
+    connected_belt_cap_per_min: float = 0.0
+    imbalance_warning: str | None = None
 
 
 class StationVisitingTrain(BaseModel):
@@ -356,6 +372,7 @@ class FactoryTerminalStation(BaseModel):
     physical_direction: Literal["import", "export", "mixed", "empty"]
     direction_mismatch: bool = False
     station_override_active: bool = False
+    region_label: str | None = None
     bay_strip: list[StationBayChip] = Field(default_factory=list)
     visiting_trains: list[StationVisitingTrain] = Field(default_factory=list)
 
@@ -387,6 +404,7 @@ class MapTrainStation(BaseModel):
     parent_factory_id: str | None = None
     parent_factory_name: str | None = None
     station_override_active: bool = False
+    region_label: str | None = None
     bay_strip: list[StationBayChip] = Field(default_factory=list)
     visiting_trains: list[StationVisitingTrain] = Field(default_factory=list)
 
@@ -440,10 +458,12 @@ class MapFactoryFootprint(BaseModel):
     alert_count: int = 0
     station_count: int = 0
     attached_station_ids: list[str] = Field(default_factory=list)
+    region_label: str | None = None
     missing_inputs: list[FactoryHoverBottleneckItem] = Field(default_factory=list)
     blocked_outputs: list[FactoryHoverBottleneckItem] = Field(default_factory=list)
     unpowered_machines: int = 0
     paused_machines: int = 0
+    region_label: str | None = None
 
 
 class MapPowerCircuitSummary(BaseModel):
@@ -508,6 +528,7 @@ class FactorySummary(BaseModel):
     alert_count: int = 0
     station_count: int = 0
     attached_station_ids: list[str] = Field(default_factory=list)
+    region_label: str | None = None
 
 
 class FactoryListResponse(BaseModel):
@@ -665,15 +686,45 @@ class DiagnosticFixOverlay3D(BaseModel):
     fuel_budget: GeneratorSiteFuelBudget | None = None
 
 
+class SmartSplitterSummary(BaseModel):
+    actor_id: str
+    building_class: str
+    rules: dict[str, list[str]] = Field(default_factory=dict)
+    feeds_sink: bool = False
+    has_mixed_input: bool = False
+
+
+class FactoryLogisticsSinksAndSplitters(BaseModel):
+    awesome_sink_count: int = 0
+    overflow_protected_items: list[str] = Field(default_factory=list)
+    smart_splitters: list[SmartSplitterSummary] = Field(default_factory=list)
+
+
+class FactoryPipeNetworkSummary(BaseModel):
+    pipe_network_id: int
+    fluid_item_class: str | None = None
+    fluid_item_name: str | None = None
+    demand_m3_min: float = 0.0
+    min_cut_cap_m3_min: float = 0.0
+    is_looped: bool = False
+    has_recycled_byproduct_input: bool = False
+    extractor_avg_eff: float | None = None
+    tail_consumer_min_eff: float | None = None
+
+
 class FactoryDetail(FactorySummary):
     notes: str | None = None
     merged_into_key: str | None = None
+    detail_level: Literal["summary", "full"] = "full"
+    healthy_machines_omitted: int = 0
     machines: list[MachineDetail] = Field(default_factory=list)
     recipe_summary: list[dict[str, Any]] = Field(default_factory=list)
     alerts: list[FactoryAlertRef] = Field(default_factory=list)
     attached_stations: list[FactoryTerminalStation] = Field(default_factory=list)
     extractors: list[FactoryExtractorDetail] = Field(default_factory=list)
     fix_overlays: list[DiagnosticFixOverlay3D] = Field(default_factory=list)
+    logistics_sinks_and_splitters: FactoryLogisticsSinksAndSplitters | None = None
+    pipe_networks: list[FactoryPipeNetworkSummary] = Field(default_factory=list)
 
 
 class FactoryOverrideRequest(BaseModel):
@@ -1045,6 +1096,9 @@ class TrainSummary(BaseModel):
 
 class TrainDetail(TrainSummary):
     pos_m: Vec3M
+    play_duration_sec: int = 0
+    delta_play_sec: int | None = None
+    simulation_paused: bool = False
     vehicles: list[TrainVehicleSlot] = Field(default_factory=list)
     stops: list[TimetableStopDetail] = Field(default_factory=list)
     bay_alignments: list[StopBayAlignment] = Field(default_factory=list)
@@ -1056,6 +1110,9 @@ class TrainListResponse(BaseModel):
     snapshot_id: int
     save_hash: str
     plan_only: bool = False
+    play_duration_sec: int = 0
+    delta_play_sec: int | None = None
+    simulation_paused: bool = False
     trains: list[TrainSummary] = Field(default_factory=list)
 
 
@@ -1075,6 +1132,9 @@ class PlatformBayDetail(BaseModel):
     smoothed_load_rate_raw: float | None = None
     smoothed_load_rate_unit_unverified: bool = True
     delta_rate_per_min: float | None = None
+    belt_count: int = 0
+    connected_belt_cap_per_min: float = 0.0
+    imbalance_warning: str | None = None
 
 
 class StationDetail(BaseModel):
@@ -1097,6 +1157,7 @@ class StationDetail(BaseModel):
     parent_factory_id: str | None = None
     parent_factory_name: str | None = None
     station_override_active: bool = False
+    region_label: str | None = None
     bay_strip: list[StationBayChip] = Field(default_factory=list)
     visiting_trains: list[StationVisitingTrain] = Field(default_factory=list)
 
@@ -1205,6 +1266,100 @@ class PatchPreviewRequest(BaseModel):
     allow_docked_override: bool = False
 
 
+class UnreachableLegSchema(BaseModel):
+    from_station_id: str
+    from_station_name: str
+    to_station_id: str
+    to_station_name: str
+    reason: str = "no directed rail path"
+
+
+class PatchTrainRouteMetrics(BaseModel):
+    train_id: str
+    train_name: str
+    before_distance_m: float = 0.0
+    after_distance_m: float = 0.0
+    before_est_loop_min: float = 0.0
+    after_est_loop_min: float = 0.0
+    unreachable_legs: list[UnreachableLegSchema] = Field(default_factory=list)
+
+
+class ConsistAlignmentWarning(BaseModel):
+    train_id: str
+    train_name: str
+    station_id: str
+    station_name: str
+    stop_index: int
+    wagon_count: int
+    bay_index: int
+    item_class: str | None = None
+    item_name: str | None = None
+    message: str
+
+
+class ItemThroughputImpact(BaseModel):
+    item_class: str
+    item_name: str
+    unit: Literal["items/min", "m3/min"] = "items/min"
+    before_capacity_per_min: float = 0.0
+    after_capacity_per_min: float = 0.0
+    required_per_min: float = 0.0
+    margin_pct: float | None = None
+    affected_station_names: list[str] = Field(default_factory=list)
+    serving_train_names: list[str] = Field(default_factory=list)
+    is_shortfall: bool = False
+    warning: str | None = None
+
+
+class MainlineObstructionWarning(BaseModel):
+    code: Literal["MAINLINE_OBSTRUCTION_RISK"] = "MAINLINE_OBSTRUCTION_RISK"
+    train_id: str
+    train_name: str
+    pos_m: Vec2M
+    blocked_train_ids: list[str] = Field(default_factory=list)
+    blocked_train_names: list[str] = Field(default_factory=list)
+    message: str
+
+
+class SimulateRouteRequest(BaseModel):
+    station_ids: list[str] = Field(..., min_length=2, max_length=100)
+    wagon_count: int = Field(default=4, ge=1, le=20)
+    optimize_order: bool = True
+    load_cycle_sec: float = Field(default=27.0, ge=0.0, le=300.0)
+
+
+class SimulatedLegDetail(BaseModel):
+    from_station_id: str
+    from_station_name: str
+    to_station_id: str
+    to_station_name: str
+    distance_m: float | None = None
+    reachable: bool = True
+
+
+class SimulatedCarThroughput(BaseModel):
+    stack_size: int
+    label: str
+    per_car_per_min: float
+    fleet_per_min: float
+    unit: Literal["items/min", "m3/min"] = "items/min"
+
+
+class SimulateRouteResponse(BaseModel):
+    ordered_station_ids: list[str]
+    ordered_station_names: list[str]
+    optimized: bool
+    wagon_count: int
+    total_distance_m: float
+    est_loop_min: float
+    original_distance_m: float | None = None
+    original_est_loop_min: float | None = None
+    distance_saved_m: float = 0.0
+    legs: list[SimulatedLegDetail] = Field(default_factory=list)
+    unreachable_legs: list[UnreachableLegSchema] = Field(default_factory=list)
+    throughput_by_stack_size: list[SimulatedCarThroughput] = Field(default_factory=list)
+
+
 class PatchPreviewResponse(BaseModel):
     source_snapshot_id: int
     source_save_hash: str
@@ -1221,6 +1376,10 @@ class PatchPreviewResponse(BaseModel):
     affected_trains: list[str] = Field(default_factory=list)
     affected_stations: list[str] = Field(default_factory=list)
     affected_platforms: list[str] = Field(default_factory=list)
+    route_metrics: list[PatchTrainRouteMetrics] = Field(default_factory=list)
+    consist_alignment_warnings: list[ConsistAlignmentWarning] = Field(default_factory=list)
+    item_throughput_impacts: list[ItemThroughputImpact] = Field(default_factory=list)
+    mainline_obstruction_warnings: list[MainlineObstructionWarning] = Field(default_factory=list)
 
 
 class PatchVerificationCheck(BaseModel):
@@ -1779,6 +1938,17 @@ class PlanTargetComparison(BaseModel):
     status: Literal["met", "shortfall", "surplus"]
 
 
+class PlanOutputComparison(BaseModel):
+    item_class: str
+    item_name: str
+    is_primary: bool = True
+    target_per_min: float = 0.0
+    actual_per_min: float = 0.0
+    delta_per_min: float = 0.0
+    delta_pct: float = 0.0
+    status: Literal["on_target", "under_producing", "over_producing", "not_built"]
+
+
 class PlanFactoryComparison(BaseModel):
     plan_id: str
     plan_name: str
@@ -1794,6 +1964,8 @@ class PlanFactoryComparison(BaseModel):
     target_power_mw: float | None = None
     actual_power_mw: float | None = None
     status: Literal["on_target", "under_producing", "over_producing", "missing", "unmatched"]
+    output_comparisons: list[PlanOutputComparison] = Field(default_factory=list)
+    all_outputs_on_target: bool = False
 
 
 class PlanTrainComparison(BaseModel):
@@ -1828,6 +2000,9 @@ class PlanCompareResponse(BaseModel):
     plan_name: str | None = None
     phase: int | None = None
     tolerance_pct: float = 5.0
+    play_duration_sec: int = 0
+    delta_play_sec: int | None = None
+    simulation_paused: bool = False
     global_targets: list[PlanTargetComparison] = Field(default_factory=list)
     factories: list[PlanFactoryComparison] = Field(default_factory=list)
     trains: list[PlanTrainComparison] = Field(default_factory=list)
@@ -1840,7 +2015,12 @@ class PlanCompareResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-TriageBucket = Literal["action_required", "expected_backpressure", "advisory"]
+TriageBucket = Literal[
+    "action_required",
+    "expected_backpressure",
+    "expected_overbuild",
+    "advisory",
+]
 
 
 class TriageDownstreamImpact(BaseModel):
@@ -1870,6 +2050,7 @@ class TriageSummary(BaseModel):
     action_required_count: int
     collapsed_downstream_count: int
     expected_backpressure_count: int
+    expected_overbuild_count: int = 0
     advisory_count: int
 
 
@@ -1879,7 +2060,11 @@ class TriageResponse(BaseModel):
     hide_legacy: bool
     include_muted: bool
     plan_only: bool = False
+    play_duration_sec: int = 0
+    delta_play_sec: int | None = None
+    simulation_paused: bool = False
     summary: TriageSummary
     top_fixes: list[TriageIncident] = Field(default_factory=list)
     expected_backpressure: list[TriageIncident] = Field(default_factory=list)
+    expected_overbuild: list[TriageIncident] = Field(default_factory=list)
     advisory: list[TriageIncident] = Field(default_factory=list)

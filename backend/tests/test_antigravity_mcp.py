@@ -112,6 +112,7 @@ EXPECTED_TOOL_NAMES = {
     "list_trains",
     "inspect_train",
     "optimize_train_loop",
+    "simulate_route",
     "get_item_balance",
     "get_power_grid",
     "get_plan_schema",
@@ -163,7 +164,7 @@ def test_mcp_initialize_ping_and_notification() -> None:
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
 
-def test_mcp_tools_list_exposes_exact_18_safe_tools() -> None:
+def test_mcp_tools_list_exposes_exact_19_safe_tools() -> None:
     client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
     resp = mcp_server.handle_jsonrpc_message(
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
@@ -171,7 +172,7 @@ def test_mcp_tools_list_exposes_exact_18_safe_tools() -> None:
     )
     assert resp is not None
     tools = resp["result"]["tools"]
-    assert len(tools) == 18
+    assert len(tools) == 19
     names = {t["name"] for t in tools}
     assert names == EXPECTED_TOOL_NAMES
     tools_by_name = {t["name"]: t for t in tools}
@@ -189,6 +190,18 @@ def test_mcp_tools_list_exposes_exact_18_safe_tools() -> None:
         props = tools_by_name[scoped_tool]["inputSchema"]["properties"]
         assert "plan_only" in props
         assert props["plan_only"]["type"] == "boolean"
+
+    # Confirm Item #6 payload trimming defaults in schemas
+    assert tools_by_name["inspect_factory"]["inputSchema"]["properties"]["detail_level"]["default"] == "summary"
+    assert tools_by_name["inspect_train"]["inputSchema"]["properties"]["include_polylines"]["default"] is False
+    assert tools_by_name["optimize_train_loop"]["inputSchema"]["properties"]["include_polylines"]["default"] is False
+
+    # Confirm Item #4 simulate_route schema
+    sim_props = tools_by_name["simulate_route"]["inputSchema"]["properties"]
+    assert "station_ids" in sim_props
+    assert sim_props["wagon_count"]["default"] == 4
+    assert sim_props["optimize_order"]["default"] is True
+    assert sim_props["load_cycle_sec"]["default"] == 27.0
 
 
 def test_mcp_call_get_triage_summary_markdown_and_json() -> None:
@@ -430,7 +443,7 @@ def test_mcp_stdio_roundtrip_stream() -> None:
     assert first["id"] == 1
     assert first["result"]["serverInfo"]["name"] == "satisfactory-mapper"
     assert second["id"] == 2
-    assert len(second["result"]["tools"]) == 18
+    assert len(second["result"]["tools"]) == 19
 
 
 def test_mcp_plan_only_query_params_passed() -> None:
@@ -1563,20 +1576,305 @@ def test_cli_plan_schema_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
         assert parsed_full["example"]["plan_name"] == "CLI Schema Example"
 
 
+def test_mcp_payload_trimming_defaults_and_simulate_route() -> None:
+    sim_resp = {
+        "ordered_station_ids": ["st-a", "st-b"],
+        "ordered_station_names": ["OUT: Steel", "IN: Frames"],
+        "optimized": True,
+        "wagon_count": 4,
+        "total_distance_m": 3200.0,
+        "est_loop_min": 4.8,
+        "original_distance_m": 3200.0,
+        "original_est_loop_min": 4.8,
+        "distance_saved_m": 0.0,
+        "legs": [
+            {
+                "from_station_id": "st-a",
+                "from_station_name": "OUT: Steel",
+                "to_station_id": "st-b",
+                "to_station_name": "IN: Frames",
+                "distance_m": 1600.0,
+                "reachable": True,
+            },
+            {
+                "from_station_id": "st-b",
+                "from_station_name": "IN: Frames",
+                "to_station_id": "st-a",
+                "to_station_name": "OUT: Steel",
+                "distance_m": 1600.0,
+                "reachable": True,
+            },
+        ],
+        "unreachable_legs": [],
+        "throughput_by_stack_size": [
+            {
+                "stack_size": 100,
+                "label": "Stack 100",
+                "per_car_per_min": 666.7,
+                "fleet_per_min": 2666.7,
+                "unit": "items/min",
+            }
+        ],
+    }
+    router = _MockRouter(
+        {
+            ("GET", "/api/factories?hide_legacy=false"): {
+                "factories": [{"factory_id": "fac-mod", "name": "Modular Frame"}]
+            },
+            ("GET", "/api/factories/fac-mod?detail_level=summary"): {
+                "factory_id": "fac-mod",
+                "name": "Modular Frame",
+                "detail_level": "summary",
+                "region_label": "southeast (Grass Fields)",
+                "machines": [],
+            },
+            ("GET", "/api/factories/fac-mod?detail_level=full"): {
+                "factory_id": "fac-mod",
+                "name": "Modular Frame",
+                "detail_level": "full",
+                "machines": [{"actor_id": "m-1", "health_status": "healthy"}],
+            },
+            ("GET", "/api/trains"): {
+                "trains": [{"train_id": "tr-1", "name": "Steel Express"}]
+            },
+            ("GET", "/api/trains/tr-1?include_polylines=false"): {
+                "train_id": "tr-1",
+                "name": "Steel Express",
+                "route_polyline": [],
+            },
+            ("GET", "/api/trains/tr-1?include_polylines=true"): {
+                "train_id": "tr-1",
+                "name": "Steel Express",
+                "route_polyline": [{"x": 0.0, "y": 0.0}],
+            },
+            ("POST", "/api/trains/tr-1/optimize-loop?include_polylines=false"): {
+                "train_id": "tr-1",
+                "mode": "car_simulated",
+                "feasible": True,
+                "map_polyline_before": [],
+                "map_polyline_after": [],
+            },
+            ("POST", "/api/trains/tr-1/optimize-loop?include_polylines=true"): {
+                "train_id": "tr-1",
+                "mode": "cyclic",
+                "feasible": True,
+                "map_polyline_before": [{"x": 1.0, "y": 2.0}],
+                "map_polyline_after": [{"x": 1.0, "y": 2.0}],
+            },
+            ("POST", "/api/rail/simulate-route"): sim_resp,
+        }
+    )
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
+
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=router):
+        # inspect_factory defaults to detail_level=summary
+        r_fac_sum = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "inspect_factory", "arguments": {"factory_id_or_query": "modular"}},
+            },
+            client,
+        )
+        assert r_fac_sum is not None and r_fac_sum["result"]["isError"] is False
+        assert json.loads(r_fac_sum["result"]["content"][0]["text"])["detail_level"] == "summary"
+        assert router.calls[-1]["url"].endswith("/api/factories/fac-mod?detail_level=summary")
+
+        # inspect_factory with detail_level=full
+        r_fac_full = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect_factory",
+                    "arguments": {"factory_id_or_query": "modular", "detail_level": "full"},
+                },
+            },
+            client,
+        )
+        assert r_fac_full is not None and r_fac_full["result"]["isError"] is False
+        assert router.calls[-1]["url"].endswith("/api/factories/fac-mod?detail_level=full")
+
+        # inspect_train defaults to include_polylines=false
+        r_tr_no = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {"name": "inspect_train", "arguments": {"train_id_or_query": "steel"}},
+            },
+            client,
+        )
+        assert r_tr_no is not None and r_tr_no["result"]["isError"] is False
+        assert router.calls[-1]["url"].endswith("/api/trains/tr-1?include_polylines=false")
+
+        # inspect_train with include_polylines=true
+        r_tr_yes = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 104,
+                "method": "tools/call",
+                "params": {
+                    "name": "inspect_train",
+                    "arguments": {"train_id_or_query": "steel", "include_polylines": True},
+                },
+            },
+            client,
+        )
+        assert r_tr_yes is not None and r_tr_yes["result"]["isError"] is False
+        assert router.calls[-1]["url"].endswith("/api/trains/tr-1?include_polylines=true")
+
+        # optimize_train_loop defaults to include_polylines=false
+        r_opt_no = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {"name": "optimize_train_loop", "arguments": {"train_id": "tr-1"}},
+            },
+            client,
+        )
+        assert r_opt_no is not None and r_opt_no["result"]["isError"] is False
+        assert router.calls[-1]["url"].endswith("/api/trains/tr-1/optimize-loop?include_polylines=false")
+
+        # optimize_train_loop with include_polylines=true
+        r_opt_yes = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 106,
+                "method": "tools/call",
+                "params": {
+                    "name": "optimize_train_loop",
+                    "arguments": {"train_id": "tr-1", "mode": "cyclic", "include_polylines": True},
+                },
+            },
+            client,
+        )
+        assert r_opt_yes is not None and r_opt_yes["result"]["isError"] is False
+        assert router.calls[-1]["url"].endswith("/api/trains/tr-1/optimize-loop?include_polylines=true")
+
+        # simulate_route MCP tool
+        r_sim = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 107,
+                "method": "tools/call",
+                "params": {
+                    "name": "simulate_route",
+                    "arguments": {
+                        "station_ids": ["st-a", "st-b"],
+                        "wagon_count": 4,
+                        "optimize_order": True,
+                        "load_cycle_sec": 27.0,
+                    },
+                },
+            },
+            client,
+        )
+        assert r_sim is not None and r_sim["result"]["isError"] is False
+        assert router.calls[-1]["url"].endswith("/api/rail/simulate-route")
+        assert router.calls[-1]["body"] == {
+            "station_ids": ["st-a", "st-b"],
+            "wagon_count": 4,
+            "optimize_order": True,
+            "load_cycle_sec": 27.0,
+        }
+        parsed_sim = json.loads(r_sim["result"]["content"][0]["text"])
+        assert parsed_sim["est_loop_min"] == 4.8
+
+        # simulate_route rejects < 2 stations
+        r_sim_err = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 108,
+                "method": "tools/call",
+                "params": {
+                    "name": "simulate_route",
+                    "arguments": {"station_ids": ["st-a"]},
+                },
+            },
+            client,
+        )
+        assert r_sim_err is not None and r_sim_err["result"]["isError"] is True
+
+
+def test_cli_simulate_route_and_payload_trimming_flags(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    router = _MockRouter(
+        {
+            ("POST", "/api/rail/simulate-route"): {
+                "ordered_station_ids": ["st-1", "st-2"],
+                "ordered_station_names": ["OUT: Steel", "IN: Frames"],
+                "optimized": False,
+                "wagon_count": 3,
+                "total_distance_m": 2400.0,
+                "est_loop_min": 3.9,
+                "original_distance_m": 2400.0,
+                "original_est_loop_min": 3.9,
+                "distance_saved_m": 0.0,
+                "legs": [
+                    {
+                        "from_station_id": "st-1",
+                        "from_station_name": "OUT: Steel",
+                        "to_station_id": "st-2",
+                        "to_station_name": "IN: Frames",
+                        "distance_m": 1200.0,
+                        "reachable": True,
+                    }
+                ],
+                "unreachable_legs": [],
+                "throughput_by_stack_size": [
+                    {
+                        "stack_size": 200,
+                        "label": "Stack 200",
+                        "per_car_per_min": 1641.0,
+                        "fleet_per_min": 4923.1,
+                        "unit": "items/min",
+                    }
+                ],
+            },
+        }
+    )
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        rc = mapper_cli.run_cli(
+            ["simulate-route", "st-1", "st-2", "--wagons", "3", "--no-optimize", "--load-cycle-sec", "20"],
+            client=client,
+        )
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert "Route Simulation (3 wagons, optimized=False):" in out
+        assert "OUT: Steel -> IN: Frames" in out
+        assert "est 3.90 min" in out
+        assert "Stack 200" in out
+        assert router.calls[-1]["body"] == {
+            "station_ids": ["st-1", "st-2"],
+            "wagon_count": 3,
+            "optimize_order": False,
+            "load_cycle_sec": 20.0,
+        }
+
+
 def test_skill_frontmatter_and_zero_em_dashes() -> None:
     """Verify Antigravity SKILL.md frontmatter and zero U+2014 across owned files."""
     skill_text = SKILL_PATH.read_text(encoding="utf-8")
     assert skill_text.startswith("---\n")
     assert "name: satisfactory-mapper" in skill_text
     assert "description:" in skill_text
-    assert "18 tools total" in skill_text
+    assert "19 tools total" in skill_text
     assert "get_plan_schema" in skill_text
+    assert "simulate_route" in skill_text
 
     owned_files = [
         REPO_ROOT / "backend" / "app" / "api" / "routes_observability.py",
         MCP_SERVER_PATH,
         CLI_PATH,
         SKILL_PATH,
+        REPO_ROOT / "frontend" / "src" / "views" / "trains" / "PatchReviewModal.tsx",
         REPO_ROOT / "scripts" / "install_antigravity_skill.sh",
         REPO_ROOT / ".github" / "workflows" / "docker.yml",
         REPO_ROOT / "docker-compose.yml",

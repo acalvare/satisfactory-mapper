@@ -357,9 +357,11 @@ def format_factory_detail(detail: dict[str, Any]) -> str:
         if centroid
         else "n/a"
     )
+    region_lbl = detail.get("region_label")
+    region_part = f" | Region: {region_lbl}" if region_lbl else ""
     lines.append(
         f"Status: {health} | Machines: {active}/{total} active | Efficiency: {_fmt_num(eff_pct, 1)}% | "
-        f"Power: {_fmt_num(power, 1)} MW | Pos: {pos_str}"
+        f"Power: {_fmt_num(power, 1)} MW | Pos: {pos_str}{region_part}"
     )
 
     inferred_flags = detail.get("inferred_flags") or []
@@ -634,6 +636,52 @@ def format_optimize_train(resp: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_simulate_route(resp: dict[str, Any]) -> str:
+    """Render concise summary of SimulateRouteResponse."""
+    names = resp.get("ordered_station_names") or resp.get("ordered_station_ids") or []
+    lines: list[str] = [
+        f"Route Simulation ({resp.get('wagon_count', 4)} wagons, optimized={resp.get('optimized', False)}):",
+        f"Stops ({len(names)}): {' -> '.join(str(n) for n in names)}",
+        f"Loop: {_fmt_num(resp.get('total_distance_m'), 0)} m, est {_fmt_num(resp.get('est_loop_min'), 2)} min",
+    ]
+    saved_m = resp.get("distance_saved_m") or 0.0
+    if saved_m and float(saved_m) > 0.0:
+        lines.append(
+            f"Saved vs input order: {_fmt_num(saved_m, 0)} m "
+            f"(orig {_fmt_num(resp.get('original_distance_m'), 0)} m, "
+            f"{_fmt_num(resp.get('original_est_loop_min'), 2)} min)"
+        )
+    unreachable = resp.get("unreachable_legs") or []
+    if unreachable:
+        lines.append(f"Unreachable Legs ({len(unreachable)}):")
+        for leg in unreachable:
+            lines.append(
+                f"  - {leg.get('from_station_name')} -> {leg.get('to_station_name')}: "
+                f"{leg.get('reason', 'no directed rail path')}"
+            )
+    legs = resp.get("legs") or []
+    if legs:
+        lines.append("Legs:")
+        for leg in legs:
+            dist_str = (
+                f"{_fmt_num(leg.get('distance_m'), 0)} m"
+                if leg.get("reachable", True) and leg.get("distance_m") is not None
+                else "UNREACHABLE"
+            )
+            lines.append(
+                f"  - {leg.get('from_station_name')} -> {leg.get('to_station_name')}: {dist_str}"
+            )
+    throughputs = resp.get("throughput_by_stack_size") or []
+    if throughputs:
+        lines.append("Max Throughput by Stack Size:")
+        for tp in throughputs:
+            lines.append(
+                f"  - {tp.get('label')}: {_fmt_num(tp.get('per_car_per_min'), 1)}/car, "
+                f"{_fmt_num(tp.get('fleet_per_min'), 1)} fleet {tp.get('unit', 'items/min')}"
+            )
+    return "\n".join(lines)
+
+
 def format_balance(
     items: list[dict[str, Any]],
     locations: dict[str, Any] | None = None,
@@ -823,6 +871,40 @@ def format_patch_preview(preview: dict[str, Any]) -> str:
         lines.append(f"Warnings ({len(warnings)}):")
         for w in warnings:
             lines.append(f"  - {w}")
+    route_metrics = preview.get("route_metrics") or []
+    if route_metrics:
+        lines.append(f"Route Loop Impact ({len(route_metrics)}):")
+        for rm in route_metrics:
+            lines.append(
+                f"  - {rm.get('train_name')}: {_fmt_num(float(rm.get('before_distance_m', 0)) / 1000.0, 2)} -> "
+                f"{_fmt_num(float(rm.get('after_distance_m', 0)) / 1000.0, 2)} km, "
+                f"{_fmt_num(rm.get('before_est_loop_min'), 1)} -> {_fmt_num(rm.get('after_est_loop_min'), 1)} min"
+            )
+            for uleg in rm.get("unreachable_legs") or []:
+                lines.append(
+                    f"    [UNREACHABLE] {uleg.get('from_station_name')} -> {uleg.get('to_station_name')}: "
+                    f"{uleg.get('reason', 'no directed rail path')}"
+                )
+    consist_warns = preview.get("consist_alignment_warnings") or []
+    if consist_warns:
+        lines.append(f"Consist Alignment Warnings ({len(consist_warns)}):")
+        for cw in consist_warns:
+            lines.append(f"  - {cw.get('message')}")
+    shortfalls = [
+        imp for imp in (preview.get("item_throughput_impacts") or []) if imp.get("is_shortfall")
+    ]
+    if shortfalls:
+        lines.append(f"Throughput Shortfalls ({len(shortfalls)}):")
+        for imp in shortfalls:
+            lines.append(
+                f"  - {imp.get('item_name')}: {_fmt_num(imp.get('after_capacity_per_min'), 1)} "
+                f"vs {_fmt_num(imp.get('required_per_min'), 1)} {imp.get('unit', 'items/min')}"
+            )
+    mainline_warns = preview.get("mainline_obstruction_warnings") or []
+    if mainline_warns:
+        lines.append(f"Mainline Blockage Risks ({len(mainline_warns)}):")
+        for mw in mainline_warns:
+            lines.append(f"  - {mw.get('message')}")
     diffs = preview.get("diffs") or []
     lines.append(f"Diffs ({len(diffs)}):")
     for d in diffs:
@@ -1132,6 +1214,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Include legacy factories when listing.",
     )
+    p_fac.add_argument(
+        "--detail-level",
+        choices=("summary", "full"),
+        default="summary",
+        help="Factory detail payload verbosity (default: summary).",
+    )
 
     p_train = sub.add_parser(
         "train",
@@ -1150,6 +1238,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Scope train listing/lookup to trains serving in-plan factories.",
     )
+    p_train.add_argument(
+        "--include-polylines",
+        action="store_true",
+        default=False,
+        help="Include raw 2D route_polyline coordinates when inspecting a train.",
+    )
 
     p_opt = sub.add_parser(
         "optimize-train",
@@ -1162,6 +1256,43 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("cyclic", "car_simulated"),
         default="car_simulated",
         help="Optimization mode (default: car_simulated).",
+    )
+    p_opt.add_argument(
+        "--include-polylines",
+        action="store_true",
+        default=False,
+        help="Include raw 2D map_polyline_before/after coordinates.",
+    )
+
+    p_sim = sub.add_parser(
+        "simulate-route",
+        parents=[common],
+        help="Simulate a train route across 2+ stations on the directed rail graph (read-only).",
+    )
+    p_sim.add_argument(
+        "station_ids",
+        nargs="+",
+        help="At least 2 station IDs, actor IDs, identifier paths, or exact station names.",
+    )
+    p_sim.add_argument(
+        "--wagons",
+        "--wagon-count",
+        dest="wagon_count",
+        type=int,
+        default=4,
+        help="Number of freight/fluid cars in the simulated consist (default: 4).",
+    )
+    p_sim.add_argument(
+        "--no-optimize",
+        action="store_true",
+        default=False,
+        help="Keep exact input stop order instead of optimizing loop distance.",
+    )
+    p_sim.add_argument(
+        "--load-cycle-sec",
+        type=float,
+        default=27.0,
+        help="Estimated docking/loading dwell time per stop in seconds (default: 27.0).",
     )
 
     p_bal = sub.add_parser(
@@ -1378,7 +1509,11 @@ def run_cli(argv: list[str] | None = None, client: MapperClient | None = None) -
                 return 0
             factory_id = resolve_factory_id(api, args.query, plan_only=bool(args.plan_only))
             quoted = urllib.parse.quote(factory_id, safe="")
-            detail = api.request_json("GET", f"/api/factories/{quoted}")
+            detail = api.request_json(
+                "GET",
+                f"/api/factories/{quoted}",
+                params={"detail_level": args.detail_level},
+            )
             if raw_json:
                 print(json.dumps(detail, indent=2))
             else:
@@ -1396,7 +1531,11 @@ def run_cli(argv: list[str] | None = None, client: MapperClient | None = None) -
                 return 0
             train_id = resolve_train_id(api, args.query, plan_only=bool(args.plan_only))
             quoted = urllib.parse.quote(train_id, safe="")
-            detail = api.request_json("GET", f"/api/trains/{quoted}")
+            detail = api.request_json(
+                "GET",
+                f"/api/trains/{quoted}",
+                params={"include_polylines": bool(args.include_polylines)},
+            )
             if raw_json:
                 print(json.dumps(detail, indent=2))
             else:
@@ -1408,12 +1547,32 @@ def run_cli(argv: list[str] | None = None, client: MapperClient | None = None) -
             result = api.request_json(
                 "POST",
                 f"/api/trains/{quoted}/optimize-loop",
+                params={"include_polylines": bool(args.include_polylines)},
                 json_body={"mode": args.mode},
             )
             if raw_json:
                 print(json.dumps(result, indent=2))
             else:
                 print(format_optimize_train(result))
+            return 0
+
+        if args.command == "simulate-route":
+            if len(args.station_ids) < 2:
+                raise MapperClientError("simulate-route requires at least 2 station IDs or names.")
+            result = api.request_json(
+                "POST",
+                "/api/rail/simulate-route",
+                json_body={
+                    "station_ids": list(args.station_ids),
+                    "wagon_count": int(args.wagon_count),
+                    "optimize_order": not bool(args.no_optimize),
+                    "load_cycle_sec": float(args.load_cycle_sec),
+                },
+            )
+            if raw_json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(format_simulate_route(result))
             return 0
 
         if args.command == "balance":

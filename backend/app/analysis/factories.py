@@ -28,6 +28,7 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from app.analysis.regions import classify_region_label
 from app.analysis.resources import (
     PURITY_MULTIPLIERS,
     _extractor_base_rate,
@@ -3021,6 +3022,7 @@ def analyze_factories(
         visiting = list(station_visiting_train_objs.get(st.identifier_path, []))
         ov_active = sid in station_override_active_ids
 
+        st_x_m, st_y_m, _ = unreal_cm_to_m(st.pos_cm)
         station_terminals[sid] = FactoryTerminalStation(
             station_id=sid,
             raw_name=st.name,
@@ -3028,6 +3030,7 @@ def analyze_factories(
             physical_direction=phys_dir,
             direction_mismatch=dir_mismatch,
             station_override_active=ov_active,
+            region_label=classify_region_label(st_x_m, st_y_m),
             bay_strip=bay_strip,
             visiting_trains=visiting,
         )
@@ -3422,6 +3425,7 @@ def analyze_factories(
             alert_count=len(alerts),
             station_count=len(attached_station_ids),
             attached_station_ids=attached_station_ids,
+            region_label=classify_region_label(cx, cy),
             notes=notes,
             merged_into_key=merged_into,
             machines=machines,
@@ -3493,6 +3497,7 @@ def analyze_factories(
             alert_count=f.alert_count,
             station_count=f.station_count,
             attached_station_ids=f.attached_station_ids,
+            region_label=f.region_label,
         )
         for f in visible_details
     ]

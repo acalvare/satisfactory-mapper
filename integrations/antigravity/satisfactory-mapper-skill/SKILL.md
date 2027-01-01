@@ -9,27 +9,28 @@ Use this skill whenever the user asks about their live Satisfactory 1.2.6 factor
 
 ## 1. Access Methods
 
-Prefer the configured `satisfactory-mapper` MCP server tools (18 tools total) when available. If MCP tools are not connected in the current session, fall back to the zero-dependency Python 3 CLI (uses only Python stdlib):
+Prefer the configured `satisfactory-mapper` MCP server tools (19 tools total) when available. If MCP tools are not connected in the current session, fall back to the zero-dependency Python 3 CLI (uses only Python stdlib):
 
 - Environment variables:
   - `MAPPER_URL` (default `http://localhost:8000`, or the Unraid LAN URL such as `http://<unraid-ip>:8000`)
   - `MAPPER_API_KEY` (optional, sent as `X-API-Key` header if configured on the server)
 
-### Read-Only Telemetry & Preview Tools (11 tools; never touch `.sav` files or game server)
+### Read-Only Telemetry & Preview Tools (12 tools; never touch `.sav` files or game server)
 
 | Goal | MCP Tool | CLI Fallback |
 | --- | --- | --- |
-| Prioritized triage brief | `get_triage_summary` (`plan_only?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py triage --format md [--plan-only]` |
-| List factories | `list_factories` (`plan_only?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py factory [--plan-only]` |
-| Inspect one factory | `inspect_factory` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py factory "<id-or-name>" [--plan-only]` |
-| List trains | `list_trains` (`plan_only?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py train [--plan-only]` |
-| Inspect one train | `inspect_train` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py train "<id-or-name>" [--plan-only]` |
-| Simulate train loop optimization | `optimize_train_loop` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py optimize-train <train_id> --mode car_simulated` |
+| Prioritized triage brief (with `play_duration_sec`/`delta_play_sec`) | `get_triage_summary` (`plan_only?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py triage --format md [--plan-only]` |
+| List factories (with `region_label`) | `list_factories` (`plan_only?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py factory [--plan-only]` |
+| Inspect one factory (`detail_level="summary"` default) | `inspect_factory` (`detail_level?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py factory "<id-or-name>" [--detail-level summary\|full] [--plan-only]` |
+| List trains (with `play_duration_sec`/`delta_play_sec`) | `list_trains` (`plan_only?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py train [--plan-only]` |
+| Inspect one train (`include_polylines=false` default) | `inspect_train` (`include_polylines?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py train "<id-or-name>" [--include-polylines] [--plan-only]` |
+| Simulate train loop optimization (`include_polylines=false` default) | `optimize_train_loop` (`include_polylines?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py optimize-train <train_id> --mode car_simulated [--include-polylines]` |
+| Pre-build directed rail route simulator | `simulate_route` (`station_ids`, `wagon_count?`, `optimize_order?`, `load_cycle_sec?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py simulate-route <st1> <st2> [...] [--wagons 4] [--no-optimize] [--load-cycle-sec 27]` |
 | Global item balance & locations | `get_item_balance` (`plan_only?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py balance --deficits-only [--plan-only]` |
 | Power grid & fuel buffers | `get_power_grid` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py power` |
 | Authoritative plan JSON Schema & example | `get_plan_schema` (`include_example?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py plan-schema [--schema-only] [--json]` |
-| Phase 4 plan vs live save | `get_plan_comparison` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py plan-compare` |
-| Dry-run surgical patch preview | `preview_patch` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py preview-patch ops.json` |
+| Phase 4 plan vs live save (multi-output `output_comparisons`) | `get_plan_comparison` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py plan-compare` |
+| Dry-run surgical patch preview & rail guardrails | `preview_patch` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py preview-patch ops.json` |
 
 ### Mapper Metadata & Plan Annotation Tools (4 tools; Mapper SQLite & local plan JSON ONLY)
 
@@ -65,16 +66,19 @@ Pass `plan_only: true` in MCP tools (`get_triage_summary`, `list_factories`, `li
 1. **Always start with triage**: Call `get_triage_summary` (`format: "markdown"`, optionally `plan_only: true`) or run `mapper_cli.py triage --format md [--plan-only]`. This collapses duplicate downstream starving alerts under their upstream root causes and ranks fixes by blast-radius score (0 to 100).
 2. **Curate plan scope & labels when helpful**: Use `upload_plan` to load an updated `factory-plan.v1.json`, `set_factory_override` / `bulk_set_factory_overrides` to link factories to plan IDs or mark abandoned starter sites `is_legacy: true`, and `set_station_override` to fix misattached stations.
 3. **Drill into top root causes**:
-   - Use `inspect_factory` to check linked extractors (`shared_factory_count`, purity, clock speed), attached rail terminal bays (`physical_direction`, `direction_mismatch`, fill percentages), machine statuses, `in_plan` status, and net flows.
-   - Use `inspect_train` to check vehicle slots, bay alignment mismatches, unreachable stops, and car throughput capacities vs demand. Run `optimize_train_loop` (`mode: "car_simulated"`) to verify whether reordering stops saves loop time without cargo overflow or contamination.
+   - Use `inspect_factory` (defaults to `detail_level="summary"`, returning `recipe_summary` plus only degraded/starving/back-pressured machines; pass `detail_level="full"` only when every healthy machine is needed) to check `region_label`, linked extractors (`shared_factory_count`, purity, clock speed), attached rail terminal bays (`physical_direction`, `direction_mismatch`, fill percentages, per-bay belt balance and `imbalance_warning`), cross-cluster `input_sources` (tracing inbound belts to feeding station bays including mixed sushi bays, visiting trains, extractors, and upstream factories), `logistics_sinks_and_splitters` (AWESOME Sinks and Smart Splitter overflow rules), `pipe_networks` (manifold demand, min-cut capacity, loops, recycled byproducts), `in_plan` status, and net flows.
+   - Use `inspect_train` (defaults to `include_polylines=false` to omit raw 2D coordinate arrays; pass `include_polylines=true` only if geometry is explicitly needed) to check vehicle slots, bay alignment mismatches, unreachable stops, simulation clock (`play_duration_sec`/`delta_play_sec`), and car throughput capacities vs demand. Run `optimize_train_loop` (`mode: "car_simulated"`, `include_polylines: false` by default) to verify whether reordering stops saves loop time without cargo overflow or contamination, or call `simulate_route(station_ids, wagon_count, optimize_order, load_cycle_sec)` to evaluate brand-new or trimmed routes before building or patching a train.
    - Use `get_item_balance` with `deficits_only: true`, optional `plan_only: true`, or a specific `item_query` (a single-item match automatically returns producer, consumer, storage, platform, and freight car locations).
    - Use `get_power_grid` to verify headroom, battery drain, and generator fuel buffer minutes before recommending overclocking or new factories.
-   - Use `get_plan_comparison` to see which Phase 4 targets, factories, stations, or train routes are short or unmatched.
+   - Use `get_plan_comparison` to see which Phase 4 targets, factories (including every item in multi-output `output_comparisons`), stations, or train routes are short or unmatched, along with `play_duration_sec` and `delta_play_sec`.
 
-## 4. Interpreting Triage Buckets, Blast-Radius Scores & `inferred` Flags
+## 4. Interpreting Triage Buckets, Simulation Clock, Blast-Radius Scores & `inferred` Flags
 
+- **In-game simulation clock (`play_duration_sec` & `delta_play_sec`)**: Satisfactory dedicated servers pause simulation when zero players are connected. Always check `play_duration_sec`, `delta_play_sec`, and `simulation_paused` in `get_triage_summary`, `list_trains`, `inspect_train`, and `get_plan_comparison` before concluding a train is stalled (`stalled_inferred` is gated on elapsed unpaused game seconds).
+- **Human-readable map regions (`region_label`)**: Factories and stations include a deterministic `region_label` (for example, `"west coast (Gold Coast)"`, `"southeast (Grass Fields)"`). Use `region_label` consistently when referring to map locations for the player.
 - **`action_required` (top_fixes)**: Ranked 0 to 100 by severity, downstream factories unlocked (`downstream_count`), power-grid risk, Phase 4 plan priority, and quick-fix availability. Focus remediation here first.
 - **`expected_backpressure`**: Factories with full output buffers where no non-legacy downstream consumer is starving and no multi-output byproduct is jamming production. Do NOT treat healthy back-pressure as a defect. By contrast, multi-output byproduct jams (such as Heavy Oil Residue, Polymer Resin, or Water blocking a primary output) remain in `action_required`.
+- **`expected_overbuild`**: Plan-linked factories already meeting >= 100% of every planned output target where extra blueprint machines sit idle or starved by belt cap. Do NOT recommend adding inputs to intentional overbuild.
 - **`advisory`**: Rail signal hygiene and informational notices. Address opportunistically, not ahead of root-cause starvation or power risk.
 - **`inferred` flags**: Always check and disclose `inferred`, `inferred_flags`, `rate_inferred`, `deficit_inferred`, `stalled_inferred`, and `power_source: "formula_inferred"`. Clearly distinguish save-verified facts from inferred heuristics so the player knows what to double-check in-game.
 
@@ -83,15 +87,19 @@ Pass `plan_only: true` in MCP tools (`get_triage_summary`, `list_factories`, `li
 Whenever diagnosing bottlenecks or planning Phase 4 fixes, present **2 to 3 prioritized, concrete options** with explicit trade-offs:
 - Root cause being solved and downstream factories/items unlocked (`downstream_count`).
 - Throughput gained, power impact (MW), and rail/logistics complexity.
-- Execution path: quick surgical save patch (simulated with `optimize_train_loop`, dry-run verified via `preview_patch`, and queued in the human-approval inbox via `propose_patch` for review in the Web UI) vs in-game factory/train/belt build.
+- Execution path: quick surgical save patch (simulated with `optimize_train_loop` or `simulate_route`, dry-run verified via `preview_patch`, and queued in the human-approval inbox via `propose_patch` for review in the Web UI) vs in-game factory/train/belt build.
 
-### Agent Patch Proposal Workflow (`optimize_train_loop` -> `propose_patch` -> Human Approval)
+### Agent Patch Proposal Workflow (`simulate_route` / `optimize_train_loop` -> `preview_patch` -> `propose_patch` -> Human Approval)
 
 When recommending a surgical timetable, platform-mode, rename, or self-driving fix:
-1. Run `inspect_train` and `optimize_train_loop` (`mode: "car_simulated"`) to confirm distance/time savings with zero cargo overflow or contamination hazards.
-2. Optionally call `preview_patch` to inspect exact before/after diffs and docked/drift warnings (read-only; works without an API key).
+1. Run `inspect_train` and `optimize_train_loop` (`mode: "car_simulated"`) for existing routes, or `simulate_route` for new/trimmed station subsets, to confirm directed rail distance, `est_loop_min`, reachability, and throughput with zero cargo overflow or contamination hazards.
+2. Call `preview_patch` to inspect exact before/after diffs AND the 4 automated rail guardrails:
+   - `route_metrics`: before/after directed loop distance, `est_loop_min`, and any `unreachable_legs`.
+   - `consist_alignment_warnings`: catches filtered items assigned to a bay index beyond `train.wagon_count` (or aligned with a locomotive).
+   - `item_throughput_impacts`: flags fleet-wide rail capacity shortfalls (`is_shortfall: true`) against downstream consumer demand.
+   - `mainline_obstruction_warnings`: emits `MAINLINE_OBSTRUCTION_RISK` naming blocked trains when `set_self_driving: false` would stop a train on a shared signal block.
 3. Call `propose_patch(title, rationale, operations)` (which auto-resolves `source_snapshot_id` from `/api/health` if omitted) to validate and queue the proposal in Satisfactory Mapper's SQLite approval inbox.
-4. Report the proposal ID, verified diff summary, and any docked or snapshot-drift warnings to the user. The user reviews the proposal in the Web UI (`Agent Proposals` tab inside the Patch Review modal) to either **Approve & Stage**, **Open in Timetable Editor** to tweak stops/filters first, or **Dismiss**, and then manually exports, runs the mandatory offline local Windows client load test, and uploads with `LoadSaveGame=false`.
+4. Report the proposal ID, verified diff summary, guardrail results, and any docked or snapshot-drift warnings to the user. The user reviews the proposal in the Web UI (`Agent Proposals` tab inside the Patch Review modal) to either **Approve & Stage**, **Open in Timetable Editor** to tweak stops/filters first, or **Dismiss**, and then manually exports, runs the mandatory offline local Windows client load test, and uploads with `LoadSaveGame=false`.
 
 ## 6. Phase 4 Plan Schema Compliance & Publishing Workflow
 

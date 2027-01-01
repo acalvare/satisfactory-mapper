@@ -376,7 +376,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "list_factories",
         "description": (
             "List clustered factories in the active snapshot with health status, "
-            "efficiency, power draw, outputs, and alert counts (read-only)."
+            "efficiency, power draw, outputs, region_label, and alert counts (read-only)."
         ),
         "inputSchema": {
             "type": "object",
@@ -406,8 +406,10 @@ TOOLS: list[dict[str, Any]] = [
         "name": "inspect_factory",
         "description": (
             "Inspect detailed telemetry for a single factory by exact ID or case-insensitive "
-            "name substring, including extractors, attached rail stations, machines, net flows, "
-            "and alerts (read-only)."
+            "name substring, including region_label, extractors, attached rail stations, "
+            "cross-cluster input_sources, logistics_sinks_and_splitters, pipe_networks, "
+            "recipe_summary, net flows, and alerts (read-only). Defaults to detail_level='summary' "
+            "which omits healthy individual machines to keep payloads compact; pass 'full' for all machines."
         ),
         "inputSchema": {
             "type": "object",
@@ -415,6 +417,15 @@ TOOLS: list[dict[str, Any]] = [
                 "factory_id_or_query": {
                     "type": "string",
                     "description": "Exact factory_id or case-insensitive name substring.",
+                },
+                "detail_level": {
+                    "type": "string",
+                    "enum": ["summary", "full"],
+                    "default": "summary",
+                    "description": (
+                        "Payload verbosity: 'summary' (default, returns recipe_summary and only "
+                        "non-healthy machines) or 'full' (includes every individual machine)."
+                    ),
                 },
             },
             "required": ["factory_id_or_query"],
@@ -425,7 +436,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "list_trains",
         "description": (
             "List trains in the active snapshot with consist, stop counts, loop metrics, "
-            "and diagnostics (read-only)."
+            "in-game simulation clock (play_duration_sec/delta_play_sec), and diagnostics (read-only)."
         ),
         "inputSchema": {
             "type": "object",
@@ -449,7 +460,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Inspect detailed telemetry for a single train by exact ID or case-insensitive "
             "name substring, including vehicles, timetable stops, bay alignments, car capacities, "
-            "and diagnostics (read-only)."
+            "simulation clock, and diagnostics (read-only). Omits heavy route_polyline arrays by "
+            "default (include_polylines=false)."
         ),
         "inputSchema": {
             "type": "object",
@@ -457,6 +469,11 @@ TOOLS: list[dict[str, Any]] = [
                 "train_id_or_query": {
                     "type": "string",
                     "description": "Exact train_id or case-insensitive name substring.",
+                },
+                "include_polylines": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include raw 2D route_polyline coordinates (default: false to keep payloads compact).",
                 },
             },
             "required": ["train_id_or_query"],
@@ -467,7 +484,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "optimize_train_loop",
         "description": (
             "Run read-only loop optimization simulation for a train timetable to evaluate "
-            "distance and loop time savings without modifying any save."
+            "distance and loop time savings without modifying any save. Omits heavy "
+            "map_polyline_before/after arrays by default (include_polylines=false)."
         ),
         "inputSchema": {
             "type": "object",
@@ -482,8 +500,54 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "car_simulated",
                     "description": "Optimization simulation mode.",
                 },
+                "include_polylines": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include raw 2D map_polyline_before/after coordinates (default: false to keep payloads compact).",
+                },
             },
             "required": ["train_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "simulate_route",
+        "description": (
+            "Simulate a read-only train route across 2+ existing stations on the directed rail "
+            "graph before building or patching a train. Returns optimal stop order, leg-by-leg "
+            "distances, est_loop_min, unreachable legs, and per-car/fleet max throughput by stack size."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "station_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2,
+                    "maxItems": 100,
+                    "description": "List of at least 2 station IDs, actor IDs, identifier paths, or exact station names.",
+                },
+                "wagon_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 4,
+                    "description": "Number of freight/fluid cars in the simulated consist (default: 4).",
+                },
+                "optimize_order": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Optimize stop sequence for shortest directed loop distance (default: true).",
+                },
+                "load_cycle_sec": {
+                    "type": "number",
+                    "minimum": 0.0,
+                    "maximum": 300.0,
+                    "default": 27.0,
+                    "description": "Estimated docking/loading dwell time per stop in seconds (default: 27.0).",
+                },
+            },
+            "required": ["station_ids"],
             "additionalProperties": False,
         },
     },
@@ -567,7 +631,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "preview_patch",
         "description": (
             "Strictly read-only dry-run preview of surgical save patch operations "
-            "(timetable edits, platform mode flips, renames, self-driving). Never exports "
+            "(timetable edits, platform mode flips, renames, self-driving). Returns "
+            "before/after diffs plus directed rail route_metrics, consist_alignment_warnings, "
+            "item_throughput_impacts, and mainline_obstruction_warnings. Never exports "
             "or uploads any save file."
         ),
         "inputSchema": {
@@ -989,7 +1055,7 @@ def execute_tool(
     arguments: dict[str, Any],
     client: MapperHttpClient,
 ) -> tuple[str, bool]:
-    """Execute one of the 18 Mapper telemetry, preview, metadata, or proposal tools.
+    """Execute one of the 19 Mapper telemetry, preview, metadata, or proposal tools.
 
     Returns (text, is_error).
     """
@@ -1042,9 +1108,16 @@ def execute_tool(
 
         if name == "inspect_factory":
             query = str(arguments.get("factory_id_or_query", ""))
+            detail_level = str(arguments.get("detail_level", "summary")).strip().lower()
+            if detail_level not in ("summary", "full"):
+                return f"Invalid detail_level '{detail_level}'. Expected 'summary' or 'full'.", True
             fid = _resolve_factory_id(client, query)
             quoted = urllib.parse.quote(fid, safe="")
-            detail = client.request_json("GET", f"/api/factories/{quoted}")
+            detail = client.request_json(
+                "GET",
+                f"/api/factories/{quoted}",
+                params={"detail_level": detail_level},
+            )
             return json.dumps(detail, indent=2), False
 
         if name == "list_trains":
@@ -1066,9 +1139,14 @@ def execute_tool(
 
         if name == "inspect_train":
             query = str(arguments.get("train_id_or_query", ""))
+            include_polylines = bool(arguments.get("include_polylines", False))
             tid = _resolve_train_id(client, query)
             quoted = urllib.parse.quote(tid, safe="")
-            detail = client.request_json("GET", f"/api/trains/{quoted}")
+            detail = client.request_json(
+                "GET",
+                f"/api/trains/{quoted}",
+                params={"include_polylines": include_polylines},
+            )
             return json.dumps(detail, indent=2), False
 
         if name == "optimize_train_loop":
@@ -1078,11 +1156,45 @@ def execute_tool(
             mode = str(arguments.get("mode", "car_simulated"))
             if mode not in ("cyclic", "car_simulated"):
                 return f"Invalid mode '{mode}'. Expected 'cyclic' or 'car_simulated'.", True
+            include_polylines = bool(arguments.get("include_polylines", False))
             quoted = urllib.parse.quote(train_id, safe="")
             result = client.request_json(
                 "POST",
                 f"/api/trains/{quoted}/optimize-loop",
+                params={"include_polylines": include_polylines},
                 json_body={"mode": mode},
+            )
+            return json.dumps(result, indent=2), False
+
+        if name == "simulate_route":
+            raw_station_ids = arguments.get("station_ids")
+            if not isinstance(raw_station_ids, list) or len(raw_station_ids) < 2:
+                return "station_ids must be an array with at least 2 station identifiers or names.", True
+            station_ids = [str(s).strip() for s in raw_station_ids if str(s).strip()]
+            if len(station_ids) < 2:
+                return "station_ids must contain at least 2 non-empty station identifiers or names.", True
+            try:
+                wagon_count = int(arguments.get("wagon_count", 4))
+            except (TypeError, ValueError):
+                return "wagon_count must be an integer between 1 and 20.", True
+            if wagon_count < 1 or wagon_count > 20:
+                return "wagon_count must be an integer between 1 and 20.", True
+            optimize_order = bool(arguments.get("optimize_order", True))
+            try:
+                load_cycle_sec = float(arguments.get("load_cycle_sec", 27.0))
+            except (TypeError, ValueError):
+                return "load_cycle_sec must be a number between 0 and 300.", True
+            if load_cycle_sec < 0.0 or load_cycle_sec > 300.0:
+                return "load_cycle_sec must be a number between 0 and 300.", True
+            result = client.request_json(
+                "POST",
+                "/api/rail/simulate-route",
+                json_body={
+                    "station_ids": station_ids,
+                    "wagon_count": wagon_count,
+                    "optimize_order": optimize_order,
+                    "load_cycle_sec": load_cycle_sec,
+                },
             )
             return json.dumps(result, indent=2), False
 

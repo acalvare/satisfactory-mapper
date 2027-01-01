@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.analysis.diff import compute_factory_history
 from app.analysis.factories import FactoryAnalysisResult, analyze_factories, compute_plan_scope
+from app.analysis.factory_logistics import enrich_factory_detail_with_logistics
 from app.analysis.fluid_diagnostics import (
     analyze_fluid_and_power_diagnostics,
     build_fix_overlays_for_factory,
@@ -24,6 +25,7 @@ from app.analysis.layout3d import (
     build_factory_layout3d,
     load_building_specs_3d,
 )
+from app.analysis.regions import classify_region_label
 from app.api._mock_loader import load_mock_bundle
 from app.infra import auth as _auth_mod
 from app.schemas import (
@@ -216,12 +218,40 @@ async def list_factories(
 
 
 @router.get("/{factory_id}", response_model=FactoryDetail)
-async def get_factory_detail(factory_id: str) -> FactoryDetail:
+async def get_factory_detail(
+    factory_id: str,
+    detail_level: Literal["summary", "full"] = Query(default="full"),
+) -> FactoryDetail:
     rt = _get_live_runtime()
     if rt is None:
         data = json.loads(json.dumps(load_mock_bundle("factories")["factory_detail"]))
         data["factory_id"] = factory_id
-        return FactoryDetail.model_validate(data)
+        detail = FactoryDetail.model_validate(data)
+        if not detail.region_label:
+            detail = detail.model_copy(
+                update={
+                    "region_label": classify_region_label(
+                        detail.centroid_m.x, detail.centroid_m.y
+                    )
+                }
+            )
+        if detail_level == "summary":
+            kept = [
+                m
+                for m in detail.machines
+                if m.health_status != "healthy"
+                or m.efficiency_5m < 95.0
+                or m.is_paused
+                or bool(m.inferred_flags)
+            ]
+            detail = detail.model_copy(
+                update={
+                    "detail_level": "summary",
+                    "healthy_machines_omitted": len(detail.machines) - len(kept),
+                    "machines": kept,
+                }
+            )
+        return detail
 
     analysis = _get_factory_analysis(rt, hide_legacy=False)
     detail = analysis.get_factory(factory_id)
@@ -240,6 +270,10 @@ async def get_factory_detail(factory_id: str) -> FactoryDetail:
     updates: dict[str, Any] = {}
     if detail.in_plan != is_in_plan:
         updates["in_plan"] = is_in_plan
+    if not detail.region_label:
+        updates["region_label"] = classify_region_label(
+            detail.centroid_m.x, detail.centroid_m.y
+        )
 
     # Attach 3D/inspector diagnostic fix overlays (sloshing heat strips, fuel budget, fix steps)
     get_power_fn = getattr(rt, "get_power", None)
@@ -263,6 +297,49 @@ async def get_factory_detail(factory_id: str) -> FactoryDetail:
 
     if updates:
         detail = detail.model_copy(update=updates)
+
+    # Always enrich with cross-cluster input_sources, sinks/splitters, and pipe_networks
+    detail = enrich_factory_detail_with_logistics(detail, analysis, rt.catalog)
+
+    if detail_level == "summary":
+        kept_machines = [
+            m
+            for m in detail.machines
+            if m.health_status != "healthy"
+            or m.efficiency_5m < 95.0
+            or m.is_paused
+            or bool(m.inferred_flags)
+        ]
+        # Strip heavy 3D-viewer-only actor/pipe/beacon coordinate arrays from fix_overlays
+        # while preserving diagnostic title, summary, steps, and fuel_budget.
+        compact_overlays = [
+            ov.model_copy(
+                update={
+                    "machine_hops": [],
+                    "highlighted_pipe_ids": [],
+                    "highlighted_actor_ids": [],
+                    "beacons": [],
+                    "guide_lines": [],
+                }
+            )
+            for ov in detail.fix_overlays
+        ]
+        detail = detail.model_copy(
+            update={
+                "detail_level": "summary",
+                "healthy_machines_omitted": len(detail.machines) - len(kept_machines),
+                "machines": kept_machines,
+                "fix_overlays": compact_overlays,
+            }
+        )
+    else:
+        detail = detail.model_copy(
+            update={
+                "detail_level": "full",
+                "healthy_machines_omitted": 0,
+            }
+        )
+
     return detail
 
 

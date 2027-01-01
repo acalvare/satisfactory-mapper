@@ -503,16 +503,47 @@ async def get_plan_schema() -> dict[str, Any]:
     }
 
 
+def _compute_simulation_clock(rt) -> tuple[int, int | None, bool]:
+    """Compute (play_duration_sec, delta_play_sec, simulation_paused) for active save."""
+    world = getattr(rt, "world", None)
+    header = getattr(world, "header", None) if world is not None else None
+    has_world_clock = header is not None and getattr(header, "play_duration_seconds", None) is not None
+    play_duration_sec = int(header.play_duration_seconds) if has_world_clock else 0
+
+    snaps = rt.db.list_snapshots(limit=2) if getattr(rt, "db", None) is not None else []
+    if not has_world_clock and snaps:
+        play_duration_sec = int(snaps[0].get("play_duration_sec", 0))
+
+    if len(snaps) >= 2:
+        prev_play = int(snaps[1].get("play_duration_sec", 0))
+        delta_play_sec: int | None = play_duration_sec - prev_play
+        simulation_paused = delta_play_sec == 0
+    else:
+        delta_play_sec = None
+        simulation_paused = False
+
+    return play_duration_sec, delta_play_sec, simulation_paused
+
+
 @router.get("/plan/compare", response_model=PlanCompareResponse)
 async def get_plan_compare() -> PlanCompareResponse:
     rt = get_runtime()
-    return rt.get_plan_compare()
+    play_duration_sec, delta_play_sec, simulation_paused = _compute_simulation_clock(rt)
+    resp = rt.get_plan_compare()
+    return resp.model_copy(
+        update={
+            "play_duration_sec": play_duration_sec,
+            "delta_play_sec": delta_play_sec,
+            "simulation_paused": simulation_paused,
+        }
+    )
 
 
 def _compute_triage(
     *, hide_legacy: bool, include_muted: bool, plan_only: bool = False
 ) -> TriageResponse:
     rt = get_runtime()
+    play_duration_sec, delta_play_sec, simulation_paused = _compute_simulation_clock(rt)
     alerts_res = _compute_alerts(
         rt,
         hide_legacy=hide_legacy,
@@ -525,7 +556,11 @@ def _compute_triage(
             hide_legacy=hide_legacy,
             include_muted=include_muted,
             plan_only=plan_only,
+            play_duration_sec=play_duration_sec,
+            delta_play_sec=delta_play_sec,
+            simulation_paused=simulation_paused,
         )
+    plan_compare = rt.get_plan_compare() if rt.plan is not None else None
     return build_triage(
         alerts_res,
         factories_res=rt.get_factories(hide_legacy=False),
@@ -533,10 +568,13 @@ def _compute_triage(
         balance_res=_compute_balance(rt, hide_legacy=hide_legacy, plan_only=plan_only),
         macro_graph=_compute_macro_graph(rt, hide_legacy=hide_legacy, plan_only=plan_only),
         power_res=rt.get_power(),
-        plan_compare=rt.get_plan_compare(),
+        plan_compare=plan_compare,
         hide_legacy=hide_legacy,
         include_muted=include_muted,
         plan_only=plan_only,
+        play_duration_sec=play_duration_sec,
+        delta_play_sec=delta_play_sec,
+        simulation_paused=simulation_paused,
     )
 
 

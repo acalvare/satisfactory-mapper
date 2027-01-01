@@ -31,7 +31,8 @@ from app.analysis.factories import (
     compute_physical_direction,
 )
 from app.analysis.rail_graph import RailGraph, canonical_station_id
-from app.infra.catalog import GameCatalog
+from app.analysis.regions import classify_region_label
+from app.infra.catalog import FALLBACK_BELT_RATES, FALLBACK_PIPE_RATES, GameCatalog
 from app.parser.domain_extract import (
     DockingRuleSetData,
     FactoryConnectionData,
@@ -60,6 +61,10 @@ from app.schemas import (
     OptimizeLoopRequest,
     OptimizeLoopResponse,
     PlatformBayDetail,
+    SimulateRouteRequest,
+    SimulateRouteResponse,
+    SimulatedCarThroughput,
+    SimulatedLegDetail,
     SlotBayMatch,
     StationBayChip,
     StationDetail,
@@ -69,16 +74,19 @@ from app.schemas import (
     TrainDetail,
     TrainDiagnostic,
     TrainVehicleSlot,
+    UnreachableLegSchema,
     Vec2M,
     Vec3M,
 )
 
 FG_NONE_DESCRIPTOR = "/Script/FactoryGame.FGNoneDescriptor"
+DESC_NONE_BLUEPRINT = "/Game/FactoryGame/Resource/FilteringRules/Desc_None.Desc_None_C"
 EXACT_HELD_KARP_MAX_STOPS = 12
 FREIGHT_WAGON_SLOTS = 32
 FREIGHT_PLATFORM_SLOTS = 48
 FLUID_CAR_CAPACITY_M3 = 1600.0
 FLUID_PLATFORM_CAPACITY_M3 = 2400.0
+STALLED_INFERRED_MIN_DT_SEC = 180.0
 
 # Speed model constants (calibrated around Satisfactory 1.2.6 locomotive physics)
 EFFECTIVE_CRUISE_SPEED_M_S = 26.0  # ~93.6 km/h average accounting for grades & signals
@@ -101,7 +109,12 @@ def _normalize_docking_definition(raw_enum: str) -> DockingDefinition:
 
 
 def _is_none_descriptor(path: str) -> bool:
-    return path == FG_NONE_DESCRIPTOR or short_class_name(path) == "FGNoneDescriptor"
+    short = short_class_name(path)
+    return (
+        path == FG_NONE_DESCRIPTOR
+        or path == DESC_NONE_BLUEPRINT
+        or short in ("FGNoneDescriptor", "Desc_None_C")
+    )
 
 
 def _classify_filter(descriptors: list[str]) -> tuple[Literal["all", "none", "explicit"], list[str]]:
@@ -245,6 +258,90 @@ def _estimate_loop_time_min(
     return round(total_sec / 60.0, 2)
 
 
+def _conduit_rated_cap_per_min(
+    world: SaveWorld,
+    catalog: GameCatalog,
+    connected_component: str,
+    *,
+    is_pipe: bool,
+) -> float:
+    """Resolve the rated throughput (items/min or m3/min) of a connected belt, lift, or pipe."""
+    if not connected_component or "." not in connected_component:
+        return 0.0
+    outer_path = connected_component.rsplit(".", 1)[0]
+    span = world.get_span(outer_path)
+    if span is None:
+        return 0.0
+    short_cls = short_class_name(span.class_path)
+    if is_pipe:
+        try:
+            return float(catalog.get_pipe_max_rate(short_cls))
+        except Exception:
+            return float(FALLBACK_PIPE_RATES.get(short_cls, 0.0))
+    try:
+        return float(catalog.get_belt_max_rate(short_cls))
+    except Exception:
+        return float(FALLBACK_BELT_RATES.get(short_cls, 0.0))
+
+
+@dataclass(slots=True)
+class _PlatformConduitStats:
+    has_in: bool = False
+    has_out: bool = False
+    in_count: int = 0
+    in_cap: float = 0.0
+    out_count: int = 0
+    out_cap: float = 0.0
+
+
+def _extract_platform_conduit_stats(
+    world: SaveWorld,
+    catalog: GameCatalog,
+    platform_actor_ids: set[str],
+    factory_conns: list[FactoryConnectionData] | None = None,
+    pipe_conns: list[PipeConnectionData] | None = None,
+) -> dict[str, _PlatformConduitStats]:
+    """Extract connected belt/pipe counts, directions, and rated tier capacities per platform."""
+    fconns = factory_conns if factory_conns is not None else extract_factory_connections(world)
+    pconns = pipe_conns if pipe_conns is not None else extract_pipe_connections(world)
+
+    stats: dict[str, _PlatformConduitStats] = {
+        pid: _PlatformConduitStats() for pid in platform_actor_ids
+    }
+
+    for fc in fconns:
+        if fc.outer_path not in stats or not fc.connected_component:
+            continue
+        st = stats[fc.outer_path]
+        suffix = fc.component_id.rsplit(".", 1)[-1]
+        cap = _conduit_rated_cap_per_min(world, catalog, fc.connected_component, is_pipe=False)
+        if "Input" in suffix:
+            st.has_in = True
+            st.in_count += 1
+            st.in_cap += cap
+        elif "Output" in suffix:
+            st.has_out = True
+            st.out_count += 1
+            st.out_cap += cap
+
+    for pc in pconns:
+        if pc.outer_path not in stats or not pc.connected_component:
+            continue
+        st = stats[pc.outer_path]
+        suffix = pc.component_id.rsplit(".", 1)[-1]
+        cap = _conduit_rated_cap_per_min(world, catalog, pc.connected_component, is_pipe=True)
+        if "Input" in suffix:
+            st.has_in = True
+            st.in_count += 1
+            st.in_cap += cap
+        elif "Output" in suffix:
+            st.has_out = True
+            st.out_count += 1
+            st.out_cap += cap
+
+    return stats
+
+
 def _extract_platform_belt_directions(
     world: SaveWorld,
     platform_actor_ids: set[str],
@@ -279,6 +376,65 @@ def _extract_platform_belt_directions(
     return {pid: (has_in.get(pid, False), has_out.get(pid, False)) for pid in platform_actor_ids}
 
 
+def _annotate_sibling_bay_imbalances(
+    bay_details: list[PlatformBayDetail],
+    bay_strip: list[StationBayChip],
+) -> None:
+    """Detect and annotate uneven fill% or belt count across sibling bays at one station.
+
+    Triggers when 2+ bays at the same station carry the same item in the same mode
+    (load/unload) and either:
+    - fill% diverges by more than 50 percentage points, OR
+    - belt counts differ sharply (max_belts >= 2 * min_belts with max_belts > 0).
+    """
+    groups: dict[tuple[str, str], list[int]] = {}
+    for idx, chip in enumerate(bay_strip):
+        if chip.mode not in ("load", "unload") or not chip.item_class:
+            continue
+        groups.setdefault((chip.mode, chip.item_class), []).append(idx)
+
+    for (_mode, _item_cls), indices in groups.items():
+        if len(indices) < 2:
+            continue
+        chips = [bay_strip[i] for i in indices]
+        hi_fill = max(chips, key=lambda c: c.fill_pct)
+        lo_fill = min(chips, key=lambda c: c.fill_pct)
+        fill_div = hi_fill.fill_pct - lo_fill.fill_pct
+
+        hi_belts = max(chips, key=lambda c: (c.belt_count, c.connected_belt_cap_per_min))
+        lo_belts = min(chips, key=lambda c: (c.belt_count, c.connected_belt_cap_per_min))
+        fill_imbalanced = fill_div > 50.0
+        belt_imbalanced = hi_belts.belt_count > 0 and hi_belts.belt_count >= 2 * lo_belts.belt_count
+
+        if not (fill_imbalanced or belt_imbalanced):
+            continue
+
+        item_label = hi_fill.item_name or hi_fill.item_class or "cargo"
+        if fill_imbalanced and belt_imbalanced:
+            msg = (
+                f"Sibling bay imbalance: Bay {hi_fill.bay_index} at {hi_fill.fill_pct:.0f}% "
+                f"({hi_fill.belt_count} belt(s)) vs Bay {lo_fill.bay_index} at "
+                f"{lo_fill.fill_pct:.0f}% ({lo_fill.belt_count} belt(s)) for {item_label}"
+            )
+        elif fill_imbalanced:
+            msg = (
+                f"Sibling bay imbalance: Bay {hi_fill.bay_index} at {hi_fill.fill_pct:.0f}% "
+                f"vs Bay {lo_fill.bay_index} at {lo_fill.fill_pct:.0f}% for {item_label}"
+            )
+        else:
+            msg = (
+                f"Sibling bay imbalance: Bay {hi_belts.bay_index} has {hi_belts.belt_count} belt(s) "
+                f"({hi_belts.connected_belt_cap_per_min:.0f}/min) vs Bay {lo_belts.bay_index} with "
+                f"{lo_belts.belt_count} belt(s) ({lo_belts.connected_belt_cap_per_min:.0f}/min) "
+                f"for {item_label}"
+            )
+
+        for i in indices:
+            bay_strip[i].imbalance_warning = msg
+            if i < len(bay_details):
+                bay_details[i].imbalance_warning = msg
+
+
 def _station_name_mode_hint(station_name: str) -> Literal["load", "unload", "mixed", "none"]:
     """Parse soft `<-` (export/load) and `->` (import/unload) hints from station names."""
     has_export = bool(_EXPORT_ARROW_RE.search(station_name))
@@ -297,17 +453,29 @@ def _extract_factory_demand_by_station(factories_result: Any) -> dict[str, dict[
     demand: dict[str, dict[str, float]] = {}
     if factories_result is None:
         return demand
-    factories = getattr(factories_result, "factories", None)
+    factories = (
+        getattr(factories_result, "all_factories", None)
+        or getattr(factories_result, "factories", None)
+    )
     if factories is None and isinstance(factories_result, list):
         factories = factories_result
     if not factories:
         return demand
 
     for fac in factories:
-        serving = getattr(fac, "serving_stations", None) or []
+        serving = list(getattr(fac, "serving_stations", None) or [])
+        attached = list(getattr(fac, "attached_station_ids", None) or [])
+        st_keys: set[str] = set()
+        for st_ref in serving + attached:
+            raw_ref = str(st_ref)
+            if raw_ref:
+                st_keys.add(raw_ref)
+                short_ref = short_class_name(raw_ref)
+                if short_ref:
+                    st_keys.add(short_ref)
         inputs = getattr(fac, "inputs", None) or []
-        for st_ref in serving:
-            bucket = demand.setdefault(str(st_ref), {})
+        for st_key in st_keys:
+            bucket = demand.setdefault(st_key, {})
             for ir in inputs:
                 cls_name = short_class_name(getattr(ir, "item_class", ""))
                 rate = float(getattr(ir, "max_rate_per_min", None) or getattr(ir, "rate_per_min", 0.0) or 0.0)
@@ -1046,8 +1214,8 @@ def analyze_trains(
     raw_trains = extract_trains(world, include_inventories=True)
 
     platform_by_actor: dict[str, TrainPlatformData] = {p.actor_id: p for p in raw_platforms}
-    platform_belt_dirs = _extract_platform_belt_directions(
-        world, set(platform_by_actor.keys())
+    platform_conduit_stats = _extract_platform_conduit_stats(
+        world, catalog, set(platform_by_actor.keys())
     )
 
     # Cross-save delta time window (if previous snapshot provided)
@@ -1203,6 +1371,17 @@ def analyze_trains(
                     else plat.smoothed_load_rate
                 )
 
+            cstats = platform_conduit_stats.get(plat.actor_id) or _PlatformConduitStats()
+            if plat.is_in_load_mode is True:
+                belt_cnt = cstats.in_count if cstats.in_count > 0 else cstats.out_count
+                belt_cap = cstats.in_cap if cstats.in_count > 0 else cstats.out_cap
+            elif plat.is_in_load_mode is False:
+                belt_cnt = cstats.out_count if cstats.out_count > 0 else cstats.in_count
+                belt_cap = cstats.out_cap if cstats.out_count > 0 else cstats.in_cap
+            else:
+                belt_cnt = cstats.in_count + cstats.out_count
+                belt_cap = cstats.in_cap + cstats.out_cap
+
             bay_details.append(
                 PlatformBayDetail(
                     bay_index=bay_idx,
@@ -1222,6 +1401,8 @@ def analyze_trains(
                     ),
                     smoothed_load_rate_unit_unverified=True,
                     delta_rate_per_min=delta_rate,
+                    belt_count=belt_cnt,
+                    connected_belt_cap_per_min=round(belt_cap, 1),
                 )
             )
 
@@ -1247,12 +1428,14 @@ def analyze_trains(
                     item_name=chip_item_name,
                     fill_pct=fill_pct,
                     is_reversed=bool(plat.is_orientation_reversed),
+                    belt_count=belt_cnt,
+                    connected_belt_cap_per_min=round(belt_cap, 1),
                 )
             )
 
             # Check FLIPPED_PLATFORM_MODE (freight platforms only; never suggest fluid flip)
             if kind_schema == "freight" and plat.is_in_load_mode is not None:
-                has_in, has_out = platform_belt_dirs.get(plat.actor_id, (False, False))
+                has_in, has_out = cstats.has_in, cstats.has_out
                 if has_in and not has_out and plat.is_in_load_mode is False:
                     platform_diagnostics_by_station.setdefault(sid, []).append(
                         TrainDiagnostic(
@@ -1304,6 +1487,8 @@ def analyze_trains(
                             )
                         )
 
+        _annotate_sibling_bay_imbalances(bay_details, bay_strip)
+
         serv_pairs = serving_trains_by_sid.get(sid, [])
         visiting_trains = [
             StationVisitingTrain(train_id=p[0], train_name=p[1]) for p in serv_pairs
@@ -1343,6 +1528,7 @@ def analyze_trains(
             parent_factory_id=parent_fid,
             parent_factory_name=parent_fname,
             station_override_active=ov_active,
+            region_label=classify_region_label(px, py),
             bay_strip=bay_strip,
             visiting_trains=visiting_trains,
         )
@@ -1808,21 +1994,39 @@ def analyze_trains(
                 )
             )
 
-        # Cross-save inferred STALLED detection (strictly inferred=True, zero unsaved fields)
+        # Cross-save inferred STALLED detection (strictly inferred=True, zero unsaved fields).
+        # Strictly requires >= 180s of unpaused in-game simulation time so paused servers
+        # (delta_play_sec == 0) and short intervals never emit false stall alerts.
         stalled_inferred = False
+        lead_track_pos = tr.vehicles[0].track_position if tr.vehicles else None
+        cur_track_path = lead_track_pos.track_path if lead_track_pos is not None else None
+        cur_track_offset = float(lead_track_pos.offset) if lead_track_pos is not None else None
         current_trains_snap[tid] = {
             "pos_m": [round(vx, 2), round(vy, 2), round(vz, 2)],
             "velocity": round(tr.velocity, 2),
             "current_stop_index": current_stop_idx,
             "is_docked": is_docked,
+            "track_path": cur_track_path,
+            "track_offset": round(cur_track_offset, 2) if cur_track_offset is not None else None,
         }
-        if dt_sec >= 60.0 and tid in prev_trains_snap:
+        if dt_sec >= STALLED_INFERRED_MIN_DT_SEC and tid in prev_trains_snap:
             prev_t = prev_trains_snap[tid]
             ppos = prev_t.get("pos_m", [vx, vy, vz])
             moved_m = math.sqrt(
                 (vx - ppos[0]) ** 2 + (vy - ppos[1]) ** 2 + (vz - ppos[2]) ** 2
             )
             same_stop = prev_t.get("current_stop_index") == current_stop_idx
+            zero_track_progress = True
+            prev_tp = prev_t.get("track_path")
+            prev_to = prev_t.get("track_offset")
+            if (
+                prev_tp is not None
+                and cur_track_path is not None
+                and prev_to is not None
+                and cur_track_offset is not None
+            ):
+                if prev_tp != cur_track_path or abs(cur_track_offset - float(prev_to)) >= 100.0:
+                    zero_track_progress = False
             if (
                 tr.is_self_driving_enabled
                 and not tr.is_derailed
@@ -1831,6 +2035,7 @@ def analyze_trains(
                 and abs(tr.velocity) < 1.0
                 and moved_m < 1.0
                 and same_stop
+                and zero_track_progress
             ):
                 stalled_inferred = True
                 tr_diags.append(
@@ -1838,8 +2043,8 @@ def analyze_trains(
                         code="STALLED",
                         severity="critical",
                         message=(
-                            f"Train {tr.name} has not moved across {int(dt_sec)}s between saves "
-                            "(inferred from position/velocity deltas)."
+                            f"Train {tr.name} has not moved across {int(dt_sec)}s of unpaused "
+                            "in-game simulation time between saves (inferred from position/track deltas)."
                         ),
                         inferred=True,
                     )
@@ -1908,6 +2113,9 @@ def analyze_trains(
                 issue_count=actionable_issues,
                 diagnostics=tr_diags,
                 pos_m=Vec3M(x=round(vx, 2), y=round(vy, 2), z=round(vz, 2)),
+                play_duration_sec=play_duration_sec,
+                delta_play_sec=int(dt_sec) if prev_play_sec is not None else None,
+                simulation_paused=(prev_play_sec is not None and int(dt_sec) == 0),
                 vehicles=veh_slots,
                 stops=stop_details,
                 bay_alignments=bay_alignments,
@@ -1968,6 +2176,7 @@ def optimize_train_loop(
     req: OptimizeLoopRequest,
     *,
     analysis_result: TrainAnalysisResult | None = None,
+    include_polylines: bool = True,
 ) -> OptimizeLoopResponse:
     """Optimize a train's stop-instance order using exact Held-Karp (<=12) or 2-opt/SA (>12)."""
     result = (
@@ -2061,12 +2270,16 @@ def optimize_train_loop(
             )
         )
 
-    poly_before = _assemble_loop_polyline(
-        current_order, stops, rail_graph, allow_reverse_departure=target.is_push_pull
-    )
-    poly_after = _assemble_loop_polyline(
-        opt_order, stops, rail_graph, allow_reverse_departure=target.is_push_pull
-    )
+    if include_polylines:
+        poly_before = _assemble_loop_polyline(
+            current_order, stops, rail_graph, allow_reverse_departure=target.is_push_pull
+        )
+        poly_after = _assemble_loop_polyline(
+            opt_order, stops, rail_graph, allow_reverse_departure=target.is_push_pull
+        )
+    else:
+        poly_before = []
+        poly_after = []
 
     return OptimizeLoopResponse(
         train_id=target.train_id,
@@ -2089,13 +2302,228 @@ def optimize_train_loop(
     )
 
 
+def simulate_route(
+    rail_graph: RailGraph,
+    analysis_result: TrainAnalysisResult | None,
+    req: SimulateRouteRequest,
+) -> SimulateRouteResponse:
+    """Evaluate a proposed train route over existing stations before building or patching.
+
+    Resolves station_ids (accepting station_id, actor_id, identifier_path, or exact
+    station name), computes original directed loop distance and estimated loop time,
+    optionally optimizes stop order (exact Held-Karp <= 12 stops, 2-opt/SA > 12 stops),
+    and returns leg-by-leg distances, unreachable legs, and per-car/fleet throughput
+    across stack sizes 50, 100, 200, 500, and fluid (1600 m3/car).
+    """
+    # Build lookup from all known station identifiers and exact station names
+    alias_to_sid_name: dict[str, tuple[str, str]] = {}
+    if analysis_result is not None:
+        for st in analysis_result.stations:
+            pair = (st.station_id, st.name)
+            alias_to_sid_name[st.station_id] = pair
+            alias_to_sid_name[st.actor_id] = pair
+            if st.identifier_path:
+                alias_to_sid_name[st.identifier_path] = pair
+                alias_to_sid_name[short_class_name(st.identifier_path)] = pair
+            if st.name:
+                alias_to_sid_name.setdefault(st.name, pair)
+
+    for sid, orient in rail_graph.station_orientations.items():
+        pair = (sid, orient.name)
+        alias_to_sid_name.setdefault(sid, pair)
+        alias_to_sid_name.setdefault(orient.actor_id, pair)
+        if orient.identifier_path:
+            alias_to_sid_name.setdefault(orient.identifier_path, pair)
+            alias_to_sid_name.setdefault(short_class_name(orient.identifier_path), pair)
+        if orient.name:
+            alias_to_sid_name.setdefault(orient.name, pair)
+
+    resolved: list[tuple[str, str]] = []
+    for raw_ref in req.station_ids:
+        token = raw_ref.strip()
+        hit = alias_to_sid_name.get(token)
+        if hit is None:
+            rg_sid = rail_graph.resolve_station_id(token)
+            if rg_sid is not None:
+                orient = rail_graph.station_orientations.get(rg_sid)
+                hit = (rg_sid, orient.name if orient else rg_sid)
+        if hit is None:
+            raise ValueError(f"Unknown station identifier or name: {raw_ref!r}")
+        resolved.append(hit)
+
+    n = len(resolved)
+    dist_matrix: list[list[float]] = [[math.inf] * n for _ in range(n)]
+    for i in range(n):
+        dist_matrix[i][i] = 0.0
+        for j in range(n):
+            if i == j:
+                continue
+            path = rail_graph.shortest_path(
+                resolved[i][0],
+                resolved[j][0],
+                allow_reverse_departure=False,
+                include_polyline=False,
+            )
+            if path is not None:
+                dist_matrix[i][j] = path.distance_m
+
+    default_rules = [DockingRuleSetSchema() for _ in range(n)]
+
+    # Original stop-order metrics
+    orig_leg_dists_raw = [dist_matrix[i][(i + 1) % n] for i in range(n)]
+    orig_all_reachable = all(math.isfinite(d) for d in orig_leg_dists_raw)
+    orig_finite_dists = [d if math.isfinite(d) else 0.0 for d in orig_leg_dists_raw]
+    original_distance_m = round(sum(orig_finite_dists), 2)
+    original_est_loop_min = (
+        _estimate_loop_time_min(orig_finite_dists, default_rules, req.load_cycle_sec)
+        if orig_all_reachable
+        else 0.0
+    )
+
+    # Optimize order if requested and >= 3 stops
+    chosen_order = list(range(n))
+    optimized_flag = False
+    if req.optimize_order and n >= 3:
+        if n <= EXACT_HELD_KARP_MAX_STOPS:
+            hk_order, hk_dist = _held_karp_exact(dist_matrix)
+            if hk_order is not None and math.isfinite(hk_dist):
+                chosen_order = hk_order
+                optimized_flag = True
+        else:
+            dummy_profiles = [
+                _StopSimProfile(
+                    stop_index=i,
+                    station_id=resolved[i][0],
+                    station_name=resolved[i][1],
+                    slot_actions={},
+                )
+                for i in range(n)
+            ]
+            opt_order, opt_dist = _two_opt_annealing(
+                dist_matrix,
+                dummy_profiles,
+                [],
+                None,
+                car_simulated=False,
+            )
+            if math.isfinite(opt_dist):
+                chosen_order = opt_order
+                optimized_flag = True
+
+    # Build leg-by-leg details and unreachable legs for chosen_order
+    legs: list[SimulatedLegDetail] = []
+    unreachable_legs: list[UnreachableLegSchema] = []
+    chosen_finite_dists: list[float] = []
+
+    for i in range(n):
+        src_idx = chosen_order[i]
+        dst_idx = chosen_order[(i + 1) % n]
+        src_sid, src_name = resolved[src_idx]
+        dst_sid, dst_name = resolved[dst_idx]
+        d = dist_matrix[src_idx][dst_idx]
+        if math.isfinite(d):
+            d_rounded = round(d, 2)
+            chosen_finite_dists.append(d_rounded)
+            legs.append(
+                SimulatedLegDetail(
+                    from_station_id=src_sid,
+                    from_station_name=src_name,
+                    to_station_id=dst_sid,
+                    to_station_name=dst_name,
+                    distance_m=d_rounded,
+                    reachable=True,
+                )
+            )
+        else:
+            chosen_finite_dists.append(0.0)
+            legs.append(
+                SimulatedLegDetail(
+                    from_station_id=src_sid,
+                    from_station_name=src_name,
+                    to_station_id=dst_sid,
+                    to_station_name=dst_name,
+                    distance_m=None,
+                    reachable=False,
+                )
+            )
+            unreachable_legs.append(
+                UnreachableLegSchema(
+                    from_station_id=src_sid,
+                    from_station_name=src_name,
+                    to_station_id=dst_sid,
+                    to_station_name=dst_name,
+                    reason="no directed rail path",
+                )
+            )
+
+    total_distance_m = round(sum(chosen_finite_dists), 2)
+    est_loop_min = (
+        _estimate_loop_time_min(chosen_finite_dists, default_rules, req.load_cycle_sec)
+        if not unreachable_legs
+        else 0.0
+    )
+    distance_saved_m = (
+        round(max(0.0, original_distance_m - total_distance_m), 2)
+        if (orig_all_reachable and not unreachable_legs)
+        else 0.0
+    )
+
+    # Throughput table for solid stack sizes 50, 100, 200, 500 + fluid (1600 m3/car)
+    throughput_rows: list[SimulatedCarThroughput] = []
+    for ss in (50, 100, 200, 500):
+        car_cap = float(FREIGHT_WAGON_SLOTS * ss)
+        per_car = round(car_cap / est_loop_min, 2) if est_loop_min > 0.0 else 0.0
+        fleet = round((car_cap * req.wagon_count) / est_loop_min, 2) if est_loop_min > 0.0 else 0.0
+        throughput_rows.append(
+            SimulatedCarThroughput(
+                stack_size=ss,
+                label=f"Stack {ss}",
+                per_car_per_min=per_car,
+                fleet_per_min=fleet,
+                unit="items/min",
+            )
+        )
+    fluid_per_car = round(FLUID_CAR_CAPACITY_M3 / est_loop_min, 2) if est_loop_min > 0.0 else 0.0
+    fluid_fleet = (
+        round((FLUID_CAR_CAPACITY_M3 * req.wagon_count) / est_loop_min, 2)
+        if est_loop_min > 0.0
+        else 0.0
+    )
+    throughput_rows.append(
+        SimulatedCarThroughput(
+            stack_size=50000,
+            label="Fluid (1600 m3/car)",
+            per_car_per_min=fluid_per_car,
+            fleet_per_min=fluid_fleet,
+            unit="m3/min",
+        )
+    )
+
+    return SimulateRouteResponse(
+        ordered_station_ids=[resolved[idx][0] for idx in chosen_order],
+        ordered_station_names=[resolved[idx][1] for idx in chosen_order],
+        optimized=optimized_flag,
+        wagon_count=req.wagon_count,
+        total_distance_m=total_distance_m,
+        est_loop_min=est_loop_min,
+        original_distance_m=original_distance_m,
+        original_est_loop_min=original_est_loop_min,
+        distance_saved_m=distance_saved_m,
+        legs=legs,
+        unreachable_legs=unreachable_legs,
+        throughput_by_stack_size=throughput_rows,
+    )
+
+
 __all__ = [
     "EXACT_HELD_KARP_MAX_STOPS",
     "FG_NONE_DESCRIPTOR",
+    "STALLED_INFERRED_MIN_DT_SEC",
     "TrainAnalysisResult",
     "analyze_trains",
     "canonical_train_id",
     "optimize_stop_instances",
     "optimize_train_loop",
+    "simulate_route",
     "simulate_stop_order",
 ]

@@ -446,6 +446,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/rail/simulate-route": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Simulate Rail Route */
+        post: operations["simulate_rail_route_api_rail_simulate_route_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/patch/preview": {
         parameters: {
             query?: never;
@@ -1333,6 +1350,29 @@ export interface components {
             /** Saved To */
             saved_to: string;
         };
+        /** ConsistAlignmentWarning */
+        ConsistAlignmentWarning: {
+            /** Train Id */
+            train_id: string;
+            /** Train Name */
+            train_name: string;
+            /** Station Id */
+            station_id: string;
+            /** Station Name */
+            station_name: string;
+            /** Stop Index */
+            stop_index: number;
+            /** Wagon Count */
+            wagon_count: number;
+            /** Bay Index */
+            bay_index: number;
+            /** Item Class */
+            item_class?: string | null;
+            /** Item Name */
+            item_name?: string | null;
+            /** Message */
+            message: string;
+        };
         /** DiagnosticFixOverlay3D */
         DiagnosticFixOverlay3D: {
             /** Overlay Id */
@@ -1564,10 +1604,23 @@ export interface components {
             station_count: number;
             /** Attached Station Ids */
             attached_station_ids?: string[];
+            /** Region Label */
+            region_label?: string | null;
             /** Notes */
             notes?: string | null;
             /** Merged Into Key */
             merged_into_key?: string | null;
+            /**
+             * Detail Level
+             * @default full
+             * @enum {string}
+             */
+            detail_level: "summary" | "full";
+            /**
+             * Healthy Machines Omitted
+             * @default 0
+             */
+            healthy_machines_omitted: number;
             /** Machines */
             machines?: components["schemas"]["MachineDetail"][];
             /** Recipe Summary */
@@ -1582,6 +1635,9 @@ export interface components {
             extractors?: components["schemas"]["FactoryExtractorDetail"][];
             /** Fix Overlays */
             fix_overlays?: components["schemas"]["DiagnosticFixOverlay3D"][];
+            logistics_sinks_and_splitters?: components["schemas"]["FactoryLogisticsSinksAndSplitters"] | null;
+            /** Pipe Networks */
+            pipe_networks?: components["schemas"]["FactoryPipeNetworkSummary"][];
         };
         /** FactoryExtractorDetail */
         FactoryExtractorDetail: {
@@ -1786,6 +1842,18 @@ export interface components {
             /** Factories */
             factories?: components["schemas"]["FactorySummary"][];
         };
+        /** FactoryLogisticsSinksAndSplitters */
+        FactoryLogisticsSinksAndSplitters: {
+            /**
+             * Awesome Sink Count
+             * @default 0
+             */
+            awesome_sink_count: number;
+            /** Overflow Protected Items */
+            overflow_protected_items?: string[];
+            /** Smart Splitters */
+            smart_splitters?: components["schemas"]["SmartSplitterSummary"][];
+        };
         /** FactoryOverrideRequest */
         FactoryOverrideRequest: {
             /** Custom Name */
@@ -1825,6 +1893,39 @@ export interface components {
             notes?: string | null;
             /** Updated At */
             updated_at: string;
+        };
+        /** FactoryPipeNetworkSummary */
+        FactoryPipeNetworkSummary: {
+            /** Pipe Network Id */
+            pipe_network_id: number;
+            /** Fluid Item Class */
+            fluid_item_class?: string | null;
+            /** Fluid Item Name */
+            fluid_item_name?: string | null;
+            /**
+             * Demand M3 Min
+             * @default 0
+             */
+            demand_m3_min: number;
+            /**
+             * Min Cut Cap M3 Min
+             * @default 0
+             */
+            min_cut_cap_m3_min: number;
+            /**
+             * Is Looped
+             * @default false
+             */
+            is_looped: boolean;
+            /**
+             * Has Recycled Byproduct Input
+             * @default false
+             */
+            has_recycled_byproduct_input: boolean;
+            /** Extractor Avg Eff */
+            extractor_avg_eff?: number | null;
+            /** Tail Consumer Min Eff */
+            tail_consumer_min_eff?: number | null;
         };
         /** FactoryRollingDelta */
         FactoryRollingDelta: {
@@ -1902,6 +2003,8 @@ export interface components {
             station_count: number;
             /** Attached Station Ids */
             attached_station_ids?: string[];
+            /** Region Label */
+            region_label?: string | null;
         };
         /** FactoryTerminalStation */
         FactoryTerminalStation: {
@@ -1926,6 +2029,8 @@ export interface components {
              * @default false
              */
             station_override_active: boolean;
+            /** Region Label */
+            region_label?: string | null;
             /** Bay Strip */
             bay_strip?: components["schemas"]["StationBayChip"][];
             /** Visiting Trains */
@@ -2266,6 +2371,36 @@ export interface components {
             /** Points */
             points?: components["schemas"]["HistoryTrendPoint"][];
         };
+        /** InputSupplySource */
+        InputSupplySource: {
+            /**
+             * Source Type
+             * @enum {string}
+             */
+            source_type: "station_bay" | "extractor" | "factory";
+            /** Station Id */
+            station_id?: string | null;
+            /** Station Name */
+            station_name?: string | null;
+            /** Bay Index */
+            bay_index?: number | null;
+            /**
+             * Is Mixed Sushi Bay
+             * @default false
+             */
+            is_mixed_sushi_bay: boolean;
+            /** Visiting Trains */
+            visiting_trains?: string[];
+            /** Upstream Factory Ids */
+            upstream_factory_ids?: string[];
+            /** Upstream Factory Names */
+            upstream_factory_names?: string[];
+            /**
+             * Includes Legacy
+             * @default false
+             */
+            includes_legacy: boolean;
+        };
         /** InventoryEntry */
         InventoryEntry: {
             /** Item Class */
@@ -2538,6 +2673,49 @@ export interface components {
              * @default false
              */
             inferred: boolean;
+            /** Sources */
+            sources?: components["schemas"]["InputSupplySource"][];
+        };
+        /** ItemThroughputImpact */
+        ItemThroughputImpact: {
+            /** Item Class */
+            item_class: string;
+            /** Item Name */
+            item_name: string;
+            /**
+             * Unit
+             * @default items/min
+             * @enum {string}
+             */
+            unit: "items/min" | "m3/min";
+            /**
+             * Before Capacity Per Min
+             * @default 0
+             */
+            before_capacity_per_min: number;
+            /**
+             * After Capacity Per Min
+             * @default 0
+             */
+            after_capacity_per_min: number;
+            /**
+             * Required Per Min
+             * @default 0
+             */
+            required_per_min: number;
+            /** Margin Pct */
+            margin_pct?: number | null;
+            /** Affected Station Names */
+            affected_station_names?: string[];
+            /** Serving Train Names */
+            serving_train_names?: string[];
+            /**
+             * Is Shortfall
+             * @default false
+             */
+            is_shortfall: boolean;
+            /** Warning */
+            warning?: string | null;
         };
         /** LiftFlow3D */
         LiftFlow3D: {
@@ -2786,6 +2964,26 @@ export interface components {
             /** Edges */
             edges?: components["schemas"]["MacroGraphEdge"][];
         };
+        /** MainlineObstructionWarning */
+        MainlineObstructionWarning: {
+            /**
+             * Code
+             * @default MAINLINE_OBSTRUCTION_RISK
+             * @constant
+             */
+            code: "MAINLINE_OBSTRUCTION_RISK";
+            /** Train Id */
+            train_id: string;
+            /** Train Name */
+            train_name: string;
+            pos_m: components["schemas"]["Vec2M"];
+            /** Blocked Train Ids */
+            blocked_train_ids?: string[];
+            /** Blocked Train Names */
+            blocked_train_names?: string[];
+            /** Message */
+            message: string;
+        };
         /** ManifoldHeatStripItem */
         ManifoldHeatStripItem: {
             /** Actor Id */
@@ -2920,6 +3118,8 @@ export interface components {
             station_count: number;
             /** Attached Station Ids */
             attached_station_ids?: string[];
+            /** Region Label */
+            region_label?: string | null;
             /** Missing Inputs */
             missing_inputs?: components["schemas"]["FactoryHoverBottleneckItem"][];
             /** Blocked Outputs */
@@ -3085,6 +3285,8 @@ export interface components {
              * @default false
              */
             station_override_active: boolean;
+            /** Region Label */
+            region_label?: string | null;
             /** Bay Strip */
             bay_strip?: components["schemas"]["StationBayChip"][];
             /** Visiting Trains */
@@ -3352,6 +3554,14 @@ export interface components {
             affected_stations?: string[];
             /** Affected Platforms */
             affected_platforms?: string[];
+            /** Route Metrics */
+            route_metrics?: components["schemas"]["PatchTrainRouteMetrics"][];
+            /** Consist Alignment Warnings */
+            consist_alignment_warnings?: components["schemas"]["ConsistAlignmentWarning"][];
+            /** Item Throughput Impacts */
+            item_throughput_impacts?: components["schemas"]["ItemThroughputImpact"][];
+            /** Mainline Obstruction Warnings */
+            mainline_obstruction_warnings?: components["schemas"]["MainlineObstructionWarning"][];
         };
         /** PatchProposalCreateRequest */
         PatchProposalCreateRequest: {
@@ -3416,6 +3626,35 @@ export interface components {
             /** Resolution Note */
             resolution_note?: string | null;
         };
+        /** PatchTrainRouteMetrics */
+        PatchTrainRouteMetrics: {
+            /** Train Id */
+            train_id: string;
+            /** Train Name */
+            train_name: string;
+            /**
+             * Before Distance M
+             * @default 0
+             */
+            before_distance_m: number;
+            /**
+             * After Distance M
+             * @default 0
+             */
+            after_distance_m: number;
+            /**
+             * Before Est Loop Min
+             * @default 0
+             */
+            before_est_loop_min: number;
+            /**
+             * After Est Loop Min
+             * @default 0
+             */
+            after_est_loop_min: number;
+            /** Unreachable Legs */
+            unreachable_legs?: components["schemas"]["UnreachableLegSchema"][];
+        };
         /** PatchVerificationCheck */
         PatchVerificationCheck: {
             /** Name */
@@ -3448,6 +3687,18 @@ export interface components {
              * @default 5
              */
             tolerance_pct: number;
+            /**
+             * Play Duration Sec
+             * @default 0
+             */
+            play_duration_sec: number;
+            /** Delta Play Sec */
+            delta_play_sec?: number | null;
+            /**
+             * Simulation Paused
+             * @default false
+             */
+            simulation_paused: boolean;
             /** Global Targets */
             global_targets?: components["schemas"]["PlanTargetComparison"][];
             /** Factories */
@@ -3507,6 +3758,50 @@ export interface components {
              * @enum {string}
              */
             status: "on_target" | "under_producing" | "over_producing" | "missing" | "unmatched";
+            /** Output Comparisons */
+            output_comparisons?: components["schemas"]["PlanOutputComparison"][];
+            /**
+             * All Outputs On Target
+             * @default false
+             */
+            all_outputs_on_target: boolean;
+        };
+        /** PlanOutputComparison */
+        PlanOutputComparison: {
+            /** Item Class */
+            item_class: string;
+            /** Item Name */
+            item_name: string;
+            /**
+             * Is Primary
+             * @default true
+             */
+            is_primary: boolean;
+            /**
+             * Target Per Min
+             * @default 0
+             */
+            target_per_min: number;
+            /**
+             * Actual Per Min
+             * @default 0
+             */
+            actual_per_min: number;
+            /**
+             * Delta Per Min
+             * @default 0
+             */
+            delta_per_min: number;
+            /**
+             * Delta Pct
+             * @default 0
+             */
+            delta_pct: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "on_target" | "under_producing" | "over_producing" | "not_built";
         };
         /** PlanStationComparison */
         PlanStationComparison: {
@@ -3672,6 +3967,18 @@ export interface components {
             smoothed_load_rate_unit_unverified: boolean;
             /** Delta Rate Per Min */
             delta_rate_per_min?: number | null;
+            /**
+             * Belt Count
+             * @default 0
+             */
+            belt_count: number;
+            /**
+             * Connected Belt Cap Per Min
+             * @default 0
+             */
+            connected_belt_cap_per_min: number;
+            /** Imbalance Warning */
+            imbalance_warning?: string | null;
         };
         /**
          * PowerCircuitDetail
@@ -4204,6 +4511,91 @@ export interface components {
              */
             message: string;
         };
+        /** SimulateRouteRequest */
+        SimulateRouteRequest: {
+            /** Station Ids */
+            station_ids: string[];
+            /**
+             * Wagon Count
+             * @default 4
+             */
+            wagon_count: number;
+            /**
+             * Optimize Order
+             * @default true
+             */
+            optimize_order: boolean;
+            /**
+             * Load Cycle Sec
+             * @default 27
+             */
+            load_cycle_sec: number;
+        };
+        /** SimulateRouteResponse */
+        SimulateRouteResponse: {
+            /** Ordered Station Ids */
+            ordered_station_ids: string[];
+            /** Ordered Station Names */
+            ordered_station_names: string[];
+            /** Optimized */
+            optimized: boolean;
+            /** Wagon Count */
+            wagon_count: number;
+            /** Total Distance M */
+            total_distance_m: number;
+            /** Est Loop Min */
+            est_loop_min: number;
+            /** Original Distance M */
+            original_distance_m?: number | null;
+            /** Original Est Loop Min */
+            original_est_loop_min?: number | null;
+            /**
+             * Distance Saved M
+             * @default 0
+             */
+            distance_saved_m: number;
+            /** Legs */
+            legs?: components["schemas"]["SimulatedLegDetail"][];
+            /** Unreachable Legs */
+            unreachable_legs?: components["schemas"]["UnreachableLegSchema"][];
+            /** Throughput By Stack Size */
+            throughput_by_stack_size?: components["schemas"]["SimulatedCarThroughput"][];
+        };
+        /** SimulatedCarThroughput */
+        SimulatedCarThroughput: {
+            /** Stack Size */
+            stack_size: number;
+            /** Label */
+            label: string;
+            /** Per Car Per Min */
+            per_car_per_min: number;
+            /** Fleet Per Min */
+            fleet_per_min: number;
+            /**
+             * Unit
+             * @default items/min
+             * @enum {string}
+             */
+            unit: "items/min" | "m3/min";
+        };
+        /** SimulatedLegDetail */
+        SimulatedLegDetail: {
+            /** From Station Id */
+            from_station_id: string;
+            /** From Station Name */
+            from_station_name: string;
+            /** To Station Id */
+            to_station_id: string;
+            /** To Station Name */
+            to_station_name: string;
+            /** Distance M */
+            distance_m?: number | null;
+            /**
+             * Reachable
+             * @default true
+             */
+            reachable: boolean;
+        };
         /** SlotBayMatch */
         SlotBayMatch: {
             /** Slot Index */
@@ -4257,6 +4649,27 @@ export interface components {
             can_dock_compatible: boolean;
             /** Notes */
             notes?: string | null;
+        };
+        /** SmartSplitterSummary */
+        SmartSplitterSummary: {
+            /** Actor Id */
+            actor_id: string;
+            /** Building Class */
+            building_class: string;
+            /** Rules */
+            rules?: {
+                [key: string]: string[];
+            };
+            /**
+             * Feeds Sink
+             * @default false
+             */
+            feeds_sink: boolean;
+            /**
+             * Has Mixed Input
+             * @default false
+             */
+            has_mixed_input: boolean;
         };
         /** SnapshotListResponse */
         SnapshotListResponse: {
@@ -4474,6 +4887,18 @@ export interface components {
              * @default false
              */
             is_reversed: boolean;
+            /**
+             * Belt Count
+             * @default 0
+             */
+            belt_count: number;
+            /**
+             * Connected Belt Cap Per Min
+             * @default 0
+             */
+            connected_belt_cap_per_min: number;
+            /** Imbalance Warning */
+            imbalance_warning?: string | null;
         };
         /** StationDetail */
         StationDetail: {
@@ -4536,6 +4961,8 @@ export interface components {
              * @default false
              */
             station_override_active: boolean;
+            /** Region Label */
+            region_label?: string | null;
             /** Bay Strip */
             bay_strip?: components["schemas"]["StationBayChip"][];
             /** Visiting Trains */
@@ -4893,6 +5320,18 @@ export interface components {
             /** Diagnostics */
             diagnostics?: components["schemas"]["TrainDiagnostic"][];
             pos_m: components["schemas"]["Vec3M"];
+            /**
+             * Play Duration Sec
+             * @default 0
+             */
+            play_duration_sec: number;
+            /** Delta Play Sec */
+            delta_play_sec?: number | null;
+            /**
+             * Simulation Paused
+             * @default false
+             */
+            simulation_paused: boolean;
             /** Vehicles */
             vehicles?: components["schemas"]["TrainVehicleSlot"][];
             /** Stops */
@@ -4943,6 +5382,18 @@ export interface components {
              * @default false
              */
             plan_only: boolean;
+            /**
+             * Play Duration Sec
+             * @default 0
+             */
+            play_duration_sec: number;
+            /** Delta Play Sec */
+            delta_play_sec?: number | null;
+            /**
+             * Simulation Paused
+             * @default false
+             */
+            simulation_paused: boolean;
             /** Trains */
             trains?: components["schemas"]["TrainSummary"][];
         };
@@ -5106,7 +5557,7 @@ export interface components {
              * Bucket
              * @enum {string}
              */
-            bucket: "action_required" | "expected_backpressure" | "advisory";
+            bucket: "action_required" | "expected_backpressure" | "expected_overbuild" | "advisory";
             /** Priority Score */
             priority_score: number;
             /** Score Reasons */
@@ -5140,11 +5591,25 @@ export interface components {
              * @default false
              */
             plan_only: boolean;
+            /**
+             * Play Duration Sec
+             * @default 0
+             */
+            play_duration_sec: number;
+            /** Delta Play Sec */
+            delta_play_sec?: number | null;
+            /**
+             * Simulation Paused
+             * @default false
+             */
+            simulation_paused: boolean;
             summary: components["schemas"]["TriageSummary"];
             /** Top Fixes */
             top_fixes?: components["schemas"]["TriageIncident"][];
             /** Expected Backpressure */
             expected_backpressure?: components["schemas"]["TriageIncident"][];
+            /** Expected Overbuild */
+            expected_overbuild?: components["schemas"]["TriageIncident"][];
             /** Advisory */
             advisory?: components["schemas"]["TriageIncident"][];
         };
@@ -5158,8 +5623,29 @@ export interface components {
             collapsed_downstream_count: number;
             /** Expected Backpressure Count */
             expected_backpressure_count: number;
+            /**
+             * Expected Overbuild Count
+             * @default 0
+             */
+            expected_overbuild_count: number;
             /** Advisory Count */
             advisory_count: number;
+        };
+        /** UnreachableLegSchema */
+        UnreachableLegSchema: {
+            /** From Station Id */
+            from_station_id: string;
+            /** From Station Name */
+            from_station_name: string;
+            /** To Station Id */
+            to_station_id: string;
+            /** To Station Name */
+            to_station_name: string;
+            /**
+             * Reason
+             * @default no directed rail path
+             */
+            reason: string;
         };
         /** ValidationError */
         ValidationError: {
@@ -5268,7 +5754,9 @@ export interface operations {
     };
     get_factory_detail_api_factories__factory_id__get: {
         parameters: {
-            query?: never;
+            query?: {
+                detail_level?: "summary" | "full";
+            };
             header?: never;
             path: {
                 factory_id: string;
@@ -5895,7 +6383,9 @@ export interface operations {
     };
     get_train_detail_api_trains__train_id__get: {
         parameters: {
-            query?: never;
+            query?: {
+                include_polylines?: boolean;
+            };
             header?: never;
             path: {
                 train_id: string;
@@ -5984,7 +6474,9 @@ export interface operations {
     };
     optimize_train_loop_api_trains__train_id__optimize_loop_post: {
         parameters: {
-            query?: never;
+            query?: {
+                include_polylines?: boolean;
+            };
             header?: never;
             path: {
                 train_id: string;
@@ -6004,6 +6496,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OptimizeLoopResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    simulate_rail_route_api_rail_simulate_route_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SimulateRouteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SimulateRouteResponse"];
                 };
             };
             /** @description Validation Error */

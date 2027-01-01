@@ -19,6 +19,7 @@ from app.analysis.fluid_diagnostics import (
     _generator_fuel_rate_per_min,
     analyze_fluid_and_power_diagnostics,
 )
+from app.analysis.regions import classify_region_label
 from app.analysis.resources import (
     DEFAULT_RESOURCE_LOOKUP_PATH,
     load_resource_node_lookup,
@@ -749,6 +750,8 @@ async def get_world_map(
                     parent_factory_id=st.parent_factory_id,
                     parent_factory_name=st.parent_factory_name,
                     station_override_active=st.station_override_active,
+                    region_label=getattr(st, "region_label", None)
+                    or classify_region_label(st.pos_m.x, st.pos_m.y),
                     bay_strip=list(st.bay_strip),
                     visiting_trains=list(st.visiting_trains),
                 )
@@ -789,6 +792,7 @@ async def get_world_map(
                     is_docked=bool(st.docking_locomotive),
                     direction_ambiguous=False,
                     raw_name=st.name,
+                    region_label=classify_region_label(mx, my),
                 )
             )
         for tr in extract_trains(world, include_inventories=False):
@@ -926,6 +930,7 @@ async def get_world_map(
                     alert_count=summary.alert_count,
                     station_count=summary.station_count,
                     attached_station_ids=list(summary.attached_station_ids),
+                    region_label=summary.region_label or classify_region_label(cx, cy),
                     missing_inputs=missing_inputs,
                     blocked_outputs=blocked_outputs,
                     unpowered_machines=unpowered_machines,

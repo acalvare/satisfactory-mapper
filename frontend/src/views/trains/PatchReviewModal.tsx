@@ -45,6 +45,198 @@ import {
 
 type ProposalFilter = PatchProposalStatus | 'all';
 
+function formatKm(meters: number | undefined): string {
+  const km = (meters ?? 0) / 1000;
+  return km >= 10 ? km.toFixed(1) : km.toFixed(2);
+}
+
+function formatLoopMin(minutes: number | undefined): string {
+  return (minutes ?? 0).toFixed(1);
+}
+
+function PatchGuardrailCallouts({
+  preview,
+  compact = false,
+}: {
+  preview: PatchPreviewResponse | null | undefined;
+  compact?: boolean;
+}) {
+  if (!preview) return null;
+
+  const routeMetrics = preview.route_metrics ?? [];
+  const consistWarnings = preview.consist_alignment_warnings ?? [];
+  const throughputShortfalls = (preview.item_throughput_impacts ?? []).filter(
+    (imp) => imp.is_shortfall,
+  );
+  const mainlineWarnings = preview.mainline_obstruction_warnings ?? [];
+
+  if (
+    routeMetrics.length === 0 &&
+    consistWarnings.length === 0 &&
+    throughputShortfalls.length === 0 &&
+    mainlineWarnings.length === 0
+  ) {
+    return null;
+  }
+
+  const pad = compact ? 'px-3 py-2' : 'p-3.5';
+
+  return (
+    <div className="space-y-2.5">
+      {/* Route Loop Impact */}
+      {routeMetrics.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex flex-wrap gap-2">
+            {routeMetrics.map((rm) => {
+              const hasUnreachable = (rm.unreachable_legs?.length ?? 0) > 0;
+              return (
+                <div
+                  key={`rm-${rm.train_id}`}
+                  className={`inline-flex flex-wrap items-center gap-x-2 gap-y-1 rounded border px-2.5 py-1.5 font-mono text-[11px] ${
+                    hasUnreachable
+                      ? 'border-rose-500/45 bg-rose-500/10 text-rose-200'
+                      : 'border-sky-500/35 bg-sky-500/10 text-sky-100'
+                  }`}
+                >
+                  <span className="font-semibold text-slate-100">{rm.train_name}</span>
+                  <span className="text-slate-500">·</span>
+                  <span>
+                    Loop distance:{' '}
+                    <span className="cad-num font-semibold">
+                      {formatKm(rm.before_distance_m)} -&gt; {formatKm(rm.after_distance_m)} km
+                    </span>
+                  </span>
+                  <span className="text-slate-500">·</span>
+                  <span>
+                    Est. loop:{' '}
+                    <span className="cad-num font-semibold">
+                      {formatLoopMin(rm.before_est_loop_min)} -&gt; {formatLoopMin(rm.after_est_loop_min)} min
+                    </span>
+                  </span>
+                  {hasUnreachable && (
+                    <span className="rounded border border-rose-400/50 bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-rose-200">
+                      {rm.unreachable_legs?.length} Unreachable
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {routeMetrics.some((rm) => (rm.unreachable_legs?.length ?? 0) > 0) && (
+            <div className={`rounded border border-rose-500/45 bg-rose-500/10 ${pad} text-xs text-rose-200`}>
+              <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase text-rose-300">
+                <XCircle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>Unreachable Track Legs</span>
+              </div>
+              <ul className="mt-1.5 list-disc space-y-1 pl-5 text-xs text-rose-200/90">
+                {routeMetrics.flatMap((rm) =>
+                  (rm.unreachable_legs ?? []).map((leg, idx) => (
+                    <li key={`uleg-${rm.train_id}-${idx}`}>
+                      <span className="font-medium text-rose-100">{rm.train_name}:</span>{' '}
+                      {leg.from_station_name} -&gt; {leg.to_station_name} ({leg.reason || 'no directed rail path'})
+                    </li>
+                  )),
+                )}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Wagon / Bay Alignment Warnings */}
+      {consistWarnings.length > 0 && (
+        <div className={`rounded border border-amber-500/45 bg-amber-500/10 ${pad} text-xs text-amber-200`}>
+          <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase text-amber-300">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span>Wagon / Bay Alignment ({consistWarnings.length})</span>
+          </div>
+          <ul className="mt-1.5 list-disc space-y-1 pl-5 text-xs text-amber-100/90">
+            {consistWarnings.map((w, idx) => {
+              const carLabel = w.wagon_count === 1 ? 'car' : 'cars';
+              const itemPart = w.item_name ? ` (${w.item_name})` : '';
+              return (
+                <li key={`cw-${w.train_id}-${w.station_id}-${w.bay_index}-${idx}`}>
+                  <span className="font-medium text-amber-100">{w.train_name}</span> has{' '}
+                  {w.wagon_count} {carLabel}; Bay {w.bay_index}
+                  {itemPart} at {w.station_name} will not transfer
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {/* Fleet Throughput Shortfalls */}
+      {throughputShortfalls.length > 0 && (
+        <div className={`rounded border border-amber-500/50 bg-amber-950/35 ${pad} text-xs text-amber-100`}>
+          <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase text-amber-300">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span>Fleet Throughput Shortfall ({throughputShortfalls.length})</span>
+          </div>
+          <ul className="mt-1.5 list-disc space-y-1 pl-5 text-xs text-amber-100/90">
+            {throughputShortfalls.map((imp, idx) => {
+              const unitSuffix = imp.unit === 'm3/min' ? ' m3/m' : '/m';
+              const capAfter = Math.round(imp.after_capacity_per_min ?? 0);
+              const req = Math.round(imp.required_per_min ?? 0);
+              const capBefore = Math.round(imp.before_capacity_per_min ?? 0);
+              return (
+                <li key={`tp-${imp.item_class}-${idx}`}>
+                  <span className="font-medium text-rose-200">{imp.item_name}:</span>{' '}
+                  <span className="cad-num font-semibold text-rose-200">
+                    {capAfter}
+                    {unitSuffix} capacity
+                  </span>{' '}
+                  vs{' '}
+                  <span className="cad-num font-semibold text-amber-100">
+                    {req}
+                    {unitSuffix} demand
+                  </span>
+                  {capBefore !== capAfter && (
+                    <span className="ml-1.5 font-mono text-[11px] text-amber-300/80">
+                      (was {capBefore}
+                      {unitSuffix})
+                    </span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {/* Mainline Blockage Risk */}
+      {mainlineWarnings.length > 0 && (
+        <div className={`rounded border border-rose-500/55 bg-rose-500/10 ${pad} text-xs text-rose-200`}>
+          <div className="flex items-center gap-1.5 font-mono text-[11px] font-semibold uppercase text-rose-300">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+            <span>Mainline Blockage Risk ({mainlineWarnings.length})</span>
+          </div>
+          <ul className="mt-1.5 list-disc space-y-1 pl-5 text-xs text-rose-100/90">
+            {mainlineWarnings.map((w, idx) => {
+              const blocked = w.blocked_train_names ?? [];
+              return (
+                <li key={`ml-${w.train_id}-${idx}`}>
+                  {blocked.length > 0 ? (
+                    <>
+                      Stopping <span className="font-medium text-rose-100">{w.train_name}</span> on
+                      shared track blocks {blocked.length} active{' '}
+                      {blocked.length === 1 ? 'train' : 'trains'}:{' '}
+                      <span className="font-medium text-rose-100">{blocked.join(', ')}</span>
+                    </>
+                  ) : (
+                    w.message
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function PatchReviewModal() {
   const open = useAppStore((s) => s.patchReviewOpen);
   const setOpen = useAppStore((s) => s.setPatchReviewOpen);
@@ -732,6 +924,8 @@ export function PatchReviewModal() {
                         </div>
                       )}
 
+                      <PatchGuardrailCallouts preview={preview} />
+
                       {(hasDockedIssues || allowDockedOverride) && (
                         <div className="rounded border border-rose-500/45 bg-rose-950/30 p-3">
                           <label className="flex cursor-pointer items-start gap-2.5 text-xs text-rose-200">
@@ -1323,6 +1517,8 @@ export function PatchReviewModal() {
                             </ul>
                           </div>
                         )}
+
+                        <PatchGuardrailCallouts preview={propPreview} compact />
 
                         {/* Proposed Operations Summary */}
                         <div className="flex flex-wrap gap-1.5">

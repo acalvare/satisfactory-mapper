@@ -22,6 +22,7 @@ from app.analysis.trains import (
     TrainAnalysisResult,
     analyze_trains,
     optimize_train_loop as run_optimize_train_loop,
+    simulate_route as run_simulate_route,
 )
 from app.api._mock_loader import load_mock_bundle
 from app.infra import auth as infra_auth
@@ -42,6 +43,8 @@ from app.schemas import (
     PatchProposalRecord,
     PatchProposalStatus,
     PatchProposalUpdateRequest,
+    SimulateRouteRequest,
+    SimulateRouteResponse,
     StationListResponse,
     StationOverrideRequest,
     StationOverrideResponse,
@@ -109,6 +112,49 @@ def _get_latest_snapshot_id(rt: Any) -> int | None:
             return int(latest["id"])
     active_id = getattr(rt, "active_snapshot_id", None)
     return int(active_id) if active_id is not None else None
+
+
+def _get_simulation_clock(rt: Any, world: Any) -> tuple[int, int | None, bool]:
+    """Return `(play_duration_sec, delta_play_sec, simulation_paused)` from snapshots/header."""
+    header = getattr(world, "header", None)
+    play_duration_sec = int(getattr(header, "play_duration_seconds", 0) or 0)
+    delta_play_sec: int | None = None
+
+    db = getattr(rt, "db", None)
+    if db is not None and callable(getattr(db, "list_snapshots", None)):
+        snaps = db.list_snapshots(limit=2)
+        if snaps:
+            if play_duration_sec == 0 and snaps[0].get("play_duration_sec") is not None:
+                play_duration_sec = int(snaps[0]["play_duration_sec"])
+            if len(snaps) >= 2:
+                cur_play = int(snaps[0].get("play_duration_sec") or play_duration_sec)
+                prev_play = int(snaps[1].get("play_duration_sec") or 0)
+                play_duration_sec = cur_play
+                delta_play_sec = cur_play - prev_play
+
+    simulation_paused = delta_play_sec == 0
+    return play_duration_sec, delta_play_sec, simulation_paused
+
+
+def _get_preview_guardrail_context(rt: Any, world: Any) -> dict[str, Any]:
+    """Gather optional rail_graph, trains_analysis, factories_result, and plan_compare for preview_patches."""
+    rg = _get_or_build_rail_graph(rt, world)
+    analysis = _get_or_build_trains_analysis(rt, world)
+    get_facs = getattr(rt, "get_factories", None)
+    factories_res = (
+        get_facs(hide_legacy=False) if callable(get_facs) else getattr(rt, "factories", None)
+    )
+    plan_compare = (
+        rt.get_plan_compare()
+        if getattr(rt, "plan", None) is not None and callable(getattr(rt, "get_plan_compare", None))
+        else None
+    )
+    return {
+        "rail_graph": rg,
+        "trains_analysis": analysis,
+        "factories_result": factories_res,
+        "plan_compare": plan_compare,
+    }
 
 
 def _get_or_build_rail_graph(rt: Any, world: Any) -> RailGraph:
@@ -200,21 +246,30 @@ async def list_trains(plan_only: bool = Query(default=False)) -> TrainListRespon
         TrainSummary.model_validate(tr.model_dump(include=set(TrainSummary.model_fields.keys())))
         for tr in trains_list
     ]
+    play_duration_sec, delta_play_sec, simulation_paused = _get_simulation_clock(rt, world)
     return TrainListResponse(
         snapshot_id=snap_id,
         save_hash=save_hash,
         plan_only=plan_only,
+        play_duration_sec=play_duration_sec,
+        delta_play_sec=delta_play_sec,
+        simulation_paused=simulation_paused,
         trains=summaries,
     )
 
 
 @router.get("/trains/{train_id}", response_model=TrainDetail)
-async def get_train_detail(train_id: str) -> TrainDetail:
+async def get_train_detail(
+    train_id: str,
+    include_polylines: bool = Query(default=True),
+) -> TrainDetail:
     rt = _get_runtime()
     world = getattr(rt, "world", None)
     if world is None:
         data = copy.deepcopy(load_mock_bundle("trains")["train_detail"])
         data["train_id"] = train_id
+        if not include_polylines:
+            data["route_polyline"] = []
         return TrainDetail.model_validate(data)
     analysis = _get_or_build_trains_analysis(rt, world)
     target = _find_train(analysis, train_id)
@@ -223,7 +278,17 @@ async def get_train_detail(train_id: str) -> TrainDetail:
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Train not found: {train_id}",
         )
-    return target
+    play_duration_sec, delta_play_sec, simulation_paused = _get_simulation_clock(rt, world)
+    updates: dict[str, Any] = {
+        "play_duration_sec": play_duration_sec,
+        "delta_play_sec": delta_play_sec if delta_play_sec is not None else target.delta_play_sec,
+        "simulation_paused": (
+            simulation_paused if delta_play_sec is not None else target.simulation_paused
+        ),
+    }
+    if not include_polylines:
+        updates["route_polyline"] = []
+    return target.model_copy(update=updates)
 
 
 @router.get("/stations", response_model=StationListResponse)
@@ -295,24 +360,50 @@ async def patch_station_override(
     response_model=OptimizeLoopResponse,
 )
 async def optimize_train_loop(
-    train_id: str, body: OptimizeLoopRequest
+    train_id: str,
+    body: OptimizeLoopRequest,
+    include_polylines: bool = Query(default=True),
 ) -> OptimizeLoopResponse:
     rt = _get_runtime()
     world = _require_loaded_world(rt)
     rg = _get_or_build_rail_graph(rt, world)
     analysis = _get_or_build_trains_analysis(rt, world)
     try:
-        return run_optimize_train_loop(
+        resp = run_optimize_train_loop(
             world,
             rt.catalog,
             rg,
             train_id,
             body,
             analysis_result=analysis,
+            include_polylines=include_polylines,
         )
     except KeyError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    if not include_polylines:
+        return resp.model_copy(
+            update={"map_polyline_before": [], "map_polyline_after": []}
+        )
+    return resp
+
+
+@router.post(
+    "/rail/simulate-route",
+    response_model=SimulateRouteResponse,
+)
+async def simulate_rail_route(body: SimulateRouteRequest) -> SimulateRouteResponse:
+    rt = _get_runtime()
+    world = _require_loaded_world(rt)
+    rg = _get_or_build_rail_graph(rt, world)
+    analysis = _get_or_build_trains_analysis(rt, world)
+    try:
+        return run_simulate_route(rg, analysis, body)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
 
@@ -328,6 +419,7 @@ async def preview_patch(body: PatchPreviewRequest) -> PatchPreviewResponse:
     world = _require_loaded_world(rt)
     latest_id = _get_latest_snapshot_id(rt)
     base_ts = _get_base_save_timestamp(rt, world, body.source_snapshot_id)
+    guard_ctx = _get_preview_guardrail_context(rt, world)
     try:
         return preview_patches(
             world,
@@ -335,6 +427,7 @@ async def preview_patch(body: PatchPreviewRequest) -> PatchPreviewResponse:
             body,
             latest_snapshot_id=latest_id,
             base_save_timestamp=base_ts,
+            **guard_ctx,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -365,6 +458,7 @@ def _compute_proposal_preview(
 
     latest_id = _get_latest_snapshot_id(rt)
     base_ts = _get_base_save_timestamp(rt, world, source_snapshot_id)
+    guard_ctx = _get_preview_guardrail_context(rt, world)
 
     try:
         strict_preview = preview_patches(
@@ -377,6 +471,7 @@ def _compute_proposal_preview(
             ),
             latest_snapshot_id=latest_id,
             base_save_timestamp=base_ts,
+            **guard_ctx,
         )
     except ValueError as exc:
         if reject_structural_errors:
@@ -409,6 +504,7 @@ def _compute_proposal_preview(
             ),
             latest_snapshot_id=latest_id,
             base_save_timestamp=base_ts,
+            **guard_ctx,
         )
     except ValueError as exc:
         if reject_structural_errors:
