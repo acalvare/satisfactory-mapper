@@ -5,10 +5,13 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Droplets,
   Edit3,
   Filter,
   Gauge,
+  HelpCircle,
   Info,
   Loader2,
   Lock,
@@ -22,7 +25,6 @@ import {
   ShieldAlert,
   Sparkles,
   TrainFront,
-  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -112,6 +114,7 @@ export function TrainsView() {
   });
 
   // Inspector UI state
+  const [fleetCollapsed, setFleetCollapsed] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('inspector');
   const [focusOptimizerNonce, setFocusOptimizerNonce] = useState(0);
   const [renamingTrain, setRenamingTrain] = useState(false);
@@ -496,7 +499,7 @@ export function TrainsView() {
       train_id: trainDetail.train_id,
       stops: updatedStops,
     });
-    notifyAction(`Staged FGNoneDescriptor fix on Stop ${targetIdx + 1}.`);
+    notifyAction(`Staged skip filter fix on Stop ${targetIdx + 1}.`);
   };
 
   const throughputSummary = useMemo(
@@ -541,7 +544,23 @@ export function TrainsView() {
   return (
     <div className="flex h-full w-full overflow-hidden bg-[#080c12] text-slate-100">
       {/* Left Filterable Train List */}
-      <aside className="flex w-80 shrink-0 flex-col border-r border-[#1e2a3d] bg-[#0b1019] lg:w-96">
+      {fleetCollapsed ? (
+        <aside className="flex w-11 shrink-0 flex-col items-center gap-3 border-r border-[#1e2a3d] bg-[#0b1019] py-3">
+          <button
+            type="button"
+            onClick={() => setFleetCollapsed(false)}
+            className="rounded border border-[#1e2a3d] p-1.5 text-slate-400 hover:border-amber-500/50 hover:text-amber-200"
+            title="Expand train fleet list"
+          >
+            <ChevronRight className="h-4 w-4" />
+          </button>
+          <TrainFront className="h-4 w-4 text-amber-400" />
+          <span className="cad-num font-mono text-[10px] text-slate-400">
+            {filteredTrains.length}
+          </span>
+        </aside>
+      ) : (
+      <aside className="flex w-72 shrink-0 flex-col border-r border-[#1e2a3d] bg-[#0b1019]">
         <div className="space-y-2.5 border-b border-[#1e2a3d] p-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -555,7 +574,7 @@ export function TrainsView() {
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => loadOverview()}
@@ -566,15 +585,11 @@ export function TrainsView() {
               </button>
               <button
                 type="button"
-                onClick={() => setPatchReviewOpen(true)}
-                className={`inline-flex items-center gap-1 rounded border px-2 py-1 font-mono text-[11px] transition ${
-                  stagedOperations.length > 0
-                    ? 'border-amber-500/50 bg-amber-500/20 text-amber-200 hover:bg-amber-500/30'
-                    : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
-                }`}
+                onClick={() => setFleetCollapsed(true)}
+                className="rounded border border-[#1e2a3d] p-1 text-slate-400 hover:border-slate-600 hover:text-slate-100"
+                title="Collapse train fleet list"
               >
-                <Wrench className="h-3 w-3" />
-                Patches ({stagedOperations.length})
+                <ChevronLeft className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
@@ -694,7 +709,10 @@ export function TrainsView() {
                       )}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
-                      <span className="rounded border border-[#24344e] bg-[#0a1019] px-1.5 py-0.5 text-cyan-300">
+                      <span
+                        className="rounded border border-[#24344e] bg-[#0a1019] px-1.5 py-0.5 text-cyan-300"
+                        title={`${t.loco_count} Locomotive${t.loco_count === 1 ? '' : 's'}, ${t.wagon_count} Freight Car${t.wagon_count === 1 ? '' : 's'}`}
+                      >
                         {t.consist}
                       </span>
                       <span className="cad-num">{t.stop_count} stops</span>
@@ -748,6 +766,7 @@ export function TrainsView() {
           })}
         </div>
       </aside>
+      )}
 
       {/* Right Train Inspector Pane */}
       <main className="flex flex-1 flex-col overflow-hidden">
@@ -762,7 +781,7 @@ export function TrainsView() {
               onClick={() => setPatchReviewOpen(true)}
               className="font-mono text-[11px] font-semibold text-emerald-200 underline"
             >
-              Review Staged Patches ({stagedOperations.length})
+              Review Staged Edits ({stagedOperations.length})
             </button>
           </div>
         )}
@@ -848,7 +867,10 @@ export function TrainsView() {
                       </>
                     )}
 
-                    <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-xs font-semibold text-cyan-300">
+                    <span
+                      className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-xs font-semibold text-cyan-300"
+                      title={`${trainDetail.loco_count} Locomotive${trainDetail.loco_count === 1 ? '' : 's'}, ${trainDetail.wagon_count} Freight Car${trainDetail.wagon_count === 1 ? '' : 's'}`}
+                    >
                       {trainDetail.consist}
                     </span>
                     {trainDetail.is_push_pull && (
@@ -868,8 +890,8 @@ export function TrainsView() {
                     )}
                     {trainDetail.stalled_inferred && (
                       <InferredBadge
-                        label="stalled (inferred)"
-                        title="Inferred from unchanged mTrackPosition / velocity across snapshots."
+                        label="stalled"
+                        title="Estimated from unchanged train position and speed across saves."
                       />
                     )}
                     {trainDetail.is_docked && (
@@ -888,14 +910,14 @@ export function TrainsView() {
 
                   <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-400">
                     <span>
-                      {trainDetail.loco_count} Loco / {trainDetail.wagon_count} Wagons
+                      {trainDetail.loco_count} Loco / {trainDetail.wagon_count} Freight Cars
                     </span>
                     <span>
                       Pos: {Math.round(trainDetail.pos_m.x)}, {Math.round(trainDetail.pos_m.y)},{' '}
                       {Math.round(trainDetail.pos_m.z)}m
                     </span>
                     {!trainDetail.has_explicit_name && (
-                      <span className="text-slate-500">Default unnamed train (mTrainName absent)</span>
+                      <span className="text-slate-500">Unnamed train (click pencil to name)</span>
                     )}
                   </div>
                 </div>
@@ -910,7 +932,7 @@ export function TrainsView() {
                         ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
                         : 'border-rose-500/45 bg-rose-500/15 text-rose-200 hover:bg-rose-500/25'
                     }`}
-                    title="Click to stage toggling self-driving mode in surgical patch."
+                    title="Click to stage toggling self-driving mode."
                   >
                     <Power className="h-3.5 w-3.5" />
                     Self-Driving: {effectiveSelfDriving ? 'ON' : 'OFF'}
@@ -965,13 +987,13 @@ export function TrainsView() {
                   <section className="grid grid-cols-2 gap-3 xl:grid-cols-5">
                     <div className="cad-surface rounded p-3">
                       <div className="font-mono text-[10px] uppercase text-slate-400">
-                        Directed Loop Distance
+                        Route Distance
                       </div>
                       <div className="cad-num mt-1 text-lg font-bold text-slate-100">
                         {formatDistanceKm(trainDetail.loop_distance_m)}
                       </div>
                       <div className="font-mono text-[10px] text-slate-500">
-                        Hermite rail arc length
+                        Track loop distance
                       </div>
                     </div>
 
@@ -1012,33 +1034,47 @@ export function TrainsView() {
 
                     <div className="cad-surface rounded p-3">
                       <div className="flex items-center justify-between font-mono text-[10px] uppercase text-slate-400">
-                        <span>Cross-Save Delta Rate</span>
+                        <span>Measured Transfer Rate</span>
                         <span
                           className="cursor-help text-cyan-400"
-                          title="Measured from cross-save inventory/platform deltas. Smoothed platform load rates (mSmoothedLoadRate) carry unverified units and are treated as secondary."
+                          title="Measured from cargo inventory changes across consecutive saves."
                         >
                           <Info className="h-3 w-3" />
                         </span>
                       </div>
-                      <div className="cad-num mt-1 text-sm font-semibold text-emerald-300">
-                        L:{' '}
-                        {trainDetail.total_load_delta_rate !== null &&
-                        trainDetail.total_load_delta_rate !== undefined
-                          ? `${formatNumber(trainDetail.total_load_delta_rate, 1)}/m`
-                          : 'n/a'}{' '}
-                        | U:{' '}
-                        {trainDetail.total_unload_delta_rate !== null &&
-                        trainDetail.total_unload_delta_rate !== undefined
-                          ? `${formatNumber(trainDetail.total_unload_delta_rate, 1)}/m`
-                          : 'n/a'}
-                      </div>
-                      <div className="mt-1 flex items-center gap-1 font-mono text-[10px] text-slate-400">
-                        {smoothedRateSummary.length > 0 ? (
-                          <span>
-                            Raw smoothed: {formatNumber(smoothedRateSummary[0], 2)} (unverified unit)
+                      {trainDetail.total_load_delta_rate !== null ||
+                      trainDetail.total_unload_delta_rate !== null ? (
+                        <div className="cad-num mt-1 text-sm font-semibold text-emerald-300">
+                          Load:{' '}
+                          {trainDetail.total_load_delta_rate !== null &&
+                          trainDetail.total_load_delta_rate !== undefined
+                            ? `${formatNumber(trainDetail.total_load_delta_rate, 1)}/m`
+                            : 'n/a'}{' '}
+                          | Unload:{' '}
+                          {trainDetail.total_unload_delta_rate !== null &&
+                          trainDetail.total_unload_delta_rate !== undefined
+                            ? `${formatNumber(trainDetail.total_unload_delta_rate, 1)}/m`
+                            : 'n/a'}
+                        </div>
+                      ) : (
+                        <div className="mt-1 text-sm font-semibold text-slate-300">
+                          Needs 2+ saves
+                        </div>
+                      )}
+                      <div className="mt-1 flex items-center gap-1.5 font-mono text-[10px] text-slate-500">
+                        <span>
+                          {trainDetail.total_load_delta_rate !== null ||
+                          trainDetail.total_unload_delta_rate !== null
+                            ? 'Across recent saves'
+                            : 'Compares consecutive saves'}
+                        </span>
+                        {smoothedRateSummary.length > 0 && (
+                          <span
+                            className="inline-flex cursor-help items-center text-slate-400 hover:text-cyan-300"
+                            title={`In-game transfer indicator: ${formatNumber(smoothedRateSummary[0], 2)}`}
+                          >
+                            <HelpCircle className="h-3 w-3" />
                           </span>
-                        ) : (
-                          <span>Prioritizes multi-save deltas</span>
                         )}
                       </div>
                     </div>
@@ -1064,22 +1100,21 @@ export function TrainsView() {
                           : 'No demand'}
                       </div>
                       <div className="cad-num text-[10px] text-slate-500">
-                        Cap {formatNumber(throughputSummary.totalMaxThroughput, 1)} vs Dem{' '}
-                        {formatNumber(throughputSummary.totalDemand, 1)}/m
+                        Max {formatNumber(throughputSummary.totalMaxThroughput, 1)}/m vs{' '}
+                        {formatNumber(throughputSummary.totalDemand, 1)}/m demand
                       </div>
                     </div>
                   </section>
 
-                  {/* Vehicle-Slot-to-Bay Alignment Matrix */}
+                  {/* Train Cars & Station Bays Alignment Table */}
                   <section className="rounded border border-[#1e2a3d] bg-[#0b1019]">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e2a3d] px-4 py-2.5">
                       <div>
                         <h3 className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-100">
-                          Vehicle-Slot-to-Bay Alignment Matrix
+                          Train Cars &amp; Station Bays
                         </h3>
                         <p className="font-mono text-[11px] text-slate-400">
-                          Slot 0 (lead locomotive at station head) through Slot{' '}
-                          {Math.max(0, (trainDetail.vehicles?.length ?? 1) - 1)} aligned against every stop&apos;s Bay 1..M.
+                          How each locomotive and freight car aligns with Station Bays at every stop.
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2 font-mono text-[10px]">
@@ -1102,8 +1137,8 @@ export function TrainsView() {
                       <table className="w-full border-collapse text-left">
                         <thead>
                           <tr>
-                            <th className="w-56 border border-[#1e2a3d] bg-[#0e1522] p-2.5 align-bottom font-mono text-[10px] uppercase text-slate-400">
-                              Stop / Station Head
+                            <th className="w-48 border border-[#1e2a3d] bg-[#0e1522] p-2.5 align-bottom font-mono text-[10px] uppercase text-slate-400">
+                              Stop / Station Bays
                             </th>
                             {(trainDetail.vehicles ?? []).map((veh) => {
                               const cap = (trainDetail.car_capacities ?? []).find(
@@ -1112,34 +1147,35 @@ export function TrainsView() {
                               const isLead = veh.slot_index === 0 && veh.vehicle_kind === 'locomotive';
                               const isRearLoco =
                                 veh.slot_index > 0 && veh.vehicle_kind === 'locomotive';
+                              const isLoco = veh.vehicle_kind === 'locomotive';
                               const primaryInv = veh.inventory?.[0];
                               return (
                                 <th
                                   key={veh.actor_id}
-                                  className="min-w-[165px] border border-[#1e2a3d] bg-[#0e1522] p-2.5 align-top"
+                                  className={`border border-[#1e2a3d] bg-[#0e1522] p-2 align-top ${
+                                    isLoco ? 'w-28 min-w-[100px] max-w-[116px]' : 'min-w-[140px]'
+                                  }`}
                                 >
                                   <div className="flex items-center justify-between gap-1">
                                     <span className="font-mono text-[11px] font-bold text-slate-100">
-                                      Slot {veh.slot_index}
+                                      {isLoco
+                                        ? isLead
+                                          ? 'Lead Loco'
+                                          : isRearLoco
+                                            ? 'Rear Loco'
+                                            : 'Loco'
+                                        : `Car ${veh.slot_index}`}
                                     </span>
                                     <div className="flex items-center gap-1">
                                       {veh.is_orientation_reversed && (
                                         <span
                                           className="inline-flex items-center gap-0.5 rounded border border-indigo-500/50 bg-indigo-500/20 px-1 py-0.5 font-mono text-[9px] uppercase text-indigo-200"
-                                          title="Vehicle mIsOrientationReversed = true"
+                                          title="Reversed orientation"
                                         >
-                                          <RotateCcw className="h-2.5 w-2.5" /> REV
+                                          <RotateCcw className="h-2.5 w-2.5" />
                                         </span>
                                       )}
-                                      {veh.vehicle_kind === 'locomotive' ? (
-                                        <span className="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[9px] uppercase text-sky-300">
-                                          {isLead
-                                            ? 'Lead Loco'
-                                            : isRearLoco
-                                              ? 'Rear Loco'
-                                              : 'Loco'}
-                                        </span>
-                                      ) : (
+                                      {!isLoco && (
                                         <span
                                           className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 font-mono text-[9px] uppercase ${
                                             veh.cargo_type === 'fluid'
@@ -1166,7 +1202,7 @@ export function TrainsView() {
                                         <span className="truncate">
                                           {primaryInv?.display_name ??
                                             cap?.item_name ??
-                                            'Empty Wagon'}
+                                            'Empty Car'}
                                         </span>
                                         <span className="cad-num ml-1 shrink-0 font-semibold text-amber-300">
                                           {formatNumber(veh.fill_pct, 0)}%
@@ -1199,9 +1235,9 @@ export function TrainsView() {
                                       <div className="flex items-center justify-between font-mono text-[9px] text-slate-500">
                                         <span>
                                           {veh.cargo_type === 'fluid'
-                                            ? '32x50m3 (1600m3)'
+                                            ? '1,600 m3 max'
                                             : cap?.stack_size
-                                              ? `32x${cap.stack_size} stacks`
+                                              ? `${formatNumber(cap.car_capacity_units, 0)} max`
                                               : '32 stacks'}
                                         </span>
                                         {primaryInv && (
@@ -1212,10 +1248,8 @@ export function TrainsView() {
                                       </div>
                                     </div>
                                   ) : (
-                                    <div className="mt-2 font-mono text-[10px] text-slate-500">
-                                      {isLead
-                                        ? 'Aligns to Station Head (Bay 0)'
-                                        : 'Rear traction unit'}
+                                    <div className="mt-1.5 font-mono text-[10px] text-slate-500">
+                                      {isLead ? 'Station head' : 'Rear engine'}
                                     </div>
                                   )}
                                 </th>
@@ -1327,9 +1361,9 @@ export function TrainsView() {
                                     {align.reversed_approach_possible && (
                                       <span
                                         className="rounded border border-indigo-500/40 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[9px] uppercase text-indigo-300"
-                                        title="Push-pull consist can approach this station in reversed slot order."
+                                        title="Push-pull train can enter this station from either direction."
                                       >
-                                        Rev Approach
+                                        Can Reverse In
                                       </span>
                                     )}
                                   </div>
@@ -1371,7 +1405,7 @@ export function TrainsView() {
                                   return (
                                     <td
                                       key={`${align.stop_index}-${veh.slot_index}`}
-                                      className={`border border-[#1e2a3d] p-2.5 align-top text-xs ${
+                                      className={`border border-[#1e2a3d] p-2 align-top text-xs ${
                                         isMismatch
                                           ? 'bg-rose-950/35 ring-1 ring-inset ring-rose-500/50'
                                           : match?.platform_kind === 'none' || !match
@@ -1381,21 +1415,21 @@ export function TrainsView() {
                                     >
                                       {!match || match.platform_kind === 'none' ? (
                                         <div className="font-mono text-[10px] text-slate-600">
-                                          No aligned bay
+                                          No bay
                                         </div>
                                       ) : (
                                         <div className="space-y-1.5">
                                           <div className="flex flex-wrap items-center justify-between gap-1">
                                             <span className="font-mono text-[10px] font-semibold text-slate-300">
                                               {match.bay_index === 0
-                                                ? 'Bay 0 (Head)'
+                                                ? 'Head'
                                                 : `Bay ${match.bay_index ?? '?'}`}
                                             </span>
                                             <div className="flex items-center gap-1">
                                               {match.platform_reversed && (
                                                 <span
                                                   className="inline-flex items-center gap-0.5 rounded border border-indigo-500/40 bg-indigo-500/15 px-1 py-0.5 font-mono text-[9px] text-indigo-300"
-                                                  title="Platform mIsOrientationReversed = true"
+                                                  title="Platform faces opposite direction"
                                                 >
                                                   <RotateCcw className="h-2.5 w-2.5" />
                                                 </span>
@@ -1456,9 +1490,9 @@ export function TrainsView() {
                                                 }
                                                 title={
                                                   isFluid
-                                                    ? 'Fluid platform flips (Build_TrainDockingStationLiquid_C) are locked pending default mode verification.'
+                                                    ? 'Fluid platform mode switching is locked for safety.'
                                                     : isMidDocking
-                                                      ? 'Blocked: platform currently has a docked actor or active load/unload cycle.'
+                                                      ? 'Blocked: a train is currently docking or transferring cargo here.'
                                                       : plat.flip_block_reason ??
                                                         `Stage flip to ${
                                                           displayMode === 'load' ? 'UNLOAD' : 'LOAD'
@@ -1514,7 +1548,7 @@ export function TrainsView() {
                         <div className="flex items-center gap-2">
                           <Gauge className="h-4 w-4 text-cyan-400" />
                           <h3 className="font-mono text-xs font-semibold uppercase tracking-wider text-slate-100">
-                            Per-Car 1.2.6 Stack Capacity & Throughput Margin
+                            Per-Car Capacity &amp; Throughput
                           </h3>
                         </div>
                       </div>
@@ -1534,7 +1568,7 @@ export function TrainsView() {
                             >
                               <div className="flex items-center justify-between">
                                 <span className="font-mono font-semibold text-slate-100">
-                                  Slot {cap.slot_index}: {cap.item_name ?? 'Empty'}
+                                  Car {cap.slot_index}: {cap.item_name ?? 'Empty'}
                                 </span>
                                 <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-cyan-300">
                                   {cap.cargo_type}
@@ -1639,7 +1673,7 @@ export function TrainsView() {
                                   )}
                                   {diag.slot_index !== null && diag.slot_index !== undefined && (
                                     <span className="font-mono text-[10px] text-slate-400">
-                                      Slot {diag.slot_index}
+                                      Car {diag.slot_index}
                                     </span>
                                   )}
                                 </div>
@@ -1651,12 +1685,12 @@ export function TrainsView() {
                                 <p className="text-xs text-slate-200">{diag.message}</p>
                                 {isFluid && (
                                   <p className="font-mono text-[11px] text-cyan-300/90">
-                                    Locked: Fluid platform mode flips (Build_TrainDockingStationLiquid_C) are disabled until default flag behavior is confirmed.
+                                    Locked: Fluid platform mode switching is currently disabled for safety.
                                   </p>
                                 )}
                                 {isMidDock && (
                                   <p className="font-mono text-[11px] text-amber-300/90">
-                                    Blocked: Platform is mid-docking (mHasDockedActor / mIsLoadUnloading active).
+                                    Blocked: A train is currently docking or transferring cargo at this platform.
                                   </p>
                                 )}
                               </div>
@@ -1703,7 +1737,7 @@ export function TrainsView() {
                                     className="inline-flex items-center gap-1.5 rounded border border-amber-500/50 bg-amber-500/20 px-2.5 py-1.5 font-mono text-xs text-amber-200 hover:bg-amber-500/30"
                                   >
                                     <Sparkles className="h-3.5 w-3.5" />
-                                    Stage Add FGNoneDescriptor
+                                    Stage Skip Filter Fix
                                   </button>
                                 )}
 
@@ -1893,24 +1927,26 @@ export function TrainsView() {
                                         <span className="ml-2 text-indigo-300">REVERSED</span>
                                       )}
                                     </div>
-                                    <div>
-                                      Delta rate:{' '}
-                                      <span className="cad-num text-emerald-300">
-                                        {plat.delta_rate_per_min !== null &&
-                                        plat.delta_rate_per_min !== undefined
-                                          ? `${formatNumber(plat.delta_rate_per_min, 1)}/min`
-                                          : 'n/a'}
+                                    <div className="flex items-center gap-1.5">
+                                      <span>
+                                        Transfer rate:{' '}
+                                        <span className="cad-num text-emerald-300">
+                                          {plat.delta_rate_per_min !== null &&
+                                          plat.delta_rate_per_min !== undefined
+                                            ? `${formatNumber(plat.delta_rate_per_min, 1)}/min`
+                                            : 'Needs 2+ saves'}
+                                        </span>
                                       </span>
+                                      {plat.smoothed_load_rate_raw !== null &&
+                                        plat.smoothed_load_rate_raw !== undefined && (
+                                          <span
+                                            className="inline-flex cursor-help items-center text-slate-400 hover:text-cyan-300"
+                                            title={`In-game transfer indicator: ${formatNumber(plat.smoothed_load_rate_raw, 2)}`}
+                                          >
+                                            <HelpCircle className="h-3 w-3" />
+                                          </span>
+                                        )}
                                     </div>
-                                    {plat.smoothed_load_rate_raw !== null &&
-                                      plat.smoothed_load_rate_raw !== undefined && (
-                                        <div className="text-slate-500">
-                                          Raw smoothed: {formatNumber(plat.smoothed_load_rate_raw, 2)}{' '}
-                                          {plat.smoothed_load_rate_unit_unverified
-                                            ? '(unit unverified)'
-                                            : ''}
-                                        </div>
-                                      )}
                                   </div>
 
                                   {plat.platform_kind !== 'empty' && (

@@ -240,7 +240,7 @@ function StationStopPicker({
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search factory, concise label, bay item, or raw station name..."
+                placeholder="Search factory, station, or item..."
                 className="w-full rounded border border-[#243349] bg-[#080c12] py-1.5 pl-8 pr-7 text-xs text-slate-100 placeholder-slate-500 focus:border-sky-400 focus:outline-none"
               />
               {query && (
@@ -540,7 +540,7 @@ function FilterChipEditor({
                 ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
                 : 'border-[#1e2a3d] bg-[#0b1019] text-slate-400 hover:text-slate-200'
             }`}
-            title="Empty filter array in Satisfactory allows all items."
+            title="Allow all items at this stop."
           >
             All (*)
           </button>
@@ -552,9 +552,9 @@ function FilterChipEditor({
                 ? 'border-rose-400/60 bg-rose-500/20 text-rose-200'
                 : 'border-[#1e2a3d] bg-[#0b1019] text-slate-400 hover:text-slate-200'
             }`}
-            title="Sets FGNoneDescriptor to explicitly block transfer."
+            title="Skip this action (block all items at this stop)."
           >
-            None (FGNone)
+            None (skip)
           </button>
           <button
             type="button"
@@ -575,7 +575,7 @@ function FilterChipEditor({
         )}
         {mode === 'none' && (
           <span className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 font-mono text-[11px] text-rose-200">
-            None (FGNoneDescriptor)
+            None (skip)
           </span>
         )}
         {mode === 'specific' &&
@@ -606,7 +606,7 @@ function FilterChipEditor({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search 1.2.6 item name or Desc_* class..."
+              placeholder="Search item name..."
               className="w-full rounded border border-[#1e2a3d] bg-[#0e141f] py-1 pl-7 pr-2 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500/50 focus:outline-none"
             />
           </div>
@@ -633,7 +633,7 @@ function FilterChipEditor({
             })}
             {filteredCatalog.length === 0 && (
               <div className="px-2 py-1.5 font-mono text-[11px] text-slate-500">
-                No catalog matches. Enter a custom Desc_* class below.
+                No matching items found.
               </div>
             )}
           </div>
@@ -644,7 +644,7 @@ function FilterChipEditor({
                 onClick={() => addItem(query.trim())}
                 className="font-mono text-[10px] text-amber-300 hover:underline"
               >
-                + Add raw descriptor "{query.trim()}"
+                + Add custom item "{query.trim()}"
               </button>
               <button
                 type="button"
@@ -872,7 +872,7 @@ function SortableStopCard({
 
           <label
             className="flex cursor-pointer items-center gap-1.5 font-mono text-[11px] text-slate-300"
-            title="UE5 property: IgnoreFullLoadUnloadIfTransferBlockedByFilters"
+            title="Continue to the next stop if transfer is blocked by item filters."
           >
             <input
               type="checkbox"
@@ -1084,7 +1084,7 @@ function CloneTimetableModal({
                 Clone Timetable From "{sourceTrain.name}"
               </h3>
               <p className="font-mono text-[11px] text-slate-400">
-                Only trains that already own an FGRailroadTimeTable actor can be targeted.
+                Only trains that already have a train timetable can be targeted.
               </p>
             </div>
           </div>
@@ -1100,21 +1100,20 @@ function CloneTimetableModal({
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
           {ineligibleCount > 0 && (
             <div className="rounded border border-slate-700/70 bg-slate-900/60 px-3 py-2 text-xs text-slate-300">
-              {ineligibleCount} train{ineligibleCount === 1 ? '' : 's'} without an existing timetable actor{' '}
-              {ineligibleCount === 1 ? 'is' : 'are'} excluded because surgical patching only mutates existing{' '}
-              <code className="font-mono text-amber-300">FGRailroadTimeTable</code> objects.
+              {ineligibleCount} train{ineligibleCount === 1 ? '' : 's'} without an existing train timetable{' '}
+              {ineligibleCount === 1 ? 'is' : 'are'} excluded because only existing timetables can be updated safely.
             </div>
           )}
 
           {eligibleTargets.length === 0 ? (
             <div className="rounded border border-dashed border-[#1e2a3d] p-6 text-center text-xs text-slate-400">
-              No other trains in this snapshot own an existing timetable actor.
+              No other trains in this save have an existing train timetable.
             </div>
           ) : (
             <>
               <div>
                 <label className="mb-1.5 block font-mono text-[11px] uppercase text-slate-400">
-                  Target Train (Owns Existing Timetable)
+                  Target Train (Has Existing Timetable)
                 </label>
                 <select
                   value={selectedTargetId}
@@ -1133,7 +1132,7 @@ function CloneTimetableModal({
                 <div className="flex items-center gap-2 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                   <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
                   <span>
-                    Target train is currently docked at save time. Exporting this clone will require explicit danger-override in Patch Review.
+                    Target train is currently docked in this save. Exporting this clone will require confirming the docked-train override in Review &amp; Export.
                   </span>
                 </div>
               )}
@@ -1234,7 +1233,7 @@ function CloneTimetableModal({
             className="inline-flex items-center gap-1.5 rounded border border-amber-500/50 bg-amber-500/20 px-3 py-1.5 font-mono text-xs font-medium text-amber-200 transition hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <Copy className="h-3.5 w-3.5" />
-            Stage Clone Patch
+            Stage Cloned Timetable
           </button>
         </div>
       </div>
@@ -1519,12 +1518,11 @@ export function TimetableEditor({
       <div className="rounded border border-amber-500/35 bg-amber-500/10 p-5 text-xs text-amber-200">
         <div className="flex items-center gap-2 font-semibold">
           <AlertTriangle className="h-4 w-4 text-amber-400" />
-          <span>No Existing FGRailroadTimeTable Actor</span>
+          <span>No Train Timetable Yet</span>
         </div>
         <p className="mt-1.5 leading-relaxed text-amber-200/85">
-          This train does not currently own a timetable actor in the save file. Surgical patching only edits existing{' '}
-          <code className="font-mono">FGRailroadTimeTable</code> objects to guarantee byte-safe persistent level serialization.
-          Create an initial timetable in-game before staging timetable edits or cloning onto this train.
+          This train does not have a train timetable in the save file yet. To keep save edits safe,
+          create an initial timetable in-game first before editing or cloning stops onto this train.
         </p>
       </div>
     );
@@ -1536,7 +1534,7 @@ export function TimetableEditor({
         <div className="flex items-center gap-2.5 rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
           <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
           <span>
-            Train is currently docked at save time ({train.docked_station_id ?? 'station'}). Staged timetable edits will be blocked by default in Patch Review unless you enable the explicit danger override.
+            Train is currently docked in this save ({train.docked_station_id ?? 'station'}). Staged timetable edits will be blocked by default in Review &amp; Export unless you confirm the docked-train override.
           </span>
         </div>
       )}
@@ -1616,7 +1614,7 @@ export function TimetableEditor({
             className="inline-flex items-center gap-1.5 rounded border border-amber-500/50 bg-amber-500/20 px-3 py-1 font-mono text-xs font-medium text-amber-200 hover:bg-amber-500/30 disabled:opacity-40"
           >
             <Check className="h-3.5 w-3.5" />
-            {loadedProposalDraft ? 'Stage Timetable Changes' : 'Stage Timetable Patch'}
+            {loadedProposalDraft ? 'Stage Timetable Changes' : 'Stage Timetable Edit'}
           </button>
         </div>
       </div>
@@ -1632,7 +1630,7 @@ export function TimetableEditor({
             onClick={() => setPatchReviewOpen(true)}
             className="font-mono text-[11px] font-semibold text-emerald-300 underline hover:text-emerald-200"
           >
-            Open Patch Review
+            Review &amp; Export
           </button>
         </div>
       )}
@@ -1681,7 +1679,7 @@ export function TimetableEditor({
         </div>
         {draftStops.length >= MAX_TIMETABLE_STOPS && (
           <span className="font-mono text-[11px] text-rose-300">
-            MAX_STOPS ({MAX_TIMETABLE_STOPS}) reached.
+            Maximum of {MAX_TIMETABLE_STOPS} stops reached.
           </span>
         )}
       </div>
@@ -1701,7 +1699,7 @@ export function TimetableEditor({
                 Optimize Loop Order
               </h4>
               <p className="font-mono text-[11px] text-slate-400">
-                Exact directed rail distances with Held-Karp DP (&lt;= 12 stops) or 2-opt annealing.
+                Finds the shortest stop order along your rail network to cut travel time.
               </p>
             </div>
           </div>
@@ -1717,7 +1715,7 @@ export function TimetableEditor({
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Unconstrained Cyclic
+                Shortest Loop
               </button>
               <button
                 type="button"
@@ -1728,7 +1726,7 @@ export function TimetableEditor({
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Car-Simulated / Precedence
+                Respect Load Order
               </button>
             </div>
 
@@ -1852,7 +1850,7 @@ export function TimetableEditor({
                           <div className="mt-1 flex flex-wrap gap-1.5 font-mono text-[10px] text-slate-400">
                             {fills.map(([slot, pct]) => (
                               <span key={slot} className="cad-num rounded bg-slate-800/80 px-1.5 py-0.5 text-slate-300">
-                                Slot {slot}: {formatNumber(pct, 0)}%
+                                Car {slot}: {formatNumber(pct, 0)}%
                               </span>
                             ))}
                           </div>
@@ -1877,7 +1875,7 @@ export function TimetableEditor({
                 className="inline-flex items-center gap-1.5 rounded border border-emerald-500/50 bg-emerald-500/20 px-3 py-1.5 font-mono text-xs font-medium text-emerald-200 hover:bg-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
-                Apply to Staged Patch
+                Stage Optimized Route
               </button>
             </div>
           </div>

@@ -40,7 +40,7 @@ registerView({
 
 registerView({
   id: 'history',
-  label: 'History & Diff',
+  label: 'Save History',
   group: 'observability',
   order: 70,
   icon: 'history',

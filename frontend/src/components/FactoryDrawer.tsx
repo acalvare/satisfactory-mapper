@@ -50,7 +50,6 @@ import {
 } from './StationPill';
 import {
   HealthBadge,
-  InferredBadge,
   LegacyBadge,
   SeverityBadge,
   formatMw,
@@ -310,6 +309,50 @@ function formatPurityLabel(purity: string | undefined | null): string | null {
   return clean.charAt(0).toUpperCase() + clean.slice(1);
 }
 
+function humanizeAlertCode(code: string): string {
+  const known: Record<string, string> = {
+    MACHINE_STARVING: 'Starving',
+    MACHINE_BACK_PRESSURED: 'Backed Up',
+    MACHINE_UNPOWERED: 'Unpowered',
+    MACHINE_NO_RECIPE: 'No Recipe',
+    MACHINE_IDLE: 'Idle',
+    GENERATOR_ISOLATED_BURNING_FUEL: 'Wasting Fuel',
+    FLUID_MANIFOLD_SLOSHING: 'Fluid Sloshing',
+    MK1_PIPE_BOTTLENECK: 'Mk.1 Pipe Bottleneck',
+    HEADLIFT_DEFICIT: 'Headlift Deficit',
+    POWER_DEFICIT: 'Power Deficit',
+    POWER_GRID_TRIPPED: 'Fuse Tripped',
+    TRAIN_STALLED: 'Train Stalled',
+    TRAIN_DERAILED: 'Train Derailed',
+    STATION_DIRECTION_MISMATCH: 'Station Mode Mismatch',
+  };
+  const upper = code.trim().toUpperCase();
+  if (known[upper]) return known[upper];
+  const stripped = upper.replace(/^(MACHINE|GENERATOR|FACTORY|POWER)_/, '');
+  return stripped
+    .split('_')
+    .filter(Boolean)
+    .map((w) => w.charAt(0) + w.slice(1).toLowerCase())
+    .join(' ');
+}
+
+function QuietEstimateHint({
+  label = '~est.',
+  title = 'Estimated from machine recipes and save data.',
+}: {
+  label?: string;
+  title?: string;
+}) {
+  return (
+    <span
+      className="shrink-0 cursor-help font-mono text-[10px] text-slate-500 transition hover:text-slate-300"
+      title={title}
+    >
+      {label}
+    </span>
+  );
+}
+
 function FlowList({
   title,
   items,
@@ -327,7 +370,7 @@ function FlowList({
       </div>
       {items.length === 0 ? (
         <div className="rounded border border-dashed border-[#1e2a3d] px-2.5 py-2 font-mono text-[11px] text-slate-500">
-          None detected at cluster boundary
+          {tone === 'output' ? 'No external outputs detected' : 'No external inputs detected'}
         </div>
       ) : (
         <div className="space-y-1">
@@ -342,7 +385,9 @@ function FlowList({
                   style={{ backgroundColor: item.color }}
                 />
                 <span className="truncate text-xs text-slate-200">{item.display_name}</span>
-                {item.inferred && <InferredBadge />}
+                {item.inferred && (
+                  <QuietEstimateHint title="Estimated from machine recipes and clock speeds" />
+                )}
               </div>
               <div className="cad-num shrink-0 text-[11px]">
                 <span className={tone === 'output' ? 'text-emerald-300' : 'text-sky-300'}>
@@ -364,6 +409,13 @@ function FlowList({
 }
 
 function MachineRow({ machine }: { machine: MachineDetail }) {
+  const inferredNotes: string[] = [];
+  if (machine.power_source === 'formula_inferred') {
+    inferredNotes.push('Power draw estimated from clock speed');
+  }
+  for (const flag of machine.inferred_flags ?? []) {
+    inferredNotes.push(flag);
+  }
   return (
     <div className="cad-surface space-y-1.5 rounded p-2.5 text-xs">
       <div className="flex items-start justify-between gap-2">
@@ -383,12 +435,9 @@ function MachineRow({ machine }: { machine: MachineDetail }) {
           <span className="text-purple-300">Sloops x{machine.somersloop_count}</span>
         )}
         <span className="cad-num text-sky-300">{formatMw(machine.power_mw)}</span>
-        {machine.power_source === 'formula_inferred' && (
-          <InferredBadge label="power inferred" />
+        {inferredNotes.length > 0 && (
+          <QuietEstimateHint title={`Estimated values: ${inferredNotes.join(', ')}`} />
         )}
-        {(machine.inferred_flags ?? []).map((flag) => (
-          <InferredBadge key={flag} label={flag} />
-        ))}
       </div>
     </div>
   );
@@ -798,6 +847,10 @@ export function FactoryDrawer() {
   const effBandStyle = detail
     ? getEfficiencyBandStyle(detail.avg_efficiency, detail.health_status, detail.is_legacy)
     : null;
+  const hasTrendContent =
+    historySeries.points.length >= 2 ||
+    Boolean(factoryHistory?.last_edit_event) ||
+    (factoryHistory?.recent_fixes ?? []).length > 0;
 
   return (
     <aside
@@ -809,7 +862,10 @@ export function FactoryDrawer() {
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
-              <h2 className="truncate text-sm font-semibold text-slate-100">
+              <h2
+                className="truncate text-sm font-semibold text-slate-100"
+                title={`Factory ID: ${selectedFactoryId}`}
+              >
                 {detail?.name ?? selectedFactoryId}
               </h2>
               {detail && effBandStyle && (
@@ -832,9 +888,8 @@ export function FactoryDrawer() {
               )}
               {detail?.is_legacy && <LegacyBadge />}
             </div>
-            <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-400">
-              <span>{selectedFactoryId}</span>
-              {detail && (
+            {detail && (
+              <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-400">
                 <button
                   type="button"
                   onClick={() =>
@@ -852,14 +907,14 @@ export function FactoryDrawer() {
                   <MapPin className="h-3 w-3" />
                   {Math.round(detail.centroid_m.x)}, {Math.round(detail.centroid_m.y)}m
                 </button>
-              )}
-              {detail?.linked_plan_id && (
-                <span className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">
-                  <Link2 className="h-2.5 w-2.5" />
-                  {detail.linked_plan_id}
-                </span>
-              )}
-            </div>
+                {detail.linked_plan_id && (
+                  <span className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">
+                    <Link2 className="h-2.5 w-2.5" />
+                    {detail.linked_plan_id}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           <button
@@ -916,9 +971,11 @@ export function FactoryDrawer() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <HealthBadge status={detail.health_status} />
-                  {(detail.inferred_flags ?? []).map((flag) => (
-                    <InferredBadge key={flag} label={flag} />
-                  ))}
+                  {(detail.inferred_flags ?? []).length > 0 && (
+                    <QuietEstimateHint
+                      title={`Estimated metrics: ${(detail.inferred_flags ?? []).join(', ')}`}
+                    />
+                  )}
                 </div>
                 <span className="cad-num font-mono text-xs text-slate-300">
                   {detail.active_machines} / {detail.machine_count} active
@@ -1075,12 +1132,13 @@ export function FactoryDrawer() {
               </div>
             )}
 
-            {/* Over-Time Trend & Auto Fix Impact */}
+            {/* Over-Time Trend & Fix Impact (shown only when history points or fix events exist) */}
+            {hasTrendContent && (
             <div className="space-y-2.5 rounded-md border border-[#1e2a3d] bg-[#0b1019] p-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
                   <Activity className="h-3.5 w-3.5 text-emerald-400" />
-                  Over-Time Trend &amp; Auto Fix Impact
+                  Over-Time Trend &amp; Fix Impact
                 </div>
                 {historySeries.points.length >= 2 && (
                   <span className="cad-num font-mono text-[10px] text-slate-400">
@@ -1341,17 +1399,14 @@ export function FactoryDrawer() {
                     </div>
                   );
                 })()
-              ) : (
-                <div className="font-mono text-[11px] text-slate-500">
-                  Trend sparkline will appear automatically after the next autosave.
-                </div>
-              )}
+              ) : null}
             </div>
+            )}
 
-            {/* Net Boundary Outputs & Inputs */}
+            {/* Outputs & Inputs */}
             <div className="space-y-3">
-              <FlowList title="Net Boundary Outputs" items={outputs} tone="output" />
-              <FlowList title="Net Boundary Inputs" items={inputs} tone="input" />
+              <FlowList title="Outputs" items={outputs} tone="output" />
+              <FlowList title="Inputs" items={inputs} tone="input" />
             </div>
 
             {/* Related Alerts */}
@@ -1379,8 +1434,15 @@ export function FactoryDrawer() {
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <SeverityBadge severity={al.severity} />
-                          <span className="font-mono text-[10px] text-slate-400">{al.code}</span>
-                          {al.inferred && <InferredBadge />}
+                          <span
+                            className="font-mono text-[10px] font-medium text-slate-300"
+                            title={al.code}
+                          >
+                            {humanizeAlertCode(al.code)}
+                          </span>
+                          {al.inferred && (
+                            <QuietEstimateHint title="Estimated from save telemetry" />
+                          )}
                         </div>
                         <div className="text-slate-200">{al.title}</div>
                       </div>
@@ -1520,10 +1582,7 @@ export function FactoryDrawer() {
                               {grp.units.length}x
                             </span>
                             {grp.hasInferred && (
-                              <InferredBadge
-                                label="inferred"
-                                title="One or more extractors have inferred rates due to unmapped node purity."
-                              />
+                              <QuietEstimateHint title="One or more extractors have estimated rates due to unmapped node purity." />
                             )}
                           </div>
 
@@ -1595,10 +1654,7 @@ export function FactoryDrawer() {
                                       {formatRate(ext.rate_per_min, grp.unit)}
                                     </span>
                                     {ext.rate_inferred && (
-                                      <InferredBadge
-                                        label="rate inferred"
-                                        title="Extraction rate inferred because resource node purity is unmapped."
-                                      />
+                                      <QuietEstimateHint title="Extraction rate estimated because resource node purity is unmapped." />
                                     )}
                                     <span className="cad-num">
                                       Clock {formatNumber(ext.clock_pct, 0)}%
@@ -1994,9 +2050,18 @@ export function FactoryDrawer() {
                     <Save className="h-3.5 w-3.5" />
                     {saving ? 'Saving Overrides...' : 'Save Factory Overrides'}
                   </button>
+                  <div className="pt-0.5 font-mono text-[10px] text-slate-500">
+                    ID: {detail.factory_id}
+                  </div>
                 </form>
               )}
             </div>
+
+            {!hasTrendContent && !historyLoading && (
+              <div className="text-center font-mono text-[10px] text-slate-500">
+                Efficiency trends appear automatically after your next autosave.
+              </div>
+            )}
           </>
         )}
       </div>

@@ -30,6 +30,7 @@ import {
   Play,
   RefreshCw,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Tag,
   Wrench,
@@ -62,6 +63,7 @@ import {
   computeOverlayBounds,
   extractFixOverlays,
   getHopEfficiencyHex,
+  humanizeOverlayText,
   toTuple3,
   type DiagnosticFixOverlay3D,
   type DiagnosticFixStep3D,
@@ -256,6 +258,30 @@ function DualThumbFloorSlider({
   );
 }
 
+function humanizeInspectorFlag(flag: string): string {
+  const key = flag.trim().toLowerCase();
+  const known: Record<string, string> = {
+    is_smart_splitter: 'Smart Splitter',
+    is_programmable_splitter: 'Programmable Splitter',
+    unpowered_inferred: 'Estimated unpowered',
+    power_inferred: 'Estimated power',
+    formula_inferred: 'Estimated power',
+    power_formula_inferred: 'Estimated power',
+    recipe_inferred: 'Estimated recipe',
+    item_traced: 'Traced from neighbors',
+    traced: 'Traced from neighbors',
+    headlift_inferred: 'Estimated headlift',
+    balance_inferred: 'Estimated balance',
+  };
+  if (known[key]) return known[key];
+  const cleaned = key
+    .replace(/^is_/, '')
+    .replace(/_/g, ' ')
+    .trim();
+  if (!cleaned) return flag;
+  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
+}
+
 function InspectorSidePanel({
   building,
   machineDetail,
@@ -377,13 +403,33 @@ function InspectorSidePanel({
               )}
               {building.health_status === 'unpowered' && (
                 <InferredBadge
-                  label="unpowered inferred"
-                  title="Inferred from power circuit balance rather than a saved runtime flag."
+                  label="Estimated unpowered"
+                  title="Estimated from the power grid circuit balance."
                 />
               )}
-              {(building.inferred_flags ?? []).map((flag) => (
-                <InferredBadge key={flag} label={flag} />
-              ))}
+              {(building.inferred_flags ?? [])
+                .filter((flag) => {
+                  const k = flag.trim().toLowerCase();
+                  if (
+                    isSmartSplitter &&
+                    (k === 'is_smart_splitter' || k === 'is_programmable_splitter')
+                  ) {
+                    return false;
+                  }
+                  if (
+                    building.health_status === 'unpowered' &&
+                    k === 'unpowered_inferred'
+                  ) {
+                    return false;
+                  }
+                  return true;
+                })
+                .map((flag) => (
+                  <InferredBadge
+                    key={flag}
+                    label={humanizeInspectorFlag(flag)}
+                  />
+                ))}
             </div>
 
             {isSmartSplitter && (
@@ -530,7 +576,10 @@ function InspectorSidePanel({
                 <div className="flex items-center justify-between text-[11px] uppercase text-slate-400">
                   <span>Power</span>
                   {machineDetail?.power_source === 'formula_inferred' && (
-                    <InferredBadge label="est" />
+                    <InferredBadge
+                      label="est."
+                      title="Estimated from machine recipe and clock speed."
+                    />
                   )}
                 </div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-sky-300">
@@ -588,7 +637,7 @@ function InspectorSidePanel({
                   </div>
                 ) : (
                   <div className="rounded border border-dashed border-[#1e2a3d] px-2.5 py-2 font-mono text-[11px] text-slate-500">
-                    {machineDetail ? 'Empty input buffer' : 'Inventory telemetry unavailable'}
+                    {machineDetail ? 'Empty input buffer' : 'Inventory data unavailable'}
                   </div>
                 )}
               </div>
@@ -640,7 +689,7 @@ function InspectorSidePanel({
                   </div>
                 ) : (
                   <div className="rounded border border-dashed border-[#1e2a3d] px-2.5 py-2 font-mono text-[11px] text-slate-500">
-                    {machineDetail ? 'Empty output buffer' : 'Inventory telemetry unavailable'}
+                    {machineDetail ? 'Empty output buffer' : 'Inventory data unavailable'}
                   </div>
                 )}
               </div>
@@ -649,12 +698,12 @@ function InspectorSidePanel({
             <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[11px] text-slate-400">
               {archetypeLabel && (
                 <div className="flex justify-between gap-2">
-                  <span>Archetype</span>
+                  <span>Machine Type</span>
                   <span className="truncate text-right text-sky-300">{archetypeLabel}</span>
                 </div>
               )}
               <div className="flex justify-between">
-                <span>Floor Index</span>
+                <span>Floor</span>
                 <span className="text-slate-200">Floor {building.floor_index + 1}</span>
               </div>
               <div className="flex justify-between">
@@ -664,16 +713,13 @@ function InspectorSidePanel({
                   {formatNumber(building.size_m[1], 1)}m
                 </span>
               </div>
-              <div className="flex justify-between">
-                <span>World Pos</span>
+              <div className="flex justify-between" title={building.actor_id}>
+                <span>Map Position</span>
                 <span className="cad-num text-slate-200">
                   {Math.round(layout.origin_m.x + building.pos_m[0])},{' '}
                   {Math.round(layout.origin_m.y + building.pos_m[2])}m (Z{' '}
                   {Math.round(layout.origin_m.z + building.pos_m[1])}m)
                 </span>
-              </div>
-              <div className="truncate pt-1 text-[11px] text-slate-500" title={building.actor_id}>
-                {building.actor_id}
               </div>
             </div>
           </>
@@ -685,12 +731,17 @@ function InspectorSidePanel({
               <span className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[11px] text-sky-200">
                 Mk.{spline.tier} {spline.kind === 'pipe' ? 'Pipeline' : 'Belt'}
               </span>
-              {spline.inferred && <InferredBadge label="item traced" />}
+              {spline.inferred && (
+                <InferredBadge
+                  label="Traced from neighbors"
+                  title="Estimated by tracing connected machines and belts."
+                />
+              )}
             </div>
 
             <div className="cad-surface space-y-2 rounded p-3">
               <div className="font-mono text-[11px] uppercase text-slate-400">
-                Traced Material
+                Carried Material
               </div>
               <div className="flex items-center gap-2">
                 <span
@@ -698,7 +749,7 @@ function InspectorSidePanel({
                   style={{ backgroundColor: spline.traced_color || '#64748b' }}
                 />
                 <span className="text-sm font-semibold text-slate-100">
-                  {spline.traced_item_name ?? 'Untraced / Empty'}
+                  {spline.traced_item_name ?? 'Empty or unknown'}
                 </span>
               </div>
               {spline.traced_item_class && (
@@ -729,25 +780,11 @@ function InspectorSidePanel({
                   {spline.kind === 'pipe' ? 'm3/min' : 'items/min'}
                 </div>
               </div>
-              <div className="cad-surface rounded p-2.5">
-                <div className="text-[11px] uppercase text-slate-400">Spline Length</div>
+              <div className="cad-surface rounded p-2.5" title={spline.actor_id}>
+                <div className="text-[11px] uppercase text-slate-400">Segment Length</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-slate-200">
                   {formatNumber(estimateSplineLength(spline.control_points), 1)}m
                 </div>
-              </div>
-            </div>
-
-            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[11px] text-slate-400">
-              <div className="flex justify-between">
-                <span>Class</span>
-                <span className="truncate text-slate-200">{spline.building_class}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Control Points</span>
-                <span className="cad-num text-slate-200">{spline.control_points.length}</span>
-              </div>
-              <div className="truncate pt-1 text-[11px] text-slate-500" title={spline.actor_id}>
-                {spline.actor_id}
               </div>
             </div>
           </>
@@ -759,12 +796,17 @@ function InspectorSidePanel({
               <span className="rounded border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[11px] text-sky-200">
                 Mk.{lift.tier} Vertical Lift
               </span>
-              {lift.inferred && <InferredBadge label="item traced" />}
+              {lift.inferred && (
+                <InferredBadge
+                  label="Traced from neighbors"
+                  title="Estimated by tracing connected machines and belts."
+                />
+              )}
             </div>
 
             <div className="cad-surface space-y-2 rounded p-3">
               <div className="font-mono text-[11px] uppercase text-slate-400">
-                Traced Material
+                Carried Material
               </div>
               <div className="flex items-center gap-2">
                 <span
@@ -772,7 +814,7 @@ function InspectorSidePanel({
                   style={{ backgroundColor: lift.traced_color || '#64748b' }}
                 />
                 <span className="text-sm font-semibold text-slate-100">
-                  {lift.traced_item_name ?? 'Untraced / Empty'}
+                  {lift.traced_item_name ?? 'Empty or unknown'}
                 </span>
               </div>
               {lift.traced_item_class && (
@@ -802,22 +844,12 @@ function InspectorSidePanel({
                   {formatNumber(lift.max_rate, 0)} items/min
                 </div>
               </div>
-              <div className="cad-surface rounded p-2.5">
+              <div className="cad-surface rounded p-2.5" title={lift.actor_id}>
                 <div className="text-[11px] uppercase text-slate-400">Vertical Span</div>
                 <div className="cad-num mt-0.5 text-sm font-semibold text-slate-200">
                   <ArrowUpDown className="mr-1 inline h-3 w-3 text-sky-400" />
                   {formatNumber(Math.abs(lift.top_m[1] - lift.bottom_m[1]), 1)}m
                 </div>
-              </div>
-            </div>
-
-            <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[11px] text-slate-400">
-              <div className="flex justify-between">
-                <span>Class</span>
-                <span className="truncate text-slate-200">{lift.building_class}</span>
-              </div>
-              <div className="truncate pt-1 text-[11px] text-slate-500" title={lift.actor_id}>
-                {lift.actor_id}
               </div>
             </div>
           </>
@@ -896,7 +928,7 @@ function InspectorSidePanel({
                     style={{ backgroundColor: boundaryCap.item_color || '#64748b' }}
                   />
                   <span className="text-sm font-semibold text-slate-100">
-                    {boundaryCap.item_name ?? 'Untraced / Empty'}
+                    {boundaryCap.item_name ?? 'Empty or unknown'}
                   </span>
                 </div>
               )}
@@ -905,26 +937,22 @@ function InspectorSidePanel({
             {boundaryCap.detail && (
               <div className="cad-surface space-y-1 rounded p-3">
                 <div className="font-mono text-[11px] uppercase text-slate-400">
-                  Boundary Detail
+                  Connection Details
                 </div>
-                <div className="text-xs text-slate-200">{boundaryCap.detail}</div>
+                <div className="text-xs text-slate-200">
+                  {humanizeOverlayText(boundaryCap.detail)}
+                </div>
               </div>
             )}
 
             <div className="cad-surface space-y-1 rounded p-2.5 font-mono text-[11px] text-slate-400">
-              <div className="flex justify-between">
-                <span>World Pos</span>
+              <div className="flex justify-between" title={boundaryCap.cap_id}>
+                <span>Map Position</span>
                 <span className="cad-num text-slate-200">
                   {Math.round(layout.origin_m.x + boundaryCap.pos_m[0])},{' '}
                   {Math.round(layout.origin_m.y + boundaryCap.pos_m[2])}m (Z{' '}
                   {Math.round(layout.origin_m.z + boundaryCap.pos_m[1])}m)
                 </span>
-              </div>
-              <div
-                className="truncate pt-1 text-[11px] text-slate-500"
-                title={boundaryCap.cap_id}
-              >
-                {boundaryCap.cap_id}
               </div>
             </div>
           </>
@@ -960,7 +988,7 @@ function getOverlayKindMeta(kind: string): {
       };
     case 'isolated_generators':
       return {
-        label: 'Dead-Circuit Gens',
+        label: 'Unwired Generators',
         badgeClass: 'border-fuchsia-400/50 bg-fuchsia-500/15 text-fuchsia-200',
         icon: 'zap',
       };
@@ -1026,9 +1054,39 @@ function FixChecklistHUD({
         : 'border-sky-500/50 bg-sky-500/15 text-sky-200';
 
   const fb = overlay.fuel_budget;
+  const stepCount = overlay.steps?.length ?? 0;
+  const cleanTitle = humanizeOverlayText(overlay.title);
+  const cleanSummary = humanizeOverlayText(overlay.summary);
+
+  if (collapsed) {
+    return (
+      <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[46] flex items-center gap-1 rounded-full border border-amber-500/50 bg-[#080d16]/95 px-3 py-1.5 shadow-2xl backdrop-blur-md transition-all">
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="flex items-center gap-1.5 font-mono text-xs font-semibold text-amber-200 transition hover:text-amber-100"
+          title={`Expand ${cleanTitle}`}
+        >
+          <Wrench className="h-3.5 w-3.5 text-amber-400" />
+          <span>{stepCount > 0 ? `Fix Steps (${stepCount})` : 'Fix Guide'}</span>
+          <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+        </button>
+        <span className="mx-1 h-3.5 w-px bg-[#24344d]" />
+        <button
+          type="button"
+          onClick={onExitFocus}
+          className="rounded-full p-0.5 text-slate-400 transition hover:bg-rose-500/20 hover:text-rose-200"
+          title="Exit Focus Mode"
+          aria-label="Exit Focus Mode"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[46] flex max-h-[68vh] w-[372px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-lg border border-amber-500/45 bg-[#080d16]/95 shadow-2xl backdrop-blur-md">
+    <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[46] flex max-h-[60vh] w-[330px] max-w-[min(330px,calc(100vw-2rem))] flex-col overflow-hidden rounded-lg border border-amber-500/45 bg-[#080d16]/95 shadow-2xl backdrop-blur-md transition-all">
       {/* Header */}
       <div className="flex items-start justify-between gap-2 border-b border-[#1e2a3d] bg-[#0c1422] px-3 py-2.5">
         <div className="min-w-0 flex-1">
@@ -1049,234 +1107,219 @@ function FixChecklistHUD({
             )}
           </div>
           <h3 className="mt-1 text-xs font-semibold leading-snug text-slate-100">
-            {overlay.title}
+            {cleanTitle}
           </h3>
         </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={onToggleCollapse}
-            className="rounded border border-[#24344d] bg-[#101827] p-1 text-slate-300 hover:border-slate-500 hover:text-white"
-            title={collapsed ? 'Expand Fix Checklist' : 'Collapse Fix Checklist'}
-            aria-label={collapsed ? 'Expand Fix Checklist' : 'Collapse Fix Checklist'}
-          >
-            {collapsed ? (
-              <ChevronUp className="h-3.5 w-3.5" />
-            ) : (
-              <ChevronDown className="h-3.5 w-3.5" />
-            )}
-          </button>
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="shrink-0 rounded border border-[#24344d] bg-[#101827] p-1 text-slate-300 hover:border-slate-500 hover:text-white"
+          title="Collapse to compact pill"
+          aria-label="Collapse Fix Checklist"
+        >
+          <ChevronDown className="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <div className="flex-1 space-y-2.5 overflow-y-auto px-3 py-2.5 text-xs">
+        {/* Summary & fluid stats */}
+        <div className="space-y-1.5">
+          <p className="leading-relaxed text-slate-300">{cleanSummary}</p>
+          {(overlay.pipe_network_id !== null &&
+            overlay.pipe_network_id !== undefined) ||
+          overlay.demand_m3_min ||
+          overlay.min_cut_cap_m3_min ? (
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              {overlay.pipe_network_id !== null &&
+                overlay.pipe_network_id !== undefined && (
+                  <span className="rounded border border-[#23334b] bg-[#0e1624] px-1.5 py-0.5 text-slate-300">
+                    Pipe Network #{overlay.pipe_network_id}
+                  </span>
+                )}
+              {overlay.fluid_item_name && (
+                <span className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-cyan-200">
+                  {overlay.fluid_item_name}
+                </span>
+              )}
+              {overlay.demand_m3_min !== null &&
+                overlay.demand_m3_min !== undefined && (
+                  <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-amber-200">
+                    Demand {formatNumber(overlay.demand_m3_min, 0)} m3/m
+                  </span>
+                )}
+              {overlay.min_cut_cap_m3_min !== null &&
+                overlay.min_cut_cap_m3_min !== undefined && (
+                  <span className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-rose-200">
+                    Max Flow {formatNumber(overlay.min_cut_cap_m3_min, 0)} m3/m
+                  </span>
+                )}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Mini Hop Heat Strip for Fluid Sloshing */}
+        {sortedHops.length > 0 && (
+          <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2">
+            <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
+              <span>
+                Manifold Efficiency (#{sortedHops[0].hop_index} to #
+                {sortedHops[sortedHops.length - 1].hop_index})
+              </span>
+              <span>Click to focus</span>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {sortedHops.map((hop) => {
+                const hex = getHopEfficiencyHex(hop.efficiency_pct);
+                return (
+                  <button
+                    key={`${hop.actor_id}-${hop.hop_index}`}
+                    type="button"
+                    onClick={() => onSelectHop(hop)}
+                    title={`Hop #${hop.hop_index}: ${Math.round(hop.efficiency_pct)}% eff, ${formatNumber(hop.fluid_buffer_m3, 1)} m3 buffer (click to center camera)`}
+                    className="flex h-6 min-w-[26px] items-center justify-center rounded border border-black/40 px-1 font-mono text-[10px] font-bold text-slate-950 transition hover:scale-105 hover:ring-1 hover:ring-white"
+                    style={{ backgroundColor: hex }}
+                  >
+                    #{hop.hop_index}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-emerald-500" />
+                &gt;=95%
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-yellow-500" />
+                70-94%
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-orange-500" />
+                40-69%
+              </span>
+              <span className="flex items-center gap-1">
+                <span className="h-2 w-2 rounded-sm bg-rose-500" />
+                &lt;40%
+              </span>
+            </div>
+          </div>
+        )}
+
+        {/* Fuel-Budget Split Pills for Isolated Generators */}
+        {fb && (
+          <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2.5">
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+              {fb.dismantle_count > 0 && (
+                <span className="rounded border border-rose-400/70 bg-rose-500/20 px-2 py-0.5 font-bold text-rose-200">
+                  Dismantle {fb.dismantle_count}
+                </span>
+              )}
+              {fb.wire_count > 0 && (
+                <span className="rounded border border-emerald-400/70 bg-emerald-500/20 px-2 py-0.5 font-bold text-emerald-200">
+                  Wire {fb.wire_count}
+                </span>
+              )}
+              <span className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-sky-200">
+                Fuel supports {fb.max_supported_gens}/{fb.total_built_gens} gens
+              </span>
+            </div>
+            <div className="mt-1.5 font-mono text-[11px] text-slate-300">
+              Burning{' '}
+              <span className="font-semibold text-amber-300">
+                {formatNumber(fb.wasted_fuel_per_min, 1)}/m {fb.fuel_item_name}
+              </span>{' '}
+              on dead circuits ({formatMw(fb.wasted_capacity_mw)} offline)
+            </div>
+          </div>
+        )}
+
+        {/* Numbered Clickable Fix Steps */}
+        {stepCount > 0 && (
+          <div className="space-y-1.5">
+            <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+              Fix Steps (click to focus)
+            </div>
+            {overlay.steps.map((step) => {
+              const isActive = activeStepNumber === step.step_number;
+              return (
+                <button
+                  key={step.step_number}
+                  type="button"
+                  onClick={() => onSelectStep(step)}
+                  className={`group flex w-full items-start gap-2 rounded-md border p-2 text-left transition ${
+                    isActive
+                      ? 'border-sky-400/80 bg-sky-500/15'
+                      : 'border-[#1e2a3d] bg-[#0c1320] hover:border-amber-400/60 hover:bg-[#101a2c]'
+                  }`}
+                >
+                  <span
+                    className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
+                      isActive
+                        ? 'bg-sky-400 text-slate-950'
+                        : 'bg-amber-500/20 text-amber-300 group-hover:bg-amber-400 group-hover:text-slate-950'
+                    }`}
+                  >
+                    {step.step_number}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-medium text-slate-100">
+                        {humanizeOverlayText(step.title)}
+                      </span>
+                      <Focus className="h-3.5 w-3.5 shrink-0 text-slate-500 group-hover:text-amber-300" />
+                    </div>
+                    <p className="mt-0.5 text-[11px] leading-snug text-slate-400">
+                      {humanizeOverlayText(step.detail)}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Footer Controls */}
+      <div className="flex items-center justify-between gap-1.5 border-t border-[#1e2a3d] bg-[#0c1422] px-3 py-2 font-mono text-[11px]">
+        <button
+          type="button"
+          onClick={onFrameWholeFix}
+          className="inline-flex items-center gap-1 rounded border border-sky-500/45 bg-sky-500/15 px-2 py-1 text-sky-200 transition hover:bg-sky-500/25"
+          title="Center camera on the entire fix area"
+        >
+          <Focus className="h-3.5 w-3.5" />
+          Frame Fix
+        </button>
+        <div className="flex items-center gap-1">
+          {overlayCount > 1 && (
+            <>
+              <button
+                type="button"
+                onClick={onPrevOverlay}
+                className="rounded border border-[#24344d] bg-[#101827] px-1.5 py-1 text-slate-300 hover:border-slate-500 hover:text-white"
+                title="Previous fix overlay"
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                onClick={onNextOverlay}
+                className="rounded border border-[#24344d] bg-[#101827] px-1.5 py-1 text-slate-300 hover:border-slate-500 hover:text-white"
+                title="Next fix overlay"
+              >
+                Next
+              </button>
+            </>
+          )}
           <button
             type="button"
             onClick={onExitFocus}
-            className="rounded border border-[#24344d] bg-[#101827] p-1 text-slate-300 hover:border-rose-400/70 hover:text-rose-200"
-            title="Exit Focus Mode"
-            aria-label="Exit Focus Mode"
+            className="rounded border border-rose-500/45 bg-rose-500/15 px-2 py-1 text-rose-200 transition hover:bg-rose-500/25"
           >
-            <X className="h-3.5 w-3.5" />
+            Exit Focus Mode
           </button>
         </div>
       </div>
-
-      {!collapsed && (
-        <>
-          <div className="flex-1 space-y-3 overflow-y-auto px-3 py-2.5 text-xs">
-            {/* Summary & fluid stats */}
-            <div className="space-y-1.5">
-              <p className="leading-relaxed text-slate-300">{overlay.summary}</p>
-              {(overlay.pipe_network_id !== null &&
-                overlay.pipe_network_id !== undefined) ||
-              overlay.demand_m3_min ||
-              overlay.min_cut_cap_m3_min ? (
-                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                  {overlay.pipe_network_id !== null &&
-                    overlay.pipe_network_id !== undefined && (
-                      <span className="rounded border border-[#23334b] bg-[#0e1624] px-1.5 py-0.5 text-slate-300">
-                        Pipe Net #{overlay.pipe_network_id}
-                      </span>
-                    )}
-                  {overlay.fluid_item_name && (
-                    <span className="rounded border border-cyan-500/35 bg-cyan-500/10 px-1.5 py-0.5 text-cyan-200">
-                      {overlay.fluid_item_name}
-                    </span>
-                  )}
-                  {overlay.demand_m3_min !== null &&
-                    overlay.demand_m3_min !== undefined && (
-                      <span className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-amber-200">
-                        Demand {formatNumber(overlay.demand_m3_min, 0)} m3/m
-                      </span>
-                    )}
-                  {overlay.min_cut_cap_m3_min !== null &&
-                    overlay.min_cut_cap_m3_min !== undefined && (
-                      <span className="rounded border border-rose-500/35 bg-rose-500/10 px-1.5 py-0.5 text-rose-200">
-                        Cap {formatNumber(overlay.min_cut_cap_m3_min, 0)} m3/m
-                      </span>
-                    )}
-                </div>
-              ) : null}
-            </div>
-
-            {/* Mini Hop Heat Strip for Fluid Sloshing */}
-            {sortedHops.length > 0 && (
-              <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2">
-                <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                  <span>Manifold Hop Heat (#{sortedHops[0].hop_index} to #{sortedHops[sortedHops.length - 1].hop_index})</span>
-                  <span>Click hop to focus</span>
-                </div>
-                <div className="flex flex-wrap gap-1">
-                  {sortedHops.map((hop) => {
-                    const hex = getHopEfficiencyHex(hop.efficiency_pct);
-                    return (
-                      <button
-                        key={`${hop.actor_id}-${hop.hop_index}`}
-                        type="button"
-                        onClick={() => onSelectHop(hop)}
-                        title={`Hop #${hop.hop_index}: ${Math.round(hop.efficiency_pct)}% eff, ${formatNumber(hop.fluid_buffer_m3, 1)} m3 buf (click to center camera)`}
-                        className="flex h-6 min-w-[26px] items-center justify-center rounded border border-black/40 px-1 font-mono text-[10px] font-bold text-slate-950 transition hover:scale-105 hover:ring-1 hover:ring-white"
-                        style={{ backgroundColor: hex }}
-                      >
-                        #{hop.hop_index}
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
-                  <span className="flex items-center gap-1">
-                    <span className="h-2 w-2 rounded-sm bg-emerald-500" />
-                    &gt;=95%
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <span className="h-2 w-2 rounded-sm bg-yellow-500" />
-                    70-94%
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <span className="h-2 w-2 rounded-sm bg-orange-500" />
-                    40-69%
-                  </span>
-                  <span className="flex items-center gap-1">
-                    <span className="h-2 w-2 rounded-sm bg-rose-500" />
-                    &lt;40%
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {/* Fuel-Budget Split Pills for Dead-Circuit Generators */}
-            {fb && (
-              <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2.5">
-                <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                  {fb.dismantle_count > 0 && (
-                    <span className="rounded border border-rose-400/70 bg-rose-500/20 px-2 py-0.5 font-bold text-rose-200">
-                      Dismantle {fb.dismantle_count}
-                    </span>
-                  )}
-                  {fb.wire_count > 0 && (
-                    <span className="rounded border border-emerald-400/70 bg-emerald-500/20 px-2 py-0.5 font-bold text-emerald-200">
-                      Wire {fb.wire_count}
-                    </span>
-                  )}
-                  <span className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-sky-200">
-                    Budget {fb.max_supported_gens}/{fb.total_built_gens} gens
-                  </span>
-                </div>
-                <div className="mt-1.5 font-mono text-[11px] text-slate-300">
-                  Burning{' '}
-                  <span className="font-semibold text-amber-300">
-                    {formatNumber(fb.wasted_fuel_per_min, 1)}/m {fb.fuel_item_name}
-                  </span>{' '}
-                  on dead circuits ({formatMw(fb.wasted_capacity_mw)} offline)
-                </div>
-              </div>
-            )}
-
-            {/* Numbered Clickable Fix Steps */}
-            {(overlay.steps?.length ?? 0) > 0 && (
-              <div className="space-y-1.5">
-                <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                  Fix Checklist (click step to focus camera)
-                </div>
-                {overlay.steps.map((step) => {
-                  const isActive = activeStepNumber === step.step_number;
-                  return (
-                    <button
-                      key={step.step_number}
-                      type="button"
-                      onClick={() => onSelectStep(step)}
-                      className={`group flex w-full items-start gap-2 rounded-md border p-2 text-left transition ${
-                        isActive
-                          ? 'border-sky-400/80 bg-sky-500/15'
-                          : 'border-[#1e2a3d] bg-[#0c1320] hover:border-amber-400/60 hover:bg-[#101a2c]'
-                      }`}
-                    >
-                      <span
-                        className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
-                          isActive
-                            ? 'bg-sky-400 text-slate-950'
-                            : 'bg-amber-500/20 text-amber-300 group-hover:bg-amber-400 group-hover:text-slate-950'
-                        }`}
-                      >
-                        {step.step_number}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="font-medium text-slate-100">
-                            {step.title}
-                          </span>
-                          <Focus className="h-3.5 w-3.5 shrink-0 text-slate-500 group-hover:text-amber-300" />
-                        </div>
-                        <p className="mt-0.5 text-[11px] leading-snug text-slate-400">
-                          {step.detail}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Footer Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] bg-[#0c1422] px-3 py-2 font-mono text-[11px]">
-            <button
-              type="button"
-              onClick={onFrameWholeFix}
-              className="inline-flex items-center gap-1.5 rounded border border-sky-500/45 bg-sky-500/15 px-2.5 py-1 text-sky-200 transition hover:bg-sky-500/25"
-            >
-              <Focus className="h-3.5 w-3.5" />
-              Frame Whole Fix
-            </button>
-            <div className="flex items-center gap-1.5">
-              {overlayCount > 1 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={onPrevOverlay}
-                    className="rounded border border-[#24344d] bg-[#101827] px-2 py-1 text-slate-300 hover:border-slate-500 hover:text-white"
-                    title="Previous fix overlay"
-                  >
-                    Prev
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onNextOverlay}
-                    className="rounded border border-[#24344d] bg-[#101827] px-2 py-1 text-slate-300 hover:border-slate-500 hover:text-white"
-                    title="Next fix overlay"
-                  >
-                    Next
-                  </button>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={onExitFocus}
-                className="rounded border border-rose-500/45 bg-rose-500/15 px-2.5 py-1 text-rose-200 transition hover:bg-rose-500/25"
-              >
-                Exit Focus Mode
-              </button>
-            </div>
-          </div>
-        </>
-      )}
     </div>
   );
 }
@@ -1338,6 +1381,8 @@ export function Factory3DModal() {
   );
 
   const [fixMenuOpen, setFixMenuOpen] = useState(false);
+  const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
+  const [itemStripOverride, setItemStripOverride] = useState<boolean | null>(null);
   const [checklistCollapsed, setChecklistCollapsed] = useState(false);
   const [activeStepNumber, setActiveStepNumber] = useState<number | null>(null);
   const [selectedBoundaryCapId, setSelectedBoundaryCapId] = useState<string | null>(
@@ -1347,6 +1392,7 @@ export function Factory3DModal() {
     useState<OverlayCameraTarget | null>(null);
   const cameraNonceRef = useRef(0);
   const fixMenuRef = useRef<HTMLDivElement | null>(null);
+  const displayMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [layout, setLayout] = useState<FactoryLayout3D | null>(null);
   const [detail, setDetail] = useState<FactoryDetail | null>(null);
@@ -1358,17 +1404,25 @@ export function Factory3DModal() {
     return check.supported ? null : check.reason ?? 'WebGL unavailable.';
   });
 
-  // Close on Escape key
+  // Close popovers first on Escape, then close modal
   useEffect(() => {
     if (!factoryId) return;
     const onKeyDown = (evt: KeyboardEvent) => {
       if (evt.key === 'Escape') {
+        if (displayMenuOpen) {
+          setDisplayMenuOpen(false);
+          return;
+        }
+        if (fixMenuOpen) {
+          setFixMenuOpen(false);
+          return;
+        }
         closeFactory3D();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [factoryId, closeFactory3D]);
+  }, [factoryId, closeFactory3D, displayMenuOpen, fixMenuOpen]);
 
   // Reset stale factory state immediately whenever factoryId changes
   useEffect(() => {
@@ -1378,6 +1432,9 @@ export function Factory3DModal() {
     setFloorRange3D(null);
     setSelectedEntity3D(null);
     setSelectedBoundaryCapId(null);
+    setDisplayMenuOpen(false);
+    setFixMenuOpen(false);
+    setItemStripOverride(null);
   }, [factoryId, setFloorRange3D, setSelectedEntity3D]);
 
   // Fetch layout3d and detail in parallel
@@ -1450,6 +1507,27 @@ export function Factory3DModal() {
     window.addEventListener('mousedown', handlePointerDown);
     return () => window.removeEventListener('mousedown', handlePointerDown);
   }, [fixMenuOpen]);
+
+  // Close Display popover on outside click
+  useEffect(() => {
+    if (!displayMenuOpen) return;
+    const handlePointerDown = (evt: MouseEvent) => {
+      if (
+        displayMenuRef.current &&
+        evt.target instanceof Node &&
+        !displayMenuRef.current.contains(evt.target)
+      ) {
+        setDisplayMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    return () => window.removeEventListener('mousedown', handlePointerDown);
+  }, [displayMenuOpen]);
+
+  // Reset manual Item Path strip override when entering or exiting Focus Mode
+  useEffect(() => {
+    setItemStripOverride(null);
+  }, [activeFixOverlayId]);
 
   const frameOverlayWhole = useCallback(
     (overlay: DiagnosticFixOverlay3D, layoutObj: FactoryLayout3D) => {
@@ -1683,6 +1761,17 @@ export function Factory3DModal() {
 
   if (!factoryId) return null;
 
+  const totalBuildingsCount = activeLayout?.instances?.length ?? 0;
+  const isFloorFiltered =
+    floorRange3D !== null && visibleBuildings.length !== totalBuildingsCount;
+  const subtitleTooltip = activeLayout
+    ? `${visibleBuildings.length} of ${totalBuildingsCount} buildings | ${visibleSplines.length} belts & pipes | ${visibleLifts.length} lifts | World origin (${Math.round(activeLayout.origin_m.x)}, ${Math.round(activeLayout.origin_m.y)}, ${Math.round(activeLayout.origin_m.z)}m)`
+    : undefined;
+
+  // Hide Item Path Highlighter automatically during Focus Mode unless toggled on from Display
+  const showItemStrip =
+    itemStripOverride !== null ? itemStripOverride : activeFixOverlay === null;
+
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col bg-[#060a10]/95 backdrop-blur-sm"
@@ -1690,84 +1779,89 @@ export function Factory3DModal() {
       aria-modal="true"
       aria-label="Factory 3D Spatial Deep-Dive"
     >
-      {/* Top CAD Header Bar */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1e2a3d] bg-[#0b1019] px-4 py-2.5">
-        <div className="flex min-w-0 items-center gap-3">
+      {/* Single-Row Top Header Bar (Close X pinned strictly top-right) */}
+      <header className="flex items-center justify-between gap-2.5 border-b border-[#1e2a3d] bg-[#0b1019] px-4 py-2">
+        {/* Left: Factory Title & Concise Metrics */}
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded border border-amber-500/45 bg-amber-500/10 text-amber-400">
             <Box className="h-4 w-4" />
           </div>
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
               <h2 className="truncate text-sm font-semibold text-slate-100">
                 {activeLayout?.factory_name ?? activeDetail?.name ?? factoryId}
               </h2>
               {activeDetail && <HealthBadge status={activeDetail.health_status} compact />}
             </div>
-            <div className="flex flex-wrap items-center gap-x-3 font-mono text-[11px] text-slate-400">
+            <div
+              className="truncate font-mono text-[11px] text-slate-400"
+              title={subtitleTooltip}
+            >
               <span className="cad-num">
-                {visibleBuildings.length} / {activeLayout?.instances?.length ?? 0} buildings
-              </span>
-              <span className="cad-num">
-                {visibleSplines.length} belts/pipes, {visibleLifts.length} lifts
+                {isFloorFiltered
+                  ? `${visibleBuildings.length}/${totalBuildingsCount}`
+                  : totalBuildingsCount}{' '}
+                buildings
               </span>
               {activeDetail && (
                 <>
+                  <span className="mx-1.5 text-slate-600">&middot;</span>
                   <span className="cad-num text-emerald-300">
-                    Eff {formatNumber(activeDetail.avg_efficiency, 1)}%
+                    {formatNumber(activeDetail.avg_efficiency, 1)}% eff
                   </span>
-                  <span className="cad-num text-sky-300">{formatMw(activeDetail.power_mw)}</span>
+                  <span className="mx-1.5 text-slate-600">&middot;</span>
+                  <span className="cad-num text-sky-300">
+                    {formatMw(activeDetail.power_mw)}
+                  </span>
                 </>
-              )}
-              {activeLayout && (
-                <span className="cad-num text-slate-500">
-                  Origin ({Math.round(activeLayout.origin_m.x)}, {Math.round(activeLayout.origin_m.y)},{' '}
-                  {Math.round(activeLayout.origin_m.z)}m)
-                </span>
               )}
             </div>
           </div>
         </div>
 
-        {/* Center Mode Switcher: 3D Spatial vs 2D Logical Flow */}
-        <div className="flex items-center gap-2">
-          <div className="flex rounded-md border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-xs">
+        {/* Right: Mode | Fix Picker | Camera | Display | Close X (never wraps) */}
+        <div className="flex shrink-0 items-center gap-2">
+          {/* 3D | 2D Mode Switcher */}
+          <div className="flex items-center rounded-md border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-xs">
             <button
               type="button"
               onClick={() => setInspectMode('3d')}
-              className={`flex items-center gap-1.5 rounded px-3 py-1 transition ${
+              className={`flex items-center gap-1 rounded px-2.5 py-1 transition ${
                 inspectMode === '3d'
                   ? 'bg-amber-500/20 text-amber-300'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
+              title="3D Spatial View"
             >
               <Layers className="h-3.5 w-3.5" />
-              3D Spatial
+              3D
             </button>
             <button
               type="button"
               onClick={() => setInspectMode('flow2d')}
-              className={`flex items-center gap-1.5 rounded px-3 py-1 transition ${
+              className={`flex items-center gap-1 rounded px-2.5 py-1 transition ${
                 inspectMode === 'flow2d'
                   ? 'bg-amber-500/20 text-amber-300'
                   : 'text-slate-400 hover:text-slate-200'
               }`}
+              title="2D Logical Flow"
             >
               <GitBranch className="h-3.5 w-3.5" />
-              2D Logical Flow
+              2D
             </button>
           </div>
-        </div>
 
-        {/* Right Controls (3D tools + Close) */}
-        <div className="flex flex-wrap items-center gap-2">
           {inspectMode === '3d' && (
             <>
-              {/* High-Visibility Diagnostic Fix Overlays Selector Pill */}
+              {/* Guided Fix Overlay Picker (when overlays exist) */}
               {fixOverlays.length > 0 && (
                 <div ref={fixMenuRef} className="relative flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => setFixMenuOpen((v) => !v)}
+                    onClick={() => {
+                      setFixMenuOpen((v) => !v);
+                      setDisplayMenuOpen(false);
+                    }}
                     className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] font-semibold transition ${
                       activeFixOverlay
                         ? 'border-amber-400/80 bg-amber-500/25 text-amber-100 shadow-lg shadow-amber-500/15'
@@ -1776,10 +1870,10 @@ export function Factory3DModal() {
                     title="Inspect guided 3D diagnostic fix overlays"
                   >
                     <Wrench className="h-3.5 w-3.5 shrink-0" />
-                    <span className="max-w-[180px] truncate">
+                    <span className="max-w-[165px] truncate">
                       {activeFixOverlay
-                        ? activeFixOverlay.title
-                        : `Fix Overlays (${fixOverlays.length})`}
+                        ? humanizeOverlayText(activeFixOverlay.title)
+                        : `Fixes (${fixOverlays.length})`}
                     </span>
                     {activeFixOverlay && fixOverlays.length > 1 && (
                       <span className="rounded bg-black/30 px-1 text-[10px] text-amber-200">
@@ -1794,7 +1888,7 @@ export function Factory3DModal() {
                       <button
                         type="button"
                         onClick={handlePrevFixOverlay}
-                        className="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-700/60 hover:text-white"
+                        className="rounded px-1 py-0.5 text-slate-300 hover:bg-slate-700/60 hover:text-white"
                         title="Previous fix overlay"
                         aria-label="Previous fix overlay"
                       >
@@ -1803,24 +1897,13 @@ export function Factory3DModal() {
                       <button
                         type="button"
                         onClick={handleNextFixOverlay}
-                        className="rounded px-1.5 py-0.5 text-slate-300 hover:bg-slate-700/60 hover:text-white"
+                        className="rounded px-1 py-0.5 text-slate-300 hover:bg-slate-700/60 hover:text-white"
                         title="Next fix overlay"
                         aria-label="Next fix overlay"
                       >
                         <ChevronRight className="h-3.5 w-3.5" />
                       </button>
                     </div>
-                  )}
-
-                  {activeFixOverlay && (
-                    <button
-                      type="button"
-                      onClick={handleExitFixFocus}
-                      className="rounded border border-rose-500/50 bg-rose-500/15 px-2 py-1 font-mono text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/25"
-                      title="Exit diagnostic focus mode and return to normal 3D view"
-                    >
-                      Exit Focus
-                    </button>
                   )}
 
                   {fixMenuOpen && (
@@ -1873,10 +1956,10 @@ export function Factory3DModal() {
                                 </span>
                               </div>
                               <div className="text-xs font-semibold text-slate-100">
-                                {ov.title}
+                                {humanizeOverlayText(ov.title)}
                               </div>
                               <div className="line-clamp-2 text-[11px] text-slate-400">
-                                {ov.summary}
+                                {humanizeOverlayText(ov.summary)}
                               </div>
                             </button>
                           );
@@ -1886,107 +1969,6 @@ export function Factory3DModal() {
                   )}
                 </div>
               )}
-
-              {/* Progressive-Disclosure Labels Mode Toggle */}
-              <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
-                <span className="flex items-center gap-1 px-1.5 text-[10px] text-slate-400">
-                  <Tag className="h-3 w-3 text-sky-400" />
-                  Labels:
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setLabelMode3D('stations_rows')}
-                  className={`rounded px-2 py-1 transition ${
-                    labelMode3D === 'stations_rows'
-                      ? 'bg-sky-500/20 text-sky-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Show station signboards, bay callouts, and recipe bank summaries"
-                >
-                  Stations + Rows
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLabelMode3D('problems_only')}
-                  className={`rounded px-2 py-1 transition ${
-                    labelMode3D === 'problems_only'
-                      ? 'bg-rose-500/20 text-rose-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Show badges only on starving, back-pressured, or unpowered machines"
-                >
-                  Problems Only
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLabelMode3D('off')}
-                  className={`rounded px-2 py-1 transition ${
-                    labelMode3D === 'off'
-                      ? 'bg-slate-600/30 text-slate-100'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Hide 3D floating labels (keeps WebGL accents, bay arrows, and fill bars)"
-                >
-                  Off
-                </button>
-              </div>
-
-              {/* 3D Floating Label Text Size Toggle */}
-              {(labelMode3D !== 'off' || activeFixOverlay !== null) && (
-                <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
-                  <span className="px-1.5 text-[11px] text-slate-400">Text:</span>
-                  {(
-                    [
-                      { key: 'sm', label: 'S', title: 'Small 3D labels' },
-                      { key: 'md', label: 'M', title: 'Medium 3D labels' },
-                      { key: 'lg', label: 'L', title: 'Large 3D labels' },
-                    ] as const
-                  ).map((opt) => (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => setLabelScale3D(opt.key)}
-                      className={`rounded px-2 py-1 transition ${
-                        labelScale3D === opt.key
-                          ? 'bg-sky-500/20 text-sky-200'
-                          : 'text-slate-400 hover:text-slate-200'
-                      }`}
-                      title={opt.title}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {/* Color Mode Toggle */}
-              <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
-                <button
-                  type="button"
-                  onClick={() => setColorMode3D('health')}
-                  className={`flex items-center gap-1 rounded px-2 py-1 transition ${
-                    colorMode3D === 'health'
-                      ? 'bg-emerald-500/20 text-emerald-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Color buildings by health status"
-                >
-                  <Palette className="h-3 w-3" />
-                  Health
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setColorMode3D('category')}
-                  className={`rounded px-2 py-1 transition ${
-                    colorMode3D === 'category'
-                      ? 'bg-sky-500/20 text-sky-300'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                  title="Color buildings by machine category"
-                >
-                  Category
-                </button>
-              </div>
 
               {/* Camera Presets */}
               <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
@@ -1998,7 +1980,7 @@ export function Factory3DModal() {
                       ? 'bg-sky-500/15 text-sky-300'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
-                  title="Isometric CAD camera"
+                  title="Isometric camera"
                 >
                   <Compass className="h-3 w-3" />
                   Iso
@@ -2027,49 +2009,205 @@ export function Factory3DModal() {
                 </button>
               </div>
 
-              {/* Flow Animation & Floor Slabs Toggles */}
-              <button
-                type="button"
-                onClick={() => setShowFlowAnimation(!showFlowAnimation)}
-                className={`flex items-center gap-1 rounded border px-2 py-1 font-mono text-[11px] transition ${
-                  showFlowAnimation
-                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                    : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
-                }`}
-                title="Toggle animated flow pulses"
-              >
-                {showFlowAnimation ? (
-                  <Pause className="h-3 w-3" />
-                ) : (
-                  <Play className="h-3 w-3" />
-                )}
-                Flow
-              </button>
+              {/* Consolidated Display Popover */}
+              <div ref={displayMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDisplayMenuOpen((v) => !v);
+                    setFixMenuOpen(false);
+                  }}
+                  className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+                    displayMenuOpen
+                      ? 'border-sky-400/70 bg-sky-500/20 text-sky-100'
+                      : 'border-[#1e2a3d] bg-[#0e141f] text-slate-300 hover:border-slate-500 hover:text-white'
+                  }`}
+                  title="3D display options (labels, colors, animation, layers)"
+                  aria-expanded={displayMenuOpen}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
+                  <span>Display</span>
+                  <ChevronDown className="h-3 w-3 opacity-75" />
+                </button>
 
-              <button
-                type="button"
-                onClick={() => setShowFloorSlabs3D(!showFloorSlabs3D)}
-                className={`flex items-center gap-1 rounded border px-2 py-1 font-mono text-[11px] transition ${
-                  showFloorSlabs3D
-                    ? 'border-sky-500/40 bg-sky-500/10 text-sky-300'
-                    : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
-                }`}
-                title="Toggle translucent floor slabs"
-              >
-                {showFloorSlabs3D ? (
-                  <Eye className="h-3 w-3" />
-                ) : (
-                  <EyeOff className="h-3 w-3" />
+                {displayMenuOpen && (
+                  <div className="cad-panel absolute right-0 top-full z-[60] mt-1.5 w-72 space-y-3 rounded-lg border border-[#24344d] bg-[#0a101b] p-3 shadow-2xl">
+                    {/* 3D Labels Mode */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                        <Tag className="h-3 w-3 text-sky-400" />
+                        <span>3D Labels</span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1 rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setLabelMode3D('stations_rows')}
+                          className={`rounded px-1.5 py-1 transition ${
+                            labelMode3D === 'stations_rows'
+                              ? 'bg-sky-500/20 text-sky-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                          title="Show station signboards and recipe row labels"
+                        >
+                          Stations
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLabelMode3D('problems_only')}
+                          className={`rounded px-1.5 py-1 transition ${
+                            labelMode3D === 'problems_only'
+                              ? 'bg-rose-500/20 text-rose-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                          title="Show badges only on problem machines"
+                        >
+                          Problems
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setLabelMode3D('off')}
+                          className={`rounded px-1.5 py-1 transition ${
+                            labelMode3D === 'off'
+                              ? 'bg-slate-600/30 text-slate-100'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                          title="Hide 3D floating labels"
+                        >
+                          Off
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Label Text Size */}
+                    {(labelMode3D !== 'off' || activeFixOverlay !== null) && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                          Label Size
+                        </span>
+                        <div className="flex items-center rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
+                          {(
+                            [
+                              { key: 'sm', label: 'S', title: 'Small 3D labels' },
+                              { key: 'md', label: 'M', title: 'Medium 3D labels' },
+                              { key: 'lg', label: 'L', title: 'Large 3D labels' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => setLabelScale3D(opt.key)}
+                              className={`rounded px-2.5 py-0.5 transition ${
+                                labelScale3D === opt.key
+                                  ? 'bg-sky-500/20 text-sky-200'
+                                  : 'text-slate-400 hover:text-slate-200'
+                              }`}
+                              title={opt.title}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Building Color Mode */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                        <Palette className="h-3 w-3 text-emerald-400" />
+                        <span>Building Color</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1 rounded border border-[#1e2a3d] bg-[#0e141f] p-0.5 font-mono text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setColorMode3D('health')}
+                          className={`rounded px-2 py-1 transition ${
+                            colorMode3D === 'health'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Health
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setColorMode3D('category')}
+                          className={`rounded px-2 py-1 transition ${
+                            colorMode3D === 'category'
+                              ? 'bg-sky-500/20 text-sky-300'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Category
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Visual Toggles */}
+                    <div className="space-y-1.5 border-t border-[#172133] pt-2.5">
+                      <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                        Scene Layers
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowFlowAnimation(!showFlowAnimation)}
+                          className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+                            showFlowAnimation
+                              ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                              : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {showFlowAnimation ? (
+                            <Pause className="h-3 w-3" />
+                          ) : (
+                            <Play className="h-3 w-3" />
+                          )}
+                          Flow
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowFloorSlabs3D(!showFloorSlabs3D)}
+                          className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+                            showFloorSlabs3D
+                              ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                              : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {showFloorSlabs3D ? (
+                            <Eye className="h-3 w-3" />
+                          ) : (
+                            <EyeOff className="h-3 w-3" />
+                          )}
+                          Floors
+                        </button>
+                        {itemChips.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setItemStripOverride(!showItemStrip)}
+                            className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+                              showItemStrip
+                                ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                                : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+                            }`}
+                            title="Show or hide the horizontal item path highlighter bar"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            Items
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
                 )}
-                Floors
-              </button>
+              </div>
             </>
           )}
 
+          {/* Close Modal Button (strictly pinned top-right) */}
           <button
             type="button"
             onClick={closeFactory3D}
-            className="rounded border border-[#1e2a3d] bg-[#101724] p-1.5 text-slate-300 hover:border-slate-500 hover:text-white"
+            className="shrink-0 rounded border border-[#1e2a3d] bg-[#101724] p-1.5 text-slate-300 hover:border-slate-500 hover:text-white"
             aria-label="Close factory 3D modal"
             title="Close (Esc)"
           >
@@ -2078,12 +2216,12 @@ export function Factory3DModal() {
         </div>
       </header>
 
-      {/* Item Path Highlighter Strip (3D Mode) */}
-      {inspectMode === '3d' && activeLayout && itemChips.length > 0 && (
+      {/* Item Path Highlighter Strip (visible in normal 3D mode, auto-hidden in Focus Mode unless toggled via Display > Items) */}
+      {inspectMode === '3d' && activeLayout && itemChips.length > 0 && showItemStrip && (
         <div className="flex items-center gap-2 overflow-x-auto border-b border-[#1e2a3d] bg-[#090e17] px-4 py-2">
           <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
             <Sparkles className="h-3.5 w-3.5 text-amber-400" />
-            <span>Item Path Highlighter:</span>
+            <span>Highlight Item:</span>
           </div>
           <button
             type="button"
@@ -2143,7 +2281,7 @@ export function Factory3DModal() {
                 <div className="cad-grid-bg flex h-full w-full flex-col items-center justify-center gap-3">
                   <RefreshCw className="h-6 w-6 animate-spin text-amber-400" />
                   <div className="font-mono text-xs text-slate-300">
-                    Loading 3D spatial layout and traced splines...
+                    Loading 3D factory layout...
                   </div>
                 </div>
               )}
@@ -2244,14 +2382,14 @@ export function Factory3DModal() {
                       overlayCameraTarget={overlayCameraTarget}
                       onContextLost={() =>
                         setWebglFallbackReason(
-                          'WebGL GPU context was lost. Switch to 2D Logical Flow or reload the page.',
+                          '3D view lost connection to graphics hardware. Switch to 2D Flow or reload the page.',
                         )
                       }
                     />
                   </SceneErrorBoundary>
 
-                  {/* Top-Left HUD: Floor / Z-Slice dual-thumb range slider */}
-                  {floors.length > 0 && (
+                  {/* Top-Left HUD: Floor / Z-Slice slider (hidden in Focus Mode so it never collides with FixChecklistHUD) */}
+                  {floors.length > 0 && !activeFixOverlay && (
                     <div className="pointer-events-auto absolute left-4 top-4 z-[45]">
                       <DualThumbFloorSlider
                         floors={floors}
@@ -2297,7 +2435,7 @@ export function Factory3DModal() {
                               />
                               <span className="truncate text-slate-200">{spec.label}</span>
                               {spec.inferred && (
-                                <span className="text-[11px] text-cyan-300">(inf)</span>
+                                <span className="text-[11px] text-cyan-300">(est.)</span>
                               )}
                             </div>
                           ))}

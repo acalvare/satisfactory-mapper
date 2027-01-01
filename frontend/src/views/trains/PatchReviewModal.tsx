@@ -17,6 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  TrainFront,
   Trash2,
   Wrench,
   X,
@@ -148,7 +149,7 @@ export function PatchReviewModal() {
     if (!open) return;
     if (stagedOperations.length === 0 && pendingProposalCount > 0) {
       setTab('proposals');
-    } else if (stagedOperations.length === 0 && !lastExport) {
+    } else if (stagedOperations.length === 0 && !lastExport && exportsList.length > 0) {
       setTab('exports');
     } else {
       setTab('staged');
@@ -460,7 +461,7 @@ export function PatchReviewModal() {
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
-      aria-label="Surgical Patch Review and Verification Modal"
+      aria-label="Review and Export Save Changes"
     >
       <div className="cad-panel flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-lg shadow-2xl">
         {/* Header */}
@@ -471,10 +472,10 @@ export function PatchReviewModal() {
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                Surgical .sav Patch Review &amp; 4-Layer Verification
+                Review &amp; Export Save Changes
               </h2>
               <p className="font-mono text-[11px] text-slate-400">
-                4-layer byte-verified export and direct Dedicated Server upload (LoadSaveGame=false).
+                Verify train &amp; station edits and upload a new save file to your server (never overwrites or auto-loads).
               </p>
             </div>
           </div>
@@ -490,7 +491,7 @@ export function PatchReviewModal() {
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Staged Patches ({stagedOperations.length})
+                Staged Edits ({stagedOperations.length})
               </button>
               <button
                 type="button"
@@ -553,11 +554,10 @@ export function PatchReviewModal() {
                 <div className="rounded border border-sky-500/35 bg-sky-500/10 p-3">
                   <div className="flex items-center gap-2 font-mono text-[11px] font-semibold uppercase text-sky-300">
                     <Info className="h-3.5 w-3.5" />
-                    <span>IsEditedSave Notice (Option A)</span>
+                    <span>Save Safety Note</span>
                   </div>
                   <p className="mt-1.5 text-xs leading-relaxed text-sky-100/90">
-                    {preview?.is_edited_save_notice ??
-                      'Exported save leaves SaveDataHash unmodified per Option A guidance and will be marked IsEditedSave with zero gameplay or achievement penalty.'}
+                    Safe New Save File: Uploaded saves are marked as edited by Satisfactory (no gameplay or achievement impact) and never overwrite existing saves.
                   </p>
                 </div>
               </div>
@@ -621,10 +621,21 @@ export function PatchReviewModal() {
                   </div>
                 ) : (
                   <div className="rounded border border-dashed border-[#1e2a3d] bg-[#0b1019] p-8 text-center">
-                    <p className="text-sm text-slate-300">No surgical patch operations are currently staged.</p>
-                    <p className="mt-1 text-xs text-slate-500">
-                      Stage timetable edits, clones, freight platform flips, train/station renames, or self-driving toggles in the Trains view.
+                    <p className="text-sm text-slate-200">No save edits are staged yet.</p>
+                    <p className="mt-1 text-xs text-slate-400">
+                      Edit train timetables, clone routes, flip freight platforms, or rename trains and stations in the Trains view.
                     </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpen(false);
+                        setActiveView('trains');
+                      }}
+                      className="mt-4 inline-flex items-center gap-1.5 rounded border border-amber-500/50 bg-amber-500/15 px-3.5 py-1.5 font-mono text-xs font-medium text-amber-200 transition hover:bg-amber-500/25"
+                    >
+                      <TrainFront className="h-3.5 w-3.5" />
+                      Go to Trains
+                    </button>
                   </div>
                 )
               ) : (
@@ -632,7 +643,7 @@ export function PatchReviewModal() {
                   <div className="rounded border border-[#1e2a3d] bg-[#0b1019]">
                     <div className="flex items-center justify-between border-b border-[#1e2a3d] px-3.5 py-2">
                       <span className="font-mono text-xs font-semibold uppercase text-slate-300">
-                        Staged Operations ({stagedOperations.length})
+                        Staged Edits ({stagedOperations.length})
                       </span>
                       <button
                         type="button"
@@ -681,7 +692,7 @@ export function PatchReviewModal() {
                   {previewLoading && (
                     <div className="flex items-center gap-2 rounded border border-[#1e2a3d] bg-[#0b1019] px-3.5 py-2.5 font-mono text-xs text-slate-300">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
-                      Computing structured before/after diffs via /api/patch/preview...
+                      Checking safety rules and computing before/after changes...
                     </div>
                   )}
 
@@ -744,7 +755,7 @@ export function PatchReviewModal() {
                       <div className="rounded border border-[#1e2a3d] bg-[#0b1019]">
                         <div className="flex items-center justify-between border-b border-[#1e2a3d] px-3.5 py-2">
                           <span className="font-mono text-xs font-semibold uppercase text-slate-300">
-                            Structured Before / After Diff ({preview.diffs?.length ?? 0})
+                            Before / After Changes ({preview.diffs?.length ?? 0})
                           </span>
                           <span
                             className={`font-mono text-[11px] ${
@@ -802,7 +813,7 @@ export function PatchReviewModal() {
                   <div className="rounded border border-[#2c3e59] bg-[#0c1320] p-4">
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                       <label className="block font-mono text-[11px] uppercase text-slate-400">
-                        Output Save Name (Written Locally to data/exports/ &amp; Collision-Checked on Server)
+                        New Save File Name (saved locally and checked for name conflicts on your server)
                       </label>
                       {serverState && (
                         <span
@@ -814,9 +825,9 @@ export function PatchReviewModal() {
                         >
                           {serverState.configured
                             ? serverState.reachable
-                              ? `Server Online (${serverState.server_name ?? 'DS'})`
+                              ? `Server Online (${serverState.server_name ?? 'Server'})`
                               : 'Server Unreachable'
-                            : 'DS API Not Configured'}
+                            : 'Server Not Connected'}
                         </span>
                       )}
                     </div>
@@ -844,7 +855,7 @@ export function PatchReviewModal() {
                         )}
                         {exporting && exportAction === 'local'
                           ? 'Writing & Verifying...'
-                          : 'Export Verified .sav Locally'}
+                          : 'Export Save Locally'}
                       </button>
 
                       <button
@@ -853,8 +864,8 @@ export function PatchReviewModal() {
                         disabled={!canRunExport || !serverConfigured}
                         title={
                           !serverConfigured
-                            ? 'Configure Dedicated Server API in Settings to enable direct uploads'
-                            : 'Run 4-layer verification and upload directly to the Dedicated Server with LoadSaveGame=false'
+                            ? 'Connect your Dedicated Server in Settings to enable direct uploads'
+                            : 'Verify your changes and upload a new save file to your Dedicated Server (will not auto-load)'
                         }
                         className="inline-flex items-center gap-2 rounded border border-cyan-400/70 bg-cyan-500/25 px-4 py-2 font-mono text-xs font-semibold text-cyan-100 shadow-sm transition hover:bg-cyan-500/35 disabled:cursor-not-allowed disabled:opacity-40"
                       >
@@ -880,7 +891,7 @@ export function PatchReviewModal() {
                 </>
               )}
 
-              {/* 4-Layer Verification Result immediately after export */}
+              {/* Verification Result immediately after export */}
               {lastExport && (
                 <div className="rounded border border-emerald-500/40 bg-emerald-950/20 p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -893,7 +904,7 @@ export function PatchReviewModal() {
                       <div>
                         <div className="flex flex-wrap items-center gap-2">
                           <h3 className="font-mono text-xs font-semibold uppercase text-emerald-200">
-                            4-Layer Verification {lastExport.verified ? 'Passed' : 'Failed'} (Export #{lastExport.export_id})
+                            Save Verification {lastExport.verified ? 'Passed' : 'Failed'} (Export #{lastExport.export_id})
                           </h3>
                           {lastExportUploadedAs && (
                             <span className="rounded border border-emerald-400/50 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
@@ -902,7 +913,7 @@ export function PatchReviewModal() {
                           )}
                         </div>
                         <p className="text-[11px] text-slate-300">
-                          Round-trip re-parse confirmed chunk EOF alignment, object count, untouched object SHA-256 identity, and semantic validity.
+                          Automated checks confirmed file integrity, untouched world objects, and valid train data.
                         </p>
                       </div>
                     </div>
@@ -919,8 +930,8 @@ export function PatchReviewModal() {
                           disabled={uploading || !serverConfigured}
                           title={
                             !serverConfigured
-                              ? 'Configure Dedicated Server API in Settings to enable direct uploads'
-                              : 'Upload this verified export to the Dedicated Server with LoadSaveGame=false'
+                              ? 'Connect your Dedicated Server in Settings to enable direct uploads'
+                              : 'Upload this verified save to your Dedicated Server (will not auto-load)'
                           }
                           className="inline-flex items-center gap-1.5 rounded border border-cyan-400/60 bg-cyan-500/20 px-3 py-1.5 font-mono text-xs font-semibold text-cyan-100 transition hover:bg-cyan-500/30 disabled:cursor-not-allowed disabled:opacity-40"
                         >
@@ -970,12 +981,12 @@ export function PatchReviewModal() {
                     >
                       <div className="font-mono font-semibold">
                         Server Upload Status: {uploadResult.status}
-                        {uploadResult.uploaded_as ? ` as "${uploadResult.uploaded_as}"` : ''} (LoadSaveGame=false)
+                        {uploadResult.uploaded_as ? ` as "${uploadResult.uploaded_as}"` : ''}
                       </div>
                       {uploadResult.message && <div className="mt-1">{uploadResult.message}</div>}
                       {uploadResult.status === 'uploaded' && (
                         <div className="mt-1 text-[11px] opacity-85">
-                          {uploadResult.is_edited_save_notice}
+                          Uploaded as a new save file (not auto-loaded). Load it from the in-game Server Manager when ready.
                         </div>
                       )}
                     </div>
@@ -1128,7 +1139,7 @@ export function PatchReviewModal() {
                     No {proposalFilter === 'all' ? '' : `${proposalFilter} `}agent patch proposals found.
                   </p>
                   <p className="mt-1 text-xs text-slate-500">
-                    External AI agents (MCP) can propose timetable edits, platform flips, or renames for your review here before anything touches a save file.
+                    Connected AI assistants can propose timetable edits, platform flips, or renames for your review here before anything touches a save file.
                   </p>
                 </div>
               ) : (
@@ -1408,10 +1419,17 @@ export function PatchReviewModal() {
                 </div>
               ) : !activeExportRecord ? (
                 <div className="rounded border border-dashed border-[#1e2a3d] bg-[#0b1019] p-8 text-center">
-                  <p className="text-sm text-slate-300">No verified local exports recorded yet.</p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Export a verified .sav locally from the Staged Patches tab first.
+                  <p className="text-sm text-slate-200">No exported saves yet.</p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Export your changes from the Staged Edits tab first.
                   </p>
+                  <button
+                    type="button"
+                    onClick={() => setTab('staged')}
+                    className="mt-4 inline-flex items-center gap-1.5 rounded border border-amber-500/50 bg-amber-500/15 px-3.5 py-1.5 font-mono text-xs font-medium text-amber-200 transition hover:bg-amber-500/25"
+                  >
+                    View Staged Edits
+                  </button>
                 </div>
               ) : (
                 <>
@@ -1432,7 +1450,7 @@ export function PatchReviewModal() {
                       >
                         {exportsList.map((exp) => (
                           <option key={exp.id} value={exp.id}>
-                            #{exp.id} {exp.output_save_name} ({exp.verified ? '4-Layer Verified' : 'Failed'}
+                            #{exp.id} {exp.output_save_name} ({exp.verified ? 'Verified' : 'Failed'}
                             {exp.uploaded_as ? `, Uploaded as ${exp.uploaded_as}` : ''})
                           </option>
                         ))}
@@ -1460,7 +1478,7 @@ export function PatchReviewModal() {
                               : 'border-rose-500/40 bg-rose-500/15 text-rose-300'
                           }`}
                         >
-                          {activeExportRecord.verified ? '4-Layer Verified' : 'Unverified'}
+                          {activeExportRecord.verified ? 'Verified' : 'Unverified'}
                         </span>
                         {activeExportRecord.uploaded_as && (
                           <span className="rounded border border-emerald-400/50 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
@@ -1518,7 +1536,7 @@ export function PatchReviewModal() {
                     </div>
                   </div>
 
-                  {/* Direct Upload to Dedicated Server (LoadSaveGame=false) */}
+                  {/* Direct Upload to Dedicated Server */}
                   <div
                     className={`rounded border p-4 ${
                       activeExportRecord.verified
@@ -1529,7 +1547,7 @@ export function PatchReviewModal() {
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 font-mono text-xs font-semibold uppercase text-cyan-300">
                         <CloudUpload className="h-4 w-4" />
-                        <span>Upload to Dedicated Server (LoadSaveGame=false)</span>
+                        <span>Upload to Dedicated Server</span>
                       </div>
                       {serverState && (
                         <span
@@ -1541,22 +1559,21 @@ export function PatchReviewModal() {
                         >
                           {serverState.configured
                             ? serverState.reachable
-                              ? `Server Online (${serverState.server_name ?? 'DS'})`
+                              ? `Server Online (${serverState.server_name ?? 'Server'})`
                               : 'Server Unreachable'
-                            : 'DS API Not Configured'}
+                            : 'Server Not Connected'}
                         </span>
                       )}
                     </div>
 
                     {!activeExportRecord.verified ? (
                       <p className="mt-2 font-mono text-xs text-rose-300">
-                        This export did not pass 4-layer automated verification and cannot be uploaded to the Dedicated Server.
+                        This export did not pass automated verification and cannot be uploaded to the Dedicated Server.
                       </p>
                     ) : (
                       <div className="mt-3 space-y-3">
                         <p className="text-xs text-slate-300">
-                          Uploads this 4-layer verified save to a collision-checked brand-new save name with{' '}
-                          <code className="font-mono text-cyan-300">LoadSaveGame: false</code>. Existing server saves are never overwritten and LoadGame is never invoked automatically; load the save manually from the in-game Server Manager when ready.
+                          Uploads this verified save under a brand-new save name. Existing server saves are never overwritten and the server will not auto-load it; load the save manually from the in-game Server Manager when ready.
                         </p>
                         <div className="flex flex-wrap items-end gap-3">
                           <div className="min-w-[220px] flex-1">
@@ -1583,8 +1600,8 @@ export function PatchReviewModal() {
                             }
                             title={
                               !serverConfigured
-                                ? 'Configure Dedicated Server API in Settings to enable direct uploads'
-                                : 'Upload directly to Dedicated Server with collision check and LoadSaveGame=false'
+                                ? 'Connect your Dedicated Server in Settings to enable direct uploads'
+                                : 'Upload to your Dedicated Server as a new save file (will not auto-load)'
                             }
                             className="inline-flex items-center gap-1.5 rounded border border-cyan-500/60 bg-cyan-500/20 px-4 py-1.5 font-mono text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:cursor-not-allowed disabled:opacity-40"
                           >
@@ -1593,7 +1610,7 @@ export function PatchReviewModal() {
                             ) : (
                               <CloudUpload className="h-3.5 w-3.5" />
                             )}
-                            {uploading ? 'Uploading...' : 'Upload to Server (LoadSaveGame=false)'}
+                            {uploading ? 'Uploading...' : 'Upload to Server'}
                           </button>
                         </div>
 
@@ -1615,12 +1632,12 @@ export function PatchReviewModal() {
                           >
                             <div className="font-mono font-semibold">
                               Upload Status: {uploadResult.status}
-                              {uploadResult.uploaded_as ? ` as "${uploadResult.uploaded_as}"` : ''} (LoadSaveGame=false)
+                              {uploadResult.uploaded_as ? ` as "${uploadResult.uploaded_as}"` : ''}
                             </div>
                             {uploadResult.message && <div className="mt-1">{uploadResult.message}</div>}
                             {uploadResult.status === 'uploaded' && (
                               <div className="mt-1 text-[11px] opacity-85">
-                                {uploadResult.is_edited_save_notice}
+                                Uploaded as a new save file (not auto-loaded). Load it from the in-game Server Manager when ready.
                               </div>
                             )}
                           </div>

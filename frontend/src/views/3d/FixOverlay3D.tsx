@@ -132,6 +132,19 @@ function getScaleStyle(labelScale: LabelScale3D): CSSProperties | undefined {
   };
 }
 
+export function humanizeOverlayText(
+  text: string | null | undefined,
+): string {
+  if (!text) return '';
+  return text
+    .trim()
+    .replace(/\bPipeNet\s*#(\d+)/gi, 'Pipe Network #$1')
+    .replace(/\bPipe Net\s*#(\d+)/gi, 'Pipe Network #$1')
+    .replace(/\bis_smart_splitter\b/gi, 'Smart Splitter')
+    .replace(/\bFuelm3\/min\b/g, 'Fuel m3/min')
+    .replace(/\u2014/g, ' - ');
+}
+
 export function extractFixOverlays(
   layout: FactoryLayout3D | null | undefined,
 ): DiagnosticFixOverlay3D[] {
@@ -197,26 +210,26 @@ export function getPipeRolePalette(role: string | null | undefined): {
       return {
         base: '#ef4444',
         pulse: '#ff2e63',
-        label: 'UPGRADE Mk.1 -> Mk.2',
+        label: 'Upgrade Mk.1 -> Mk.2',
       };
     case 'headlift_climb':
       return {
         base: '#f97316',
         pulse: '#fbbf24',
-        label: 'ADD PUMP / HEADLIFT',
+        label: 'Add Pipeline Pump',
       };
     case 'shared_fuel_theft':
       return {
         base: '#fb923c',
         pulse: '#f59e0b',
-        label: 'SHARED FUEL PIPE',
+        label: 'Shared Fuel Pipe',
       };
     case 'near_cap_trunk':
     default:
       return {
         base: '#f59e0b',
         pulse: '#ef4444',
-        label: 'NEAR-CAPACITY TRUNK',
+        label: 'Near-Capacity Pipe',
       };
   }
 }
@@ -335,64 +348,64 @@ function getBeaconSpec(role: string): BeaconVisualSpec {
         color: '#10b981',
         accent: '#6ee7b7',
         badgeClass: 'border-emerald-400/90 bg-emerald-950/95 text-emerald-100',
-        tagText: 'SPLIT HERE',
-        fallbackLabel: '1. Split Mk.2 pipe here',
+        tagText: 'Split Here',
+        fallbackLabel: 'Split Mk.2 pipe here',
       };
     case 'tail_junction':
       return {
         color: '#22d3ee',
         accent: '#67e8f9',
         badgeClass: 'border-cyan-400/90 bg-cyan-950/95 text-cyan-100',
-        tagText: 'LOOP-BACK',
-        fallbackLabel: '2. Connect loop-back here',
+        tagText: 'Loop-Back',
+        fallbackLabel: 'Connect loop-back here',
       };
     case 'backed_up_extractor':
       return {
         color: '#f59e0b',
         accent: '#fcd34d',
         badgeClass: 'border-amber-400/90 bg-amber-950/95 text-amber-100',
-        tagText: 'BACKED UP',
-        fallbackLabel: 'Backed-Up Extractor',
+        tagText: 'Backed Up',
+        fallbackLabel: 'Backed-up extractor',
       };
     case 'dismantle_gen':
       return {
         color: '#f43f5e',
         accent: '#fb7185',
         badgeClass: 'border-rose-400/95 bg-rose-950/95 text-rose-100',
-        tagText: 'DISMANTLE / UNPIPE',
-        fallbackLabel: 'DISMANTLE / UNPIPE',
+        tagText: 'Dismantle',
+        fallbackLabel: 'Dismantle or unpipe',
       };
     case 'wire_gen':
       return {
         color: '#10b981',
         accent: '#fde047',
         badgeClass: 'border-emerald-400/95 bg-emerald-950/95 text-emerald-100',
-        tagText: 'WIRE TO MAIN GRID',
-        fallbackLabel: 'WIRE TO MAIN GRID (+250 MW)',
+        tagText: 'Wire to Grid',
+        fallbackLabel: 'Wire to Main Grid (+250 MW)',
       };
     case 'mk1_upgrade':
       return {
         color: '#ef4444',
         accent: '#fca5a5',
         badgeClass: 'border-rose-400/95 bg-rose-950/95 text-rose-100',
-        tagText: 'UPGRADE Mk.1 -> Mk.2',
-        fallbackLabel: 'Upgrade Mk.1 Pipe to Mk.2',
+        tagText: 'Upgrade Pipe',
+        fallbackLabel: 'Upgrade Mk.1 pipe to Mk.2',
       };
     case 'headlift_pump':
       return {
         color: '#f97316',
         accent: '#fdba74',
         badgeClass: 'border-orange-400/95 bg-orange-950/95 text-orange-100',
-        tagText: 'ADD PUMP / HEADLIFT',
-        fallbackLabel: 'Add Pipeline Pump',
+        tagText: 'Add Pump',
+        fallbackLabel: 'Add pipeline pump',
       };
     default:
       return {
         color: '#38bdf8',
         accent: '#7dd3fc',
         badgeClass: 'border-sky-400/90 bg-sky-950/95 text-sky-100',
-        tagText: 'FIX TARGET',
-        fallbackLabel: 'Inspect Target',
+        tagText: 'Fix Target',
+        fallbackLabel: 'Inspect target',
       };
   }
 }
@@ -471,12 +484,20 @@ function BeaconMarker3D({
     ? Math.max(3.2, Math.max(building.size_m[0], building.size_m[2]) * 0.58)
     : 2.8;
 
-  const displayLabel = beacon.label?.trim() || spec.fallbackLabel;
+  const displayLabel = humanizeOverlayText(beacon.label) || spec.fallbackLabel;
+  const displaySublabel = humanizeOverlayText(beacon.sublabel);
+  const labelLower = displayLabel.toLowerCase();
   const showRoleTag =
-    (isDismantle && !displayLabel.toUpperCase().includes('DISMANTLE')) ||
-    (isWire && !displayLabel.toUpperCase().includes('WIRE')) ||
-    (beacon.role === 'mk1_upgrade' && !displayLabel.toUpperCase().includes('MK.1')) ||
-    (beacon.role === 'headlift_pump' && !displayLabel.toUpperCase().includes('PUMP'));
+    (isDismantle &&
+      !labelLower.includes('dismantle') &&
+      !labelLower.includes('unpipe')) ||
+    (isWire && !labelLower.includes('wire')) ||
+    (beacon.role === 'mk1_upgrade' &&
+      !labelLower.includes('mk.1') &&
+      !labelLower.includes('upgrade')) ||
+    (beacon.role === 'headlift_pump' &&
+      !labelLower.includes('pump') &&
+      !labelLower.includes('headlift'));
 
   return (
     <group position={basePos}>
@@ -654,7 +675,7 @@ function BeaconMarker3D({
       >
         <div
           style={getScaleStyle(labelScale)}
-          className={`whitespace-nowrap rounded-md border px-2.5 py-1.5 font-mono text-xs shadow-2xl backdrop-blur-md ${spec.badgeClass}`}
+          className={`max-w-[240px] rounded-md border px-2.5 py-1.5 font-mono text-xs shadow-2xl backdrop-blur-md ${spec.badgeClass}`}
         >
           <div className="flex items-center gap-1.5">
             {beacon.step_number !== null && beacon.step_number !== undefined && (
@@ -663,14 +684,16 @@ function BeaconMarker3D({
               </span>
             )}
             {showRoleTag && (
-              <span className="rounded bg-black/35 px-1.5 py-0.5 text-[10px] font-bold tracking-wide">
+              <span className="shrink-0 rounded bg-black/35 px-1.5 py-0.5 text-[10px] font-semibold">
                 {spec.tagText}
               </span>
             )}
-            <span className="font-semibold">{displayLabel}</span>
+            <span className="truncate font-semibold">{displayLabel}</span>
           </div>
-          {beacon.sublabel && (
-            <div className="mt-0.5 text-[11px] opacity-90">{beacon.sublabel}</div>
+          {displaySublabel && (
+            <div className="mt-0.5 truncate text-[11px] opacity-90">
+              {displaySublabel}
+            </div>
           )}
         </div>
       </Html>
@@ -817,7 +840,7 @@ function GuideLine3D({
   const defaultLabel = isPowerWire
     ? 'Connect Power Wire to Main Grid'
     : 'Suggested Mk.2 Loop-Back Pipe';
-  const badgeText = line.label?.trim() || defaultLabel;
+  const badgeText = humanizeOverlayText(line.label) || defaultLabel;
 
   return (
     <group>
@@ -862,7 +885,7 @@ function GuideLine3D({
       >
         <div
           style={getScaleStyle(labelScale)}
-          className={`whitespace-nowrap rounded-full border px-3 py-1 font-mono text-xs font-semibold shadow-2xl backdrop-blur-md ${
+          className={`max-w-[240px] truncate rounded-full border px-3 py-1 font-mono text-xs font-semibold shadow-2xl backdrop-blur-md ${
             isPowerWire
               ? 'border-yellow-300/90 bg-yellow-950/92 text-yellow-100'
               : 'border-cyan-300/90 bg-cyan-950/92 text-cyan-100'
@@ -1021,13 +1044,13 @@ function PipeRoleMidpointCallout({
     >
       <div
         style={getScaleStyle(labelScale)}
-        className={`whitespace-nowrap rounded-md border px-2.5 py-1 font-mono text-xs font-bold shadow-2xl backdrop-blur-md ${
+        className={`whitespace-nowrap rounded-md border px-2.5 py-1 font-mono text-xs font-semibold shadow-2xl backdrop-blur-md ${
           isMk1
             ? 'border-rose-400 bg-rose-950/95 text-rose-100'
             : 'border-orange-400 bg-orange-950/95 text-orange-100'
         }`}
       >
-        {isMk1 ? 'UPGRADE Mk.1 -> Mk.2' : 'ADD PUMP / HEADLIFT'}
+        {isMk1 ? 'Upgrade Mk.1 -> Mk.2' : 'Add Pipeline Pump'}
       </div>
     </Html>
   );

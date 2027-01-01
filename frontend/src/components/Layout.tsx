@@ -27,6 +27,7 @@ import {
   Scale,
   Search,
   Settings,
+  SlidersHorizontal,
   Tag,
   TrainFront,
   Wrench,
@@ -58,7 +59,7 @@ import { getStationBayStrip, getStationConciseLabel, getStationRawName } from '.
 const GROUP_LABELS: Record<ViewGroup, string> = {
   workbench: 'Workbench',
   logistics: 'Logistics',
-  observability: 'Observability',
+  observability: 'Analytics',
   system: 'System',
 };
 
@@ -143,9 +144,11 @@ export function Layout({ children }: { children: ReactNode }) {
   const [rescanning, setRescanning] = useState(false);
   const [apiKeyRequired, setApiKeyRequired] = useState(false);
   const [apiKeyOpen, setApiKeyOpen] = useState(false);
+  const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
   const [apiKeyDraft, setApiKeyDraft] = useState(() => getStoredApiKey());
   const [hasStoredKey, setHasStoredKey] = useState(() => Boolean(getStoredApiKey()));
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const displayMenuRef = useRef<HTMLDivElement | null>(null);
 
   // Global quick-search palette state
   const [searchOpen, setSearchOpen] = useState(false);
@@ -285,11 +288,25 @@ export function Layout({ children }: { children: ReactNode }) {
       } else if (e.key === 'Escape') {
         if (searchOpen) setSearchOpen(false);
         if (mobileNavOpen) setMobileNavOpen(false);
+        if (displayMenuOpen) setDisplayMenuOpen(false);
+        if (apiKeyOpen) setApiKeyOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [searchOpen, mobileNavOpen]);
+  }, [searchOpen, mobileNavOpen, displayMenuOpen, apiKeyOpen]);
+
+  // Close Display popover on outside click
+  useEffect(() => {
+    if (!displayMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (displayMenuRef.current && !displayMenuRef.current.contains(e.target as Node)) {
+        setDisplayMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    return () => window.removeEventListener('mousedown', onMouseDown);
+  }, [displayMenuOpen]);
 
   // Populate quick-search index when opened
   useEffect(() => {
@@ -505,12 +522,27 @@ export function Layout({ children }: { children: ReactNode }) {
 
   const sseLabel =
     sseStatus === 'connected'
-      ? 'SSE Live'
+      ? 'Live'
       : sseStatus === 'reconnecting'
         ? `Reconnecting (#${eventStream.reconnectAttempt})`
         : sseStatus === 'connecting'
           ? 'Connecting'
           : 'Offline';
+
+  const sseTooltip =
+    sseStatus === 'connected'
+      ? eventStream.lastEvent
+        ? `Connected to live save updates (last update: ${eventStream.lastEvent.timestamp})`
+        : 'Connected to live save updates'
+      : sseStatus === 'reconnecting'
+        ? `Reconnecting to live save updates (attempt #${eventStream.reconnectAttempt})`
+        : sseStatus === 'connecting'
+          ? 'Connecting to live save updates...'
+          : 'Disconnected from live save updates';
+
+  const snapshotTooltip = activeSnapshot
+    ? `Save age: ${formatRelativeAge(activeSnapshot.save_timestamp, nowMs)} | Play time: ${formatPlayDuration(activeSnapshot.play_duration_sec)} | Timestamp: ${activeSnapshot.save_timestamp}`
+    : 'Select an ingested save snapshot';
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#080c12] text-slate-100">
@@ -540,21 +572,22 @@ export function Layout({ children }: { children: ReactNode }) {
               SM
             </div>
             <div className="hidden sm:block">
-              <div className="font-mono text-xs font-semibold tracking-wider text-slate-100">
+              <div className="whitespace-nowrap font-mono text-xs font-semibold tracking-wider text-slate-100">
                 SATISFACTORY MAPPER
               </div>
-              <div className="font-mono text-[9px] tracking-widest text-slate-500">
-                BUILD 1.2.6 TELEMETRY
+              <div className="whitespace-nowrap font-mono text-[9px] tracking-wide text-slate-500">
+                Satisfactory 1.2.6
               </div>
             </div>
           </div>
 
           <div className="hidden h-5 w-px bg-[#1e2a3d] sm:block" />
 
-          {/* Snapshot selector + Rescan */}
+          {/* Snapshot selector + Rescan + Live status dot */}
           <div className="flex min-w-0 items-center gap-1.5">
             <select
               aria-label="Active snapshot selector"
+              title={snapshotTooltip}
               value={activeSnapshot?.id ?? ''}
               onChange={(e) => {
                 const id = Number(e.target.value);
@@ -564,7 +597,7 @@ export function Layout({ children }: { children: ReactNode }) {
                   bumpDataVersion();
                 }
               }}
-              className="max-w-[135px] truncate rounded border border-[#243349] bg-[#0e141f] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-400 focus:outline-none sm:max-w-[190px]"
+              className="min-w-[125px] max-w-[155px] truncate rounded border border-[#243349] bg-[#0e141f] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-400 focus:outline-none sm:max-w-[175px] xl:max-w-[215px]"
             >
               {snapshots.length === 0 ? (
                 <option value="">No snapshots ingested</option>
@@ -581,46 +614,52 @@ export function Layout({ children }: { children: ReactNode }) {
               type="button"
               onClick={handleRescan}
               disabled={rescanning}
-              className="rounded border border-[#243349] bg-[#0e141f] p-1.5 text-slate-400 hover:border-slate-500 hover:text-slate-100 disabled:opacity-50"
+              className="shrink-0 rounded border border-[#243349] bg-[#0e141f] p-1.5 text-slate-400 hover:border-slate-500 hover:text-slate-100 disabled:opacity-50"
               title="Rescan save directory for newer autosaves"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${rescanning ? 'animate-spin text-amber-400' : ''}`} />
             </button>
+
+            {/* Sleek live dot when connected; expands to text pill only when connecting/reconnecting/offline */}
+            {sseStatus === 'connected' ? (
+              <span
+                className="flex h-6 w-5 shrink-0 items-center justify-center"
+                title={sseTooltip}
+                aria-label="Connected to live save updates"
+              >
+                <span className={`h-2 w-2 rounded-full ${sseDotClass}`} />
+              </span>
+            ) : (
+              <div
+                className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-[#1e2a3d] bg-[#0e141f] px-2 py-1 font-mono text-[10px] text-slate-300"
+                title={sseTooltip}
+              >
+                <span className={`h-2 w-2 shrink-0 rounded-full ${sseDotClass}`} />
+                <span className="hidden md:inline">{sseLabel}</span>
+              </div>
+            )}
           </div>
 
-          {/* Freshness timestamp + play duration */}
+          {/* Freshness timestamp (single-line, xl+ only; always in snapshot tooltip) */}
           {activeSnapshot && (
             <div
-              className="hidden items-center gap-2 font-mono text-[11px] text-slate-400 lg:flex"
-              title={`Save timestamp: ${activeSnapshot.save_timestamp} | Play time: ${formatPlayDuration(activeSnapshot.play_duration_sec)}`}
+              className="hidden shrink-0 items-center gap-2 whitespace-nowrap font-mono text-[11px] text-slate-400 xl:flex"
+              title={snapshotTooltip}
             >
-              <span className="cad-num text-slate-300">
+              <span className="cad-num whitespace-nowrap text-slate-300">
                 {formatRelativeAge(activeSnapshot.save_timestamp, nowMs)}
               </span>
               {activeSnapshot.is_edited_save && (
-                <span className="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[9px] uppercase text-amber-300">
+                <span className="whitespace-nowrap rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[9px] uppercase text-amber-300">
                   Edited Save
                 </span>
               )}
             </div>
           )}
-
-          {/* Live SSE status dot */}
-          <div
-            className="flex items-center gap-1.5 rounded border border-[#1e2a3d] bg-[#0e141f] px-2 py-1 font-mono text-[10px] text-slate-300"
-            title={
-              eventStream.lastEvent
-                ? `Last event: ${eventStream.lastEvent.event_type} at ${eventStream.lastEvent.timestamp}`
-                : 'Server-Sent Events live stream (/api/events)'
-            }
-          >
-            <span className={`h-2 w-2 rounded-full ${sseDotClass}`} />
-            <span className="hidden md:inline">{sseLabel}</span>
-          </div>
         </div>
 
-        {/* Right: Mobile Alerts, Quick Search, 3-Way Scope Pill, Raw Names, Staged Patches, API Key */}
-        <div className="flex max-w-full items-center gap-1.5 overflow-x-auto pb-0.5 sm:gap-2 md:overflow-visible md:pb-0">
+        {/* Right: Mobile Alerts, Quick Search, 3-Way Scope Pill, Display Popover, Edits, Conditional Access Key */}
+        <div className="flex max-w-full shrink-0 items-center gap-1.5 overflow-x-auto pb-0.5 sm:gap-2 md:overflow-visible md:pb-0">
           <button
             type="button"
             onClick={() => setAlertDrawerOpen(!alertDrawerOpen)}
@@ -647,11 +686,13 @@ export function Layout({ children }: { children: ReactNode }) {
           <button
             type="button"
             onClick={() => setSearchOpen(true)}
-            className="flex shrink-0 items-center gap-2 rounded border border-[#243349] bg-[#0e141f] px-2 py-1 text-xs text-slate-400 transition hover:border-slate-500 hover:text-slate-200 sm:px-2.5"
+            className="flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border border-[#243349] bg-[#0e141f] px-2 py-1 text-xs text-slate-400 transition hover:border-slate-500 hover:text-slate-200 sm:px-2.5"
             aria-label="Open quick search"
+            title="Search factories, items, stations, and trains (Ctrl+K)"
           >
-            <Search className="h-3.5 w-3.5 text-slate-400" />
-            <span className="hidden md:inline">Jump to factory, item, station, train...</span>
+            <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <span className="hidden md:inline xl:hidden">Search...</span>
+            <span className="hidden xl:inline">Jump to factory, item, station, train...</span>
             <kbd className="hidden rounded border border-[#243349] bg-[#080c12] px-1 py-0.5 font-mono text-[10px] text-slate-400 sm:inline">
               Ctrl+K
             </kbd>
@@ -660,7 +701,7 @@ export function Layout({ children }: { children: ReactNode }) {
           <div
             role="group"
             aria-label="Global factory scope filter"
-            className="inline-flex shrink-0 items-center rounded border border-[#243349] bg-[#0e141f] p-0.5 font-mono text-[11px]"
+            className="inline-flex shrink-0 items-center whitespace-nowrap rounded border border-[#243349] bg-[#0e141f] p-0.5 font-mono text-[11px]"
           >
             <button
               type="button"
@@ -679,7 +720,7 @@ export function Layout({ children }: { children: ReactNode }) {
               type="button"
               onClick={() => setViewScope('active')}
               aria-pressed={viewScope === 'active'}
-              title="Active scope: hide legacy factories across Map, Alerts, Balance, and Macro views"
+              title="Active scope: hide legacy factories across Map, Alerts, Balance, and Supply Network views"
               className={`rounded px-2 py-0.5 transition ${
                 viewScope === 'active'
                   ? 'border border-amber-500/45 bg-amber-500/20 font-semibold text-amber-200'
@@ -692,40 +733,83 @@ export function Layout({ children }: { children: ReactNode }) {
               type="button"
               onClick={() => setViewScope('plan_only')}
               aria-pressed={viewScope === 'plan_only'}
-              title="Plan Only scope: filter Map, Trains, Alerts, Balance, and Macro views to factories in the active plan"
+              title="Plan Only scope: filter views to factories in the active plan"
               className={`inline-flex items-center gap-1 rounded px-2 py-0.5 transition ${
                 viewScope === 'plan_only'
                   ? 'border border-cyan-500/50 bg-cyan-500/20 font-semibold text-cyan-200 shadow-[0_0_8px_rgba(6,182,212,0.18)]'
                   : 'border border-transparent text-slate-400 hover:text-cyan-200'
               }`}
             >
-              <span>Plan Only</span>
+              <span className="xl:hidden">Plan</span>
+              <span className="hidden xl:inline">Plan Only</span>
               {inPlanFactoryCount > 0 && (
                 <span className="cad-num text-[10px] opacity-90">({inPlanFactoryCount})</span>
               )}
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={toggleShowRawStationNames}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition sm:px-2.5 ${
-              showRawStationNames
-                ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
-                : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
-            }`}
-            title="Toggle between structured factory/bay station pills and raw in-game station names"
-          >
-            <Tag className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">Raw Names</span>
-            <span className="text-[10px] font-semibold">{showRawStationNames ? 'ON' : 'OFF'}</span>
-          </button>
+          {/* Compact Display preferences popover (hosts Raw Names toggle without cluttering top bar) */}
+          <div ref={displayMenuRef} className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setDisplayMenuOpen((o) => !o)}
+              aria-expanded={displayMenuOpen}
+              aria-label="Display preferences"
+              className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-2 py-1 font-mono text-[11px] transition ${
+                showRawStationNames || displayMenuOpen
+                  ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                  : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:border-slate-500 hover:text-slate-200'
+              }`}
+              title="Display preferences (station label format)"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden xl:inline">Display</span>
+              {showRawStationNames && (
+                <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+              )}
+            </button>
 
-          {/* Staged Patches & Agent Proposals Pill */}
+            {displayMenuOpen && (
+              <div className="cad-panel absolute right-0 top-9 z-40 w-64 space-y-2 rounded-lg p-3 shadow-2xl">
+                <div className="flex items-center justify-between border-b border-[#1e2a3d] pb-1.5">
+                  <span className="font-mono text-[10px] font-semibold uppercase tracking-wider text-slate-300">
+                    Display Options
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setDisplayMenuOpen(false)}
+                    className="text-slate-400 hover:text-slate-200"
+                    aria-label="Close display options"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <label className="flex cursor-pointer items-start justify-between gap-2.5 rounded border border-[#1e2a3d] bg-[#0e141f] px-2.5 py-2 transition hover:border-slate-600">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                      <Tag className="h-3 w-3 text-sky-400" />
+                      <span>Raw Station Names</span>
+                    </div>
+                    <div className="mt-0.5 text-[10px] leading-snug text-slate-400">
+                      Show raw in-game station names instead of structured factory/bay labels.
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={showRawStationNames}
+                    onChange={toggleShowRawStationNames}
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-400"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+
+          {/* Staged Edits & Agent Proposals Pill */}
           <button
             type="button"
             onClick={() => setPatchReviewOpen(true)}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded border px-2 py-1 font-mono text-[11px] transition sm:px-2.5 ${
+            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded border px-2 py-1 font-mono text-[11px] transition sm:px-2.5 ${
               stagedOperations.length > 0 && pendingProposalCount > 0
                 ? 'border-amber-400/60 bg-gradient-to-r from-amber-500/20 to-sky-500/20 text-amber-100 shadow-[0_0_12px_rgba(245,158,11,0.2)]'
                 : pendingProposalCount > 0
@@ -736,15 +820,15 @@ export function Layout({ children }: { children: ReactNode }) {
             }`}
             title={
               pendingProposalCount > 0
-                ? `Review ${stagedOperations.length} staged patch ops and ${pendingProposalCount} pending agent proposals`
-                : 'Review staged surgical .sav patch operations'
+                ? `Review ${stagedOperations.length} staged edits and ${pendingProposalCount} pending proposals`
+                : 'Review and export staged save edits'
             }
           >
-            <Wrench className="h-3.5 w-3.5" />
+            <Wrench className="h-3.5 w-3.5 shrink-0" />
             {pendingProposalCount > 0 ? (
               <>
-                <span className="hidden items-center gap-1.5 lg:inline-flex">
-                  <span>Patches</span>
+                <span className="hidden items-center gap-1.5 xl:inline-flex">
+                  <span>Edits</span>
                   <span className="text-slate-500">·</span>
                   <span className="cad-num text-amber-200">
                     {stagedOperations.length} staged
@@ -754,7 +838,8 @@ export function Layout({ children }: { children: ReactNode }) {
                     {pendingProposalCount} proposed
                   </span>
                 </span>
-                <span className="inline-flex items-center gap-1 lg:hidden">
+                <span className="inline-flex items-center gap-1 xl:hidden">
+                  <span>Edits</span>
                   {stagedOperations.length > 0 && (
                     <span className="cad-num rounded bg-amber-400 px-1.5 py-0.2 text-[10px] font-semibold text-slate-950">
                       {stagedOperations.length}
@@ -767,7 +852,7 @@ export function Layout({ children }: { children: ReactNode }) {
               </>
             ) : (
               <>
-                <span className="hidden lg:inline">Staged Patches</span>
+                <span className="hidden sm:inline">Edits</span>
                 <span
                   className={`cad-num rounded px-1.5 py-0.2 text-[10px] font-semibold ${
                     stagedOperations.length > 0
@@ -781,76 +866,73 @@ export function Layout({ children }: { children: ReactNode }) {
             )}
           </button>
 
-          {/* Optional API Key quick popover */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setApiKeyOpen((o) => !o)}
-              className={`rounded border p-1.5 transition ${
-                apiKeyRequired && !hasStoredKey
-                  ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
-                  : hasStoredKey
-                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                    : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
-              }`}
-              title={
-                hasStoredKey
-                  ? 'API Key configured in localStorage (X-API-Key)'
-                  : apiKeyRequired
-                    ? 'Server requires MAPPER_API_KEY for write actions'
-                    : 'Configure optional X-API-Key for LAN authentication'
-              }
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-            </button>
-
-            {apiKeyOpen && (
-              <form
-                onSubmit={handleSaveApiKey}
-                className="cad-panel absolute right-0 top-9 z-40 w-72 space-y-2.5 rounded-lg p-3 shadow-2xl"
+          {/* Show Access Key button in top bar only when server requires a key that is missing */}
+          {((apiKeyRequired && !hasStoredKey) || apiKeyOpen) && (
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() => setApiKeyOpen((o) => !o)}
+                className={`rounded border p-1.5 transition ${
+                  apiKeyRequired && !hasStoredKey
+                    ? 'border-rose-500/50 bg-rose-500/15 text-rose-300'
+                    : hasStoredKey
+                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                      : 'border-[#243349] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+                }`}
+                title="Access key required for editing actions"
+                aria-label="Configure server access key"
               >
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-[11px] font-semibold uppercase text-slate-200">
-                    X-API-Key Header
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setApiKeyOpen(false)}
-                    className="text-slate-400 hover:text-slate-200"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-                <input
-                  type="password"
-                  value={apiKeyDraft}
-                  onChange={(e) => setApiKeyDraft(e.target.value)}
-                  placeholder="Enter MAPPER_API_KEY (stored locally)"
-                  className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
-                />
-                <div className="flex justify-end gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setApiKeyDraft('');
-                      setStoredApiKey('');
-                      setHasStoredKey(false);
-                      setApiKeyOpen(false);
-                    }}
-                    className="rounded border border-[#243349] px-2 py-1 font-mono text-[11px] text-slate-400 hover:text-slate-200"
-                  >
-                    Clear
-                  </button>
-                  <button
-                    type="submit"
-                    className="rounded border border-amber-500/45 bg-amber-500/20 px-2.5 py-1 font-mono text-[11px] text-amber-200 hover:bg-amber-500/30"
-                  >
-                    Save Key
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
+                <KeyRound className="h-3.5 w-3.5" />
+              </button>
+
+              {apiKeyOpen && (
+                <form
+                  onSubmit={handleSaveApiKey}
+                  className="cad-panel absolute right-0 top-9 z-40 w-72 space-y-2.5 rounded-lg p-3 shadow-2xl"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-[11px] font-semibold uppercase text-slate-200">
+                      Server Access Key
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setApiKeyOpen(false)}
+                      className="text-slate-400 hover:text-slate-200"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <input
+                    type="password"
+                    value={apiKeyDraft}
+                    onChange={(e) => setApiKeyDraft(e.target.value)}
+                    placeholder="Enter server access key (saved locally)"
+                    className="w-full rounded border border-[#243349] bg-[#080c12] px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-amber-400 focus:outline-none"
+                  />
+                  <div className="flex justify-end gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApiKeyDraft('');
+                        setStoredApiKey('');
+                        setHasStoredKey(false);
+                        setApiKeyOpen(false);
+                      }}
+                      className="rounded border border-[#243349] px-2 py-1 font-mono text-[11px] text-slate-400 hover:text-slate-200"
+                    >
+                      Clear
+                    </button>
+                    <button
+                      type="submit"
+                      className="rounded border border-amber-500/45 bg-amber-500/20 px-2.5 py-1 font-mono text-[11px] text-amber-200 hover:bg-amber-500/30"
+                    >
+                      Save Key
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          )}
         </div>
       </header>
 
@@ -974,8 +1056,8 @@ export function Layout({ children }: { children: ReactNode }) {
                     <div className="font-mono text-xs font-semibold tracking-wider text-slate-100">
                       SATISFACTORY MAPPER
                     </div>
-                    <div className="font-mono text-[9px] tracking-widest text-slate-500">
-                      {sseLabel}
+                    <div className="font-mono text-[9px] tracking-wide text-slate-500">
+                      {sseStatus === 'connected' ? 'Satisfactory 1.2.6' : sseLabel}
                     </div>
                   </div>
                 </div>

@@ -7,7 +7,7 @@ const MacroLogisticsView = lazy(() =>
 
 registerView({
   id: 'macro',
-  label: 'Macro Graph',
+  label: 'Supply Network',
   group: 'logistics',
   order: 20,
   icon: 'macro',

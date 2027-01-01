@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Compass,
   Crosshair,
-  EyeOff,
   Layers,
   MapPin,
   Maximize2,
@@ -12,7 +11,6 @@ import {
   RefreshCw,
   Tag,
   TrainFront,
-  Upload,
   X,
 } from 'lucide-react';
 import {
@@ -566,7 +564,6 @@ const LAYER_ITEMS: Array<{ key: keyof MapLayerVisibility; label: string; accent:
 ];
 
 export function MapCanvas() {
-  const viewScope = useAppStore((s) => s.viewScope);
   const setViewScope = useAppStore((s) => s.setViewScope);
   const hideLegacy = useAppStore((s) => s.hideLegacy);
   const planOnly = useAppStore((s) => s.planOnly);
@@ -638,9 +635,7 @@ export function MapCanvas() {
   const [cachedIconClasses, setCachedIconClasses] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [layerPanelOpen, setLayerPanelOpen] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 1100 : true,
-  );
+  const [layerPanelOpen, setLayerPanelOpen] = useState<boolean>(false);
   const [hovered, setHovered] = useState<{
     entity: HoveredEntity;
     clientX: number;
@@ -738,6 +733,24 @@ export function MapCanvas() {
       return prev;
     });
   }, [selectedFactoryId, layers.factoryFlowLines]);
+
+  // Auto-collapse Map Layers whenever FactoryDrawer opens so the map stays unobstructed
+  useEffect(() => {
+    if (selectedFactoryId) {
+      setLayerPanelOpen(false);
+    }
+  }, [selectedFactoryId]);
+
+  // Auto-collapse Map Layers on narrower viewports (< 1280px)
+  useEffect(() => {
+    const onResize = () => {
+      if (window.innerWidth < 1280) {
+        setLayerPanelOpen(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   // Fetch cached item icon manifest on mount and dataVersion changes (never request uncached classes)
   useEffect(() => {
@@ -1881,8 +1894,11 @@ export function MapCanvas() {
           const factoryHasSelectedTrain = selectedTrainFactoryIds.has(fac.factory_id);
           const showFactoryStationPill =
             stnCount > 0 && (layers.stations || isSelected || factoryHasSelectedTrain);
-          const showLabelPill =
-            factoryLabelMode === 'icons_names' || cam.zoom >= 0.36 || isSelected || isHovered;
+          const showLabelPill = flowSpotlightActive
+            ? isSelected ||
+              isHovered ||
+              (isFlowPeer && (factoryLabelMode === 'icons_names' || cam.zoom >= 0.36))
+            : factoryLabelMode === 'icons_names' || cam.zoom >= 0.36 || isSelected || isHovered;
 
           if (showLabelPill) {
             const firstOut = fac.primary_outputs?.[0];
@@ -1953,7 +1969,7 @@ export function MapCanvas() {
             ctx.textAlign = 'right';
             ctx.textBaseline = 'middle';
             ctx.fillText(metricText, bx + boxW - 6, by + boxH / 2);
-          } else if (showFactoryStationPill) {
+          } else if (showFactoryStationPill && !flowSpotlightActive) {
             // Compact station count micro-pill only when stations layer is active (or selected)
             const stnText = `${stnCount} stn`;
             ctx.font = '600 8.5px JetBrains Mono, monospace';
@@ -2206,52 +2222,62 @@ export function MapCanvas() {
 
         ctx.restore();
 
-        // Expanded concise canvas pill above station
-        const rawLabel = formatCanvasStationLabel(st, showRawStationNames);
-        const clippedLabel =
-          rawLabel.length > 30 && !isSelected && !isHovered
-            ? `${rawLabel.slice(0, 28)}..`
-            : rawLabel;
+        // Skip redundant station label pill (e.g. "OUT: ...") directly over the selected factory token
+        // because the FactoryDrawer Rail Terminal already lists its attached stations.
+        const suppressParentStationPill =
+          Boolean(selectedFactoryId) &&
+          st.parent_factory_id === selectedFactoryId &&
+          !isSelected &&
+          !isHovered;
 
-        ctx.save();
-        ctx.font = '600 9.5px JetBrains Mono, monospace';
-        const textW = ctx.measureText(clippedLabel).width;
-        const warnW = hasMismatch ? 12 : 0;
-        const pillW = Math.min(textW + warnW + 14, 240);
-        const pillH = 17;
-        const px = sx - pillW / 2;
-        const py = sy - 27;
+        if (!suppressParentStationPill) {
+          // Expanded concise canvas pill above station
+          const rawLabel = formatCanvasStationLabel(st, showRawStationNames);
+          const clippedLabel =
+            rawLabel.length > 30 && !isSelected && !isHovered
+              ? `${rawLabel.slice(0, 28)}..`
+              : rawLabel;
 
-        ctx.fillStyle = 'rgba(11, 17, 27, 0.92)';
-        ctx.strokeStyle = hasMismatch
-          ? '#f59e0b'
-          : isSelected
-            ? '#f8fafc'
-            : dirStyle.borderRgba;
-        ctx.lineWidth = hasMismatch || isSelected ? 1.4 : 1;
-        ctx.beginPath();
-        ctx.roundRect(px, py, pillW, pillH, 4);
-        ctx.fill();
-        ctx.stroke();
+          ctx.save();
+          ctx.font = '600 9.5px JetBrains Mono, monospace';
+          const textW = ctx.measureText(clippedLabel).width;
+          const warnW = hasMismatch ? 12 : 0;
+          const pillW = Math.min(textW + warnW + 14, 240);
+          const pillH = 17;
+          const px = sx - pillW / 2;
+          const py = sy - 27;
 
-        // Left accent bar in direction color
-        ctx.fillStyle = dirStyle.hex;
-        ctx.beginPath();
-        ctx.roundRect(px + 1, py + 2, 2.5, pillH - 4, 1.5);
-        ctx.fill();
+          ctx.fillStyle = 'rgba(11, 17, 27, 0.92)';
+          ctx.strokeStyle = hasMismatch
+            ? '#f59e0b'
+            : isSelected
+              ? '#f8fafc'
+              : dirStyle.borderRgba;
+          ctx.lineWidth = hasMismatch || isSelected ? 1.4 : 1;
+          ctx.beginPath();
+          ctx.roundRect(px, py, pillW, pillH, 4);
+          ctx.fill();
+          ctx.stroke();
 
-        ctx.fillStyle = isSelected ? '#ffffff' : '#e2e8f0';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(clippedLabel, px + 7, py + pillH / 2);
+          // Left accent bar in direction color
+          ctx.fillStyle = dirStyle.hex;
+          ctx.beginPath();
+          ctx.roundRect(px + 1, py + 2, 2.5, pillH - 4, 1.5);
+          ctx.fill();
 
-        if (hasMismatch) {
-          ctx.fillStyle = '#fbbf24';
-          ctx.font = '700 10px JetBrains Mono, monospace';
-          ctx.textAlign = 'right';
-          ctx.fillText('!', px + pillW - 5, py + pillH / 2);
+          ctx.fillStyle = isSelected ? '#ffffff' : '#e2e8f0';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(clippedLabel, px + 7, py + pillH / 2);
+
+          if (hasMismatch) {
+            ctx.fillStyle = '#fbbf24';
+            ctx.font = '700 10px JetBrains Mono, monospace';
+            ctx.textAlign = 'right';
+            ctx.fillText('!', px + pillW - 5, py + pillH / 2);
+          }
+          ctx.restore();
         }
-        ctx.restore();
       }
 
       // 10. Active trains layer
@@ -2321,15 +2347,10 @@ export function MapCanvas() {
       if (selectedFactoryId && layers.factoryFlowLines && activeFlowArcs.length > 0) {
         const hoveredArcId =
           hovered?.entity.kind === 'flow_arc' ? hovered.entity.data.id : null;
-        const orderedArcs = [...activeFlowArcs].sort((a, b) => {
-          if (a.id === hoveredArcId) return 1;
-          if (b.id === hoveredArcId) return -1;
-          return 0;
-        });
 
         // Draw subtle ghost endpoint nodes for peers hidden by Hide Legacy or Plan Only
         const drawnGhostPeers = new Set<string>();
-        for (const arc of orderedArcs) {
+        for (const arc of activeFlowArcs) {
           if (arc.peerVisibleOnMap || drawnGhostPeers.has(arc.peerFactoryId)) continue;
           drawnGhostPeers.add(arc.peerFactoryId);
           const peerWorld = arc.direction === 'incoming' ? arc.startWorld : arc.endWorld;
@@ -2356,9 +2377,71 @@ export function MapCanvas() {
           ctx.restore();
         }
 
-        const nextHits: RenderedFlowArcHit[] = [];
+        // Keep-out rectangles so supply-line midpoint pills never cover the selected factory
+        // token/label or stack directly on top of one another.
+        interface PillRect {
+          x: number;
+          y: number;
+          w: number;
+          h: number;
+        }
+        const occupiedRects: PillRect[] = [];
+        const selectedFac = renderOrderedFactories.find(
+          (f) => f.factory_id === selectedFactoryId,
+        );
+        const selCx = selectedFac ? wxToSx(selectedFac.centroid_m.x) : width / 2;
+        const selCy = selectedFac ? wyToSy(selectedFac.centroid_m.y) : height / 2;
+        if (selectedFac) {
+          occupiedRects.push({
+            x: selCx - 76,
+            y: selCy - 26,
+            w: 152,
+            h: 74,
+          });
+        }
+        for (const fac of renderOrderedFactories) {
+          if (fac.factory_id === selectedFactoryId) continue;
+          if (!flowPeerDirections.has(fac.factory_id)) continue;
+          const fx = wxToSx(fac.centroid_m.x);
+          const fy = wyToSy(fac.centroid_m.y);
+          occupiedRects.push({ x: fx - 24, y: fy - 24, w: 48, h: 48 });
+        }
 
-        for (const arc of orderedArcs) {
+        const rectsOverlap = (a: PillRect, b: PillRect, pad = 4): boolean =>
+          a.x - pad < b.x + b.w &&
+          a.x + a.w + pad > b.x &&
+          a.y - pad < b.y + b.h &&
+          a.y + a.h + pad > b.y;
+
+        const hasCollision = (candidate: PillRect): boolean =>
+          occupiedRects.some((r) => rectsOverlap(candidate, r, 4));
+
+        // Compute stable curve + de-collided pill geometry independent of hover state
+        // so hovering an arc never causes other route pills to jump.
+        interface PlannedFlowArcDraw {
+          arc: FactoryFlowArc;
+          sx1: number;
+          sy1: number;
+          cpx: number;
+          cpy: number;
+          sx2: number;
+          sy2: number;
+          anchorX: number;
+          anchorY: number;
+          pillX: number;
+          pillY: number;
+          pillW: number;
+          pillH: number;
+          tagW: number;
+          rateW: number;
+          pillContent: ReturnType<typeof formatFlowArcPillContent>;
+          isHovered: boolean;
+        }
+
+        const plannedArcs: PlannedFlowArcDraw[] = [];
+        const rightBound = width >= 860 ? Math.max(240, width - 442) : width - 8;
+
+        for (const arc of activeFlowArcs) {
           const rawX1 = wxToSx(arc.startWorld.x);
           const rawY1 = wyToSy(arc.startWorld.y);
           const rawX2 = wxToSx(arc.endWorld.x);
@@ -2398,6 +2481,122 @@ export function MapCanvas() {
           const { sx1, sy1, cpx, cpy, sx2, sy2 } = trimmed;
 
           const isHovered = arc.id === hoveredArcId;
+          const pillContent = formatFlowArcPillContent(arc, isHovered);
+
+          ctx.font = '700 8.5px JetBrains Mono, monospace';
+          const tagW = ctx.measureText(pillContent.modeTag).width + 8;
+
+          ctx.font = '600 9.5px Inter, system-ui, sans-serif';
+          const labelW = ctx.measureText(pillContent.primaryText).width;
+
+          ctx.font = '600 9px JetBrains Mono, monospace';
+          const rateW = pillContent.rateText
+            ? ctx.measureText(pillContent.rateText).width + 7
+            : 0;
+
+          const pillH = 20;
+          const pillW = Math.min(tagW + labelW + rateW + 16, 290);
+
+          // Push pills outward along the curve away from the selected factory token first
+          const tCandidates =
+            arc.direction === 'incoming'
+              ? [0.42, 0.34, 0.5, 0.26, 0.58]
+              : [0.58, 0.66, 0.5, 0.74, 0.42];
+
+          const clampX = (x: number) =>
+            Math.max(8, Math.min(Math.max(8, rightBound - pillW), x));
+          const clampY = (y: number) =>
+            Math.max(8, Math.min(Math.max(8, height - pillH - 8), y));
+
+          let chosenAnchor = evalQuadBezier(tCandidates[0], sx1, sy1, cpx, cpy, sx2, sy2);
+          let chosenX = clampX(chosenAnchor.x - pillW / 2);
+          let chosenY = clampY(chosenAnchor.y - pillH / 2);
+          let placed = false;
+
+          for (const tCand of tCandidates) {
+            const pt = evalQuadBezier(tCand, sx1, sy1, cpx, cpy, sx2, sy2);
+            const cxCand = clampX(pt.x - pillW / 2);
+            const cyCand = clampY(pt.y - pillH / 2);
+            if (!hasCollision({ x: cxCand, y: cyCand, w: pillW, h: pillH })) {
+              chosenAnchor = pt;
+              chosenX = cxCand;
+              chosenY = cyCand;
+              placed = true;
+              break;
+            }
+          }
+
+          if (!placed) {
+            const prefY = chosenAnchor.y <= selCy ? -1 : 1;
+            const prefX = chosenAnchor.x <= selCx ? -1 : 1;
+            const dySteps = [
+              26 * prefY,
+              -26 * prefY,
+              52 * prefY,
+              -52 * prefY,
+              78 * prefY,
+              -78 * prefY,
+              104 * prefY,
+              -104 * prefY,
+            ];
+            for (const dy of dySteps) {
+              const cxCand = clampX(chosenAnchor.x - pillW / 2);
+              const cyCand = clampY(chosenAnchor.y - pillH / 2 + dy);
+              if (!hasCollision({ x: cxCand, y: cyCand, w: pillW, h: pillH })) {
+                chosenX = cxCand;
+                chosenY = cyCand;
+                placed = true;
+                break;
+              }
+            }
+            if (!placed) {
+              for (const dy of [0, 26 * prefY, -26 * prefY, 52 * prefY, -52 * prefY]) {
+                const cxCand = clampX(
+                  chosenAnchor.x - pillW / 2 + prefX * (pillW * 0.58 + 12),
+                );
+                const cyCand = clampY(chosenAnchor.y - pillH / 2 + dy);
+                if (!hasCollision({ x: cxCand, y: cyCand, w: pillW, h: pillH })) {
+                  chosenX = cxCand;
+                  chosenY = cyCand;
+                  placed = true;
+                  break;
+                }
+              }
+            }
+          }
+
+          occupiedRects.push({ x: chosenX, y: chosenY, w: pillW, h: pillH });
+
+          plannedArcs.push({
+            arc,
+            sx1,
+            sy1,
+            cpx,
+            cpy,
+            sx2,
+            sy2,
+            anchorX: chosenAnchor.x,
+            anchorY: chosenAnchor.y,
+            pillX: chosenX,
+            pillY: chosenY,
+            pillW,
+            pillH,
+            tagW,
+            rateW,
+            pillContent,
+            isHovered,
+          });
+        }
+
+        const drawOrdered = [...plannedArcs].sort((a, b) => {
+          if (a.isHovered) return 1;
+          if (b.isHovered) return -1;
+          return 0;
+        });
+
+        // Pass 1: Draw all supply curves and directional arrowheads
+        for (const item of drawOrdered) {
+          const { arc, sx1, sy1, cpx, cpy, sx2, sy2, isHovered } = item;
           const isIncoming = arc.direction === 'incoming';
           const baseColor = isIncoming ? '#38bdf8' : '#10b981';
           const glowRgba = (alpha: number) =>
@@ -2416,19 +2615,16 @@ export function MapCanvas() {
           };
 
           if (arc.transportMode === 'train') {
-            // Soft outer glow halo
             traceCurve();
             ctx.strokeStyle = glowRgba(isHovered ? 0.38 : 0.22);
             ctx.lineWidth = isHovered ? 9.5 : 6.2;
             ctx.stroke();
 
-            // Solid base curve
             traceCurve();
             ctx.strokeStyle = baseColor;
             ctx.lineWidth = isHovered ? 3.4 : 2.6;
             ctx.stroke();
 
-            // Animated marching pulse highlight
             traceCurve();
             ctx.strokeStyle = isHovered
               ? 'rgba(248, 250, 252, 0.92)'
@@ -2458,7 +2654,6 @@ export function MapCanvas() {
             ctx.stroke();
             ctx.setLineDash([]);
           } else if (arc.transportMode === 'pipe') {
-            // Teal-tinted pipe aura
             traceCurve();
             ctx.strokeStyle = isHovered
               ? 'rgba(45, 212, 191, 0.42)'
@@ -2466,7 +2661,6 @@ export function MapCanvas() {
             ctx.lineWidth = isHovered ? 7.5 : 5.0;
             ctx.stroke();
 
-            // Dotted/dashed directional pipe line
             traceCurve();
             ctx.strokeStyle = baseColor;
             ctx.lineWidth = isHovered ? 3.2 : 2.4;
@@ -2474,7 +2668,6 @@ export function MapCanvas() {
             ctx.lineDashOffset = -((now / 34) % 8);
             ctx.stroke();
 
-            // Subtle animated teal flow pulse
             traceCurve();
             ctx.strokeStyle = '#2dd4bf';
             ctx.lineWidth = 1.4;
@@ -2483,7 +2676,6 @@ export function MapCanvas() {
             ctx.stroke();
             ctx.setLineDash([]);
           } else {
-            // Drone: thin violet-tinted dashed curve
             traceCurve();
             ctx.strokeStyle = isHovered
               ? 'rgba(167, 139, 250, 0.4)'
@@ -2521,26 +2713,53 @@ export function MapCanvas() {
           ctx.lineWidth = 1.1;
           ctx.stroke();
           ctx.restore();
+          ctx.restore();
+        }
 
-          // Midpoint interactive badge pill at t = 0.5
-          const mid = evalQuadBezier(0.5, sx1, sy1, cpx, cpy, sx2, sy2);
-          const pillContent = formatFlowArcPillContent(arc, isHovered);
+        // Pass 2: Draw de-collided interactive midpoint pills above curves
+        const nextHits: RenderedFlowArcHit[] = [];
+        for (const item of drawOrdered) {
+          const {
+            arc,
+            sx1,
+            sy1,
+            cpx,
+            cpy,
+            sx2,
+            sy2,
+            anchorX,
+            anchorY,
+            pillX,
+            pillY,
+            pillW,
+            pillH,
+            tagW,
+            rateW,
+            pillContent,
+            isHovered,
+          } = item;
+          const isIncoming = arc.direction === 'incoming';
+          const baseColor = isIncoming ? '#38bdf8' : '#10b981';
+          const glowRgba = (alpha: number) =>
+            isIncoming
+              ? `rgba(56, 189, 248, ${alpha})`
+              : `rgba(16, 185, 129, ${alpha})`;
 
-          ctx.font = '700 8.5px JetBrains Mono, monospace';
-          const tagW = ctx.measureText(pillContent.modeTag).width + 8;
+          ctx.save();
 
-          ctx.font = '600 9.5px Inter, system-ui, sans-serif';
-          const labelW = ctx.measureText(pillContent.primaryText).width;
-
-          ctx.font = '600 9px JetBrains Mono, monospace';
-          const rateW = pillContent.rateText
-            ? ctx.measureText(pillContent.rateText).width + 7
-            : 0;
-
-          const pillH = 20;
-          const pillW = Math.min(tagW + labelW + rateW + 16, 290);
-          const pillX = mid.x - pillW / 2;
-          const pillY = mid.y - pillH / 2;
+          // Subtle leader tether when pill was staggered away from its curve anchor
+          const pillCenterX = pillX + pillW / 2;
+          const pillCenterY = pillY + pillH / 2;
+          if (Math.hypot(pillCenterX - anchorX, pillCenterY - anchorY) > 16) {
+            ctx.beginPath();
+            ctx.moveTo(anchorX, anchorY);
+            ctx.lineTo(pillCenterX, pillCenterY);
+            ctx.strokeStyle = glowRgba(isHovered ? 0.75 : 0.42);
+            ctx.lineWidth = 1;
+            ctx.setLineDash([2, 2]);
+            ctx.stroke();
+            ctx.setLineDash([]);
+          }
 
           if (isHovered) {
             ctx.shadowColor = baseColor;
@@ -2964,7 +3183,6 @@ export function MapCanvas() {
               {LAYER_ITEMS.map((item) => {
                 const enabled = layers[item.key];
                 const isTerrain = item.key === 'terrain';
-                const hasTerrainImage = Boolean(worldMap?.terrain_calibration?.image_url);
                 return (
                   <div key={item.key} className="space-y-1">
                     <label className="flex cursor-pointer items-center justify-between rounded px-1.5 py-1 text-xs hover:bg-slate-800/60">
@@ -2980,7 +3198,7 @@ export function MapCanvas() {
                       />
                     </label>
                     {isTerrain && enabled && (
-                      <div className="space-y-1.5 px-1.5 pb-1">
+                      <div className="space-y-1 px-1.5 pb-1">
                         <div className="flex items-center justify-between font-mono text-[10px] text-slate-400">
                           <span>Opacity</span>
                           <span className="cad-num">{Math.round(terrainOpacity * 100)}%</span>
@@ -2994,24 +3212,6 @@ export function MapCanvas() {
                           onChange={(e) => setTerrainOpacity(Number(e.target.value))}
                           className="w-full accent-amber-400"
                         />
-                        <div className="flex items-center justify-between gap-2 pt-0.5">
-                          <span
-                            className={`truncate font-mono text-[10px] ${
-                              hasTerrainImage ? 'text-sky-300' : 'text-emerald-300/90'
-                            }`}
-                          >
-                            {hasTerrainImage ? 'Custom PNG' : 'Built-in Biome Map'}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => setActiveView('settings')}
-                            className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0d1522] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300"
-                            title="Upload or calibrate a custom terrain PNG in Settings"
-                          >
-                            <Upload className="h-2.5 w-2.5" />
-                            Upload PNG
-                          </button>
-                        </div>
                       </div>
                     )}
                   </div>
@@ -3048,48 +3248,6 @@ export function MapCanvas() {
                   </button>
                 </div>
               </div>
-
-              <div className="space-y-1.5 border-t border-[#1e2a3d] pt-2">
-                <div className="flex items-center gap-1.5 px-1.5 font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                  <EyeOff className="h-3 w-3 text-slate-400" />
-                  <span>Factory Scope</span>
-                </div>
-                <div className="grid grid-cols-3 gap-1 rounded border border-[#243349] bg-[#0a1019] p-0.5 font-mono text-[10px]">
-                  <button
-                    type="button"
-                    onClick={() => setViewScope('all')}
-                    className={`rounded py-1 transition ${
-                      viewScope === 'all'
-                        ? 'bg-slate-700/70 font-semibold text-slate-100'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    All
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewScope('active')}
-                    className={`rounded py-1 transition ${
-                      viewScope === 'active'
-                        ? 'bg-amber-500/20 font-semibold text-amber-200'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    Active
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setViewScope('plan_only')}
-                    className={`rounded py-1 transition ${
-                      viewScope === 'plan_only'
-                        ? 'bg-cyan-500/20 font-semibold text-cyan-200'
-                        : 'text-slate-400 hover:text-cyan-200'
-                    }`}
-                  >
-                    Plan
-                  </button>
-                </div>
-              </div>
             </div>
           )}
         </div>
@@ -3121,7 +3279,10 @@ export function MapCanvas() {
             : 'max-w-[calc(100%-24px)]'
         }`}
       >
-        {layers.factories && (
+        {layers.factories &&
+          EFFICIENCY_BANDS.some(
+            (band) => (effBandCounts[band.key] ?? 0) > 0 || selectedEffBand === band.key,
+          ) && (
           <div
             className="cad-panel flex flex-wrap items-center gap-1 rounded-md px-2 py-1 shadow-lg"
             role="group"
@@ -3130,7 +3291,9 @@ export function MapCanvas() {
             <span className="mr-0.5 font-mono text-[9px] font-semibold uppercase tracking-wider text-slate-400">
               Eff
             </span>
-            {EFFICIENCY_BANDS.map((band) => {
+            {EFFICIENCY_BANDS.filter(
+              (band) => (effBandCounts[band.key] ?? 0) > 0 || selectedEffBand === band.key,
+            ).map((band) => {
               const count = effBandCounts[band.key] ?? 0;
               const isActive = selectedEffBand === band.key;
               return (

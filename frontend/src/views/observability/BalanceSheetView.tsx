@@ -284,6 +284,12 @@ function formatCompactRate(value: number): string {
   return formatNumber(value, 1);
 }
 
+function formatProducerConsumerText(producers: number, consumers: number): string {
+  const pLabel = producers === 1 ? 'producer' : 'producers';
+  const cLabel = consumers === 1 ? 'consumer' : 'consumers';
+  return `${producers} ${pLabel} · ${consumers} ${cLabel}`;
+}
+
 function ItemIconBadge({
   itemClass,
   displayName,
@@ -354,7 +360,7 @@ function statusLabel(st: StatusFilter): string {
     case 'all':
       return 'All';
     case 'deficit':
-      return 'Deficits Only';
+      return 'Deficits';
     case 'surplus':
       return 'Surplus';
     case 'balanced':
@@ -835,6 +841,10 @@ export function BalanceSheetView() {
           ? '0.0'
           : `${netPrefix}${formatCompactRate(row.net_live)}`;
 
+      const itemMetaTooltip = fluid
+        ? `Fluid (m3/min) · ID: ${row.item_class}`
+        : `Stack size: ${row.stack_size} · ID: ${row.item_class}`;
+
       return (
         <tr
           key={row.item_class}
@@ -844,7 +854,7 @@ export function BalanceSheetView() {
           }`}
         >
           {/* 1. Item */}
-          <td className="px-3.5 py-2.5">
+          <td className="px-3.5 py-2.5" title={itemMetaTooltip}>
             <div className="flex items-center gap-2.5">
               <ItemIconBadge
                 itemClass={row.item_class}
@@ -857,12 +867,14 @@ export function BalanceSheetView() {
               />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span
-                    title={row.tier_label || tierMeta.label}
-                    className={`inline-flex shrink-0 rounded border px-1.5 py-0.25 font-mono text-[9px] font-semibold uppercase tracking-wider ${tierMeta.pillClass}`}
-                  >
-                    {row.tier_code || tierMeta.code}
-                  </span>
+                  {viewMode === 'flat' && (
+                    <span
+                      title={row.tier_label || tierMeta.label}
+                      className={`inline-flex shrink-0 rounded border px-1.5 py-0.25 font-mono text-[9px] font-semibold uppercase tracking-wider ${tierMeta.pillClass}`}
+                    >
+                      {row.tier_code || tierMeta.code}
+                    </span>
+                  )}
                   <span className="truncate font-medium text-slate-100">{row.display_name}</span>
                   {fluid && (
                     <span
@@ -874,11 +886,8 @@ export function BalanceSheetView() {
                     </span>
                   )}
                 </div>
-                <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-slate-500">
-                  <span>
-                    {row.producer_count}P / {row.consumer_count}C
-                  </span>
-                  {!fluid && <span>stack {row.stack_size}</span>}
+                <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+                  {formatProducerConsumerText(row.producer_count, row.consumer_count)}
                 </div>
               </div>
             </div>
@@ -1038,6 +1047,10 @@ export function BalanceSheetView() {
       );
     }
 
+    const fullItemMetaTooltip = fluid
+      ? `Fluid (m3/min) · ID: ${row.item_class}`
+      : `Stack size: ${row.stack_size} · ID: ${row.item_class}`;
+
     return (
       <tr
         key={row.item_class}
@@ -1046,7 +1059,7 @@ export function BalanceSheetView() {
           isSelected ? 'bg-sky-500/15' : 'hover:bg-[#101826]'
         }`}
       >
-        <td className="px-4 py-2.5">
+        <td className="px-4 py-2.5" title={fullItemMetaTooltip}>
           <div className="flex items-center gap-2.5">
             <ItemIconBadge
               itemClass={row.item_class}
@@ -1059,19 +1072,27 @@ export function BalanceSheetView() {
             />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span
-                  title={row.tier_label || tierMeta.label}
-                  className={`inline-flex shrink-0 rounded border px-1.5 py-0.25 font-mono text-[9px] font-semibold uppercase tracking-wider ${tierMeta.pillClass}`}
-                >
-                  {row.tier_code || tierMeta.code}
-                </span>
+                {viewMode === 'flat' && (
+                  <span
+                    title={row.tier_label || tierMeta.label}
+                    className={`inline-flex shrink-0 rounded border px-1.5 py-0.25 font-mono text-[9px] font-semibold uppercase tracking-wider ${tierMeta.pillClass}`}
+                  >
+                    {row.tier_code || tierMeta.code}
+                  </span>
+                )}
                 <span className="truncate font-medium text-slate-100">{row.display_name}</span>
+                {fluid && (
+                  <span
+                    title="Fluid / Gas (measured in m3/min)"
+                    className="inline-flex shrink-0 items-center gap-0.5 rounded border border-cyan-500/35 bg-cyan-500/10 px-1 py-0.25 font-mono text-[9px] text-cyan-300"
+                  >
+                    <Droplets className="h-2.5 w-2.5" />
+                    m3
+                  </span>
+                )}
               </div>
-              <div className="mt-0.5 flex items-center gap-2 font-mono text-[10px] text-slate-500">
-                <span>{fluid ? 'm3/min' : `stack ${row.stack_size}`}</span>
-                <span>
-                  {row.producer_count}P / {row.consumer_count}C
-                </span>
+              <div className="mt-0.5 font-mono text-[10px] text-slate-500">
+                {formatProducerConsumerText(row.producer_count, row.consumer_count)}
               </div>
             </div>
           </div>
@@ -1177,58 +1198,62 @@ export function BalanceSheetView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[#080c12] text-slate-200">
-      {/* Header & KPI Strip */}
-      <div className="shrink-0 border-b border-[#1e2a3d] bg-[#0c121c] px-5 py-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded border border-sky-500/30 bg-sky-500/10 text-sky-400">
-              <Scale className="h-4 w-4" />
+      {/* Consolidated 2-Row Header & Filter Chrome */}
+      <div className="shrink-0 border-b border-[#1e2a3d] bg-[#0c121c] px-5 py-3">
+        {/* Row 1: Title + Key Surplus/Deficit Summary + Compact/Full & Grouped/Flat Toggles */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex h-7 w-7 items-center justify-center rounded border border-sky-500/30 bg-sky-500/10 text-sky-400">
+              <Scale className="h-3.5 w-3.5" />
             </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <h1 className="text-sm font-semibold tracking-wide text-slate-100">
-                  Global Item Balance Sheet
-                </h1>
-                {planOnly && (
-                  <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
-                    <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
-                    Scope: Plan Only
-                  </span>
-                )}
-              </div>
-              <p className="font-mono text-[11px] text-slate-400">
-                World production, consumption, rail capacity, sink rate, and stored totals
-                {planOnly
-                  ? ' (scoped to active plan factories only)'
+            <h1
+              className="text-sm font-semibold tracking-wide text-slate-100"
+              title={
+                planOnly
+                  ? 'Scoped to active plan factories only'
                   : hideLegacy
-                    ? ' (legacy factories excluded)'
-                    : ' (including legacy factories)'}
-              </p>
+                    ? 'Legacy factories excluded'
+                    : 'Including legacy factories'
+              }
+            >
+              Item Balance
+            </h1>
+            {planOnly && (
+              <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-cyan-200">
+                <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
+                Plan Only
+              </span>
+            )}
+            <div className="flex flex-wrap items-center gap-2.5 rounded border border-[#1e2a3d] bg-[#090f18] px-2.5 py-1 font-mono text-[11px]">
+              <span className="text-slate-400">
+                <strong className="cad-num text-slate-100">{summary.total}</strong> items
+              </span>
+              <span className="text-slate-700">·</span>
+              <span className="text-emerald-400">
+                <strong className="cad-num">{summary.surplus}</strong> surplus
+              </span>
+              <span className="text-slate-700">·</span>
+              <span className="text-rose-400">
+                <strong className="cad-num">{summary.deficit}</strong> deficit
+              </span>
+              {summary.sinking > 0 && (
+                <>
+                  <span className="text-slate-700">·</span>
+                  <span className="text-amber-300">
+                    <strong className="cad-num">{summary.sinking}</strong> sinking
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="cad-surface flex items-center gap-3 rounded px-3 py-1.5 font-mono text-[11px]">
-              <span className="text-slate-400">
-                Items <strong className="cad-num text-slate-100">{summary.total}</strong>
-              </span>
-              <span className="text-emerald-400">
-                Surplus <strong className="cad-num">{summary.surplus}</strong>
-              </span>
-              <span className="text-rose-400">
-                Deficit <strong className="cad-num">{summary.deficit}</strong>
-              </span>
-              <span className="text-amber-300">
-                Sinking <strong className="cad-num">{summary.sinking}</strong>
-              </span>
-            </div>
-
-            {/* Compact vs Full Table Density Toggle */}
+            {/* Compact vs Full Toggle */}
             <div className="flex items-center gap-0.5 rounded border border-[#1e2a3d] bg-[#0a1019] p-0.5 font-mono text-[11px]">
               <button
                 type="button"
                 onClick={() => setTableLayout('compact')}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 transition ${
                   tableLayout === 'compact'
                     ? 'bg-sky-500/20 text-sky-300'
                     : 'text-slate-400 hover:text-slate-200'
@@ -1241,7 +1266,7 @@ export function BalanceSheetView() {
               <button
                 type="button"
                 onClick={() => setTableLayout('full')}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 transition ${
                   tableLayout === 'full'
                     ? 'bg-sky-500/20 text-sky-300'
                     : 'text-slate-400 hover:text-slate-200'
@@ -1253,31 +1278,33 @@ export function BalanceSheetView() {
               </button>
             </div>
 
-            {/* Grouped vs Flat View Mode Toggle */}
+            {/* Grouped vs Flat Toggle */}
             <div className="flex items-center gap-0.5 rounded border border-[#1e2a3d] bg-[#0a1019] p-0.5 font-mono text-[11px]">
               <button
                 type="button"
                 onClick={() => setViewMode('grouped')}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 transition ${
                   viewMode === 'grouped'
                     ? 'bg-sky-500/20 text-sky-300'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
+                title="Group rows by item tier"
               >
                 <Layers className="h-3 w-3" />
-                Grouped by Tier
+                Grouped
               </button>
               <button
                 type="button"
                 onClick={() => setViewMode('flat')}
-                className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 transition ${
                   viewMode === 'flat'
                     ? 'bg-sky-500/20 text-sky-300'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
+                title="Show all items in a flat sortable table"
               >
                 <List className="h-3 w-3" />
-                Flat Table
+                Flat
               </button>
             </div>
 
@@ -1285,24 +1312,25 @@ export function BalanceSheetView() {
               type="button"
               onClick={() => void fetchBalance()}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 rounded border border-[#243349] bg-[#121a28] px-2.5 py-1.5 font-mono text-[11px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-50"
+              className="inline-flex items-center gap-1 rounded border border-[#243349] bg-[#121a28] px-2 py-1.5 font-mono text-[11px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300 disabled:opacity-50"
+              title="Refresh item balance sheet"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-              Refresh
+              <span className="hidden sm:inline">Refresh</span>
             </button>
           </div>
         </div>
 
-        {/* Primary Filter Toolbar */}
-        <div className="mt-3 flex flex-wrap items-center gap-2.5">
-          <div className="relative min-w-[220px] max-w-sm flex-1">
+        {/* Row 2: Search + Status, Form & Tier Filter Pills */}
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <div className="relative min-w-[170px] max-w-[230px] flex-1">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search item name, tier, or ClassName..."
-              className="w-full rounded border border-[#1e2a3d] bg-[#0a1019] py-1.5 pl-8 pr-7 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+              placeholder="Search items or tiers..."
+              className="w-full rounded border border-[#1e2a3d] bg-[#0a1019] py-1 pl-8 pr-6 font-mono text-xs text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
             />
             {searchQuery && (
               <button
@@ -1311,19 +1339,20 @@ export function BalanceSheetView() {
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300"
                 aria-label="Clear search"
               >
-                <X className="h-3.5 w-3.5" />
+                <X className="h-3 w-3" />
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-1 rounded border border-[#1e2a3d] bg-[#0a1019] p-0.5 font-mono text-[11px]">
-            <Filter className="mx-1.5 h-3 w-3 text-slate-500" />
+          {/* Status Filter Pills */}
+          <div className="flex items-center gap-0.5 rounded border border-[#1e2a3d] bg-[#0a1019] p-0.5 font-mono text-[10px]">
+            <Filter className="mx-1 h-3 w-3 text-slate-500" />
             {(['all', 'deficit', 'surplus', 'balanced', 'unused'] as StatusFilter[]).map((st) => (
               <button
                 key={st}
                 type="button"
                 onClick={() => setStatusFilter(st)}
-                className={`rounded px-2 py-1 transition ${
+                className={`rounded px-1.5 py-0.5 transition ${
                   statusFilter === st
                     ? st === 'deficit'
                       ? 'bg-rose-500/20 text-rose-300'
@@ -1336,99 +1365,98 @@ export function BalanceSheetView() {
             ))}
           </div>
 
-          <div className="flex items-center gap-1 rounded border border-[#1e2a3d] bg-[#0a1019] p-0.5 font-mono text-[11px]">
+          {/* Form Filter Pills */}
+          <div className="flex items-center gap-0.5 rounded border border-[#1e2a3d] bg-[#0a1019] p-0.5 font-mono text-[10px]">
             {(['all', 'solid', 'fluid'] as FormFilter[]).map((fm) => (
               <button
                 key={fm}
                 type="button"
                 onClick={() => setFormFilter(fm)}
-                className={`inline-flex items-center gap-1 rounded px-2 py-1 capitalize transition ${
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition ${
                   formFilter === fm
                     ? 'bg-sky-500/20 text-sky-300'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {fm === 'fluid' && <Droplets className="h-3 w-3" />}
-                {fm === 'solid' && <Package className="h-3 w-3" />}
-                {fm === 'all' ? 'All Forms' : fm === 'fluid' ? 'Fluids/Gas' : 'Solids'}
+                {fm === 'fluid' && <Droplets className="h-2.5 w-2.5" />}
+                {fm === 'solid' && <Package className="h-2.5 w-2.5" />}
+                {fm === 'all' ? 'All' : fm === 'fluid' ? 'Fluids' : 'Solids'}
               </button>
             ))}
           </div>
 
-          <div className="ml-auto font-mono text-[11px] text-slate-400">
-            Showing <span className="cad-num text-slate-200">{filteredItems.length}</span> of{' '}
-            <span className="cad-num text-slate-200">{items.length}</span>
+          {/* Tier Filter Pills */}
+          <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+            <button
+              type="button"
+              onClick={isHighLevelPresetActive ? resetAllTiers : applyHighLevelPreset}
+              title="Toggle high-level items only (T3+)"
+              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 transition ${
+                isHighLevelPresetActive
+                  ? 'border-purple-400/60 bg-purple-500/20 text-purple-200'
+                  : 'border-[#243349] bg-[#0a1019] text-slate-400 hover:border-purple-500/45 hover:text-purple-200'
+              }`}
+            >
+              <Sparkles className="h-2.5 w-2.5" />
+              T3+
+            </button>
+            {TIER_ORDER.map((tier) => {
+              const active = selectedTiers.has(tier.key);
+              const count = summary.byTier[tier.key];
+              return (
+                <button
+                  key={tier.key}
+                  type="button"
+                  onClick={() => toggleTierChip(tier.key)}
+                  title={`${tier.label} (${count} items)`}
+                  className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 transition ${
+                    active
+                      ? tier.chipActiveClass
+                      : 'border-[#1e2a3d] bg-[#0a1019] text-slate-500 opacity-60 hover:opacity-100'
+                  }`}
+                >
+                  <span>{tier.code}</span>
+                  <span className="cad-num text-[9px] opacity-75">{count}</span>
+                </button>
+              );
+            })}
+            {!isAllTiersSelected && (
+              <button
+                type="button"
+                onClick={resetAllTiers}
+                className="rounded px-1 py-0.5 text-[10px] text-sky-300 hover:underline"
+                title="Show all tiers"
+              >
+                Reset
+              </button>
+            )}
           </div>
-        </div>
 
-        {/* Tier Filter Strip & Group Expand Controls */}
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-          <button
-            type="button"
-            onClick={applyHighLevelPreset}
-            className={`inline-flex items-center gap-1 rounded border px-2 py-1 transition ${
-              isHighLevelPresetActive
-                ? 'border-purple-400/60 bg-purple-500/20 text-purple-200'
-                : 'border-[#243349] bg-[#0a1019] text-slate-300 hover:border-purple-500/45 hover:text-purple-200'
-            }`}
-          >
-            <Sparkles className="h-3 w-3" />
-            High-Level Only (T3+)
-          </button>
-
-          <button
-            type="button"
-            onClick={resetAllTiers}
-            className={`rounded border px-2 py-1 transition ${
-              isAllTiersSelected
-                ? 'border-sky-500/50 bg-sky-500/15 text-sky-200'
-                : 'border-[#243349] bg-[#0a1019] text-slate-400 hover:border-slate-500 hover:text-slate-200'
-            }`}
-          >
-            All Tiers
-          </button>
-
-          <span className="mx-1 h-4 w-px bg-[#1e2a3d]" aria-hidden="true" />
-
-          {TIER_ORDER.map((tier) => {
-            const active = selectedTiers.has(tier.key);
-            const count = summary.byTier[tier.key];
-            return (
-              <button
-                key={tier.key}
-                type="button"
-                onClick={() => toggleTierChip(tier.key)}
-                title={`${tier.label} (${count} items)`}
-                className={`inline-flex items-center gap-1.5 rounded border px-2 py-1 transition ${
-                  active
-                    ? tier.chipActiveClass
-                    : 'border-[#1e2a3d] bg-[#0a1019] text-slate-500 opacity-65 hover:opacity-100'
-                }`}
-              >
-                <span>{tier.chipLabel}</span>
-                <span className="cad-num text-[10px] opacity-80">{count}</span>
-              </button>
-            );
-          })}
-
-          {viewMode === 'grouped' && (
-            <div className="ml-auto flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={expandAllTiers}
-                className="rounded border border-[#243349] bg-[#0a1019] px-2 py-1 text-[10px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300"
-              >
-                Expand All
-              </button>
-              <button
-                type="button"
-                onClick={collapseAllTiers}
-                className="rounded border border-[#243349] bg-[#0a1019] px-2 py-1 text-[10px] text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300"
-              >
-                Collapse All
-              </button>
-            </div>
-          )}
+          <div className="ml-auto flex items-center gap-2 font-mono text-[10px] text-slate-400">
+            {viewMode === 'grouped' && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={expandAllTiers}
+                  className="rounded border border-[#243349] bg-[#0a1019] px-1.5 py-0.5 text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300"
+                  title="Expand all tier groups"
+                >
+                  Expand
+                </button>
+                <button
+                  type="button"
+                  onClick={collapseAllTiers}
+                  className="rounded border border-[#243349] bg-[#0a1019] px-1.5 py-0.5 text-slate-300 transition hover:border-sky-500/50 hover:text-sky-300"
+                  title="Collapse all tier groups"
+                >
+                  Collapse
+                </button>
+              </div>
+            )}
+            <span className="cad-num text-slate-400">
+              {filteredItems.length}/{items.length}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -1719,11 +1747,17 @@ export function BalanceSheetView() {
                         </span>
                       )}
                     </div>
-                    <div className="mt-0.5 flex items-center gap-2 truncate font-mono text-[10px] text-slate-500">
-                      <span className="truncate">{selectedItemClass}</span>
+                    <div
+                      title={`Internal ID: ${selectedItemClass}`}
+                      className="mt-0.5 flex items-center gap-2 truncate font-mono text-[10px] text-slate-400"
+                    >
+                      <span>{selectedRow?.tier_label || selectedTierMeta?.label || 'Item'}</span>
                       {selectedRow && (
-                        <span className="shrink-0 text-slate-400">
-                          ({selectedRow.tier_label || selectedTierMeta?.label})
+                        <span>
+                          ·{' '}
+                          {isFluidRow(selectedRow)
+                            ? 'Fluid (m3/min)'
+                            : `Stack ${selectedRow.stack_size}`}
                         </span>
                       )}
                     </div>

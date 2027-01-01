@@ -7,7 +7,7 @@ const TrainsView = lazy(() =>
 
 registerView({
   id: 'trains',
-  label: 'Trains & Patcher',
+  label: 'Trains',
   group: 'logistics',
   order: 30,
   icon: 'trains',
