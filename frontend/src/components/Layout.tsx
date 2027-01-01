@@ -169,6 +169,9 @@ export function Layout({ children }: { children: ReactNode }) {
   const eventStream = useEventStream({
     enabled: true,
     onEvent: (evt) => {
+      if (evt.event_type === 'snapshot_ingested' && typeof evt.snapshot_id === 'number') {
+        setActiveSnapshot(evt.snapshot_id, evt.save_hash ?? null);
+      }
       if (
         evt.event_type === 'snapshot_ingested' ||
         evt.event_type === 'alert_updated' ||
@@ -210,8 +213,10 @@ export function Layout({ children }: { children: ReactNode }) {
         const list = res.snapshots ?? [];
         setSnapshots(list);
         const current =
+          (res.active_snapshot_id !== null && res.active_snapshot_id !== undefined
+            ? list.find((s) => s.id === res.active_snapshot_id)
+            : undefined) ??
           list.find((s) => s.id === activeSnapshotId) ??
-          list.find((s) => s.id === res.active_snapshot_id) ??
           list[0];
         if (current && current.id !== activeSnapshotId) {
           setActiveSnapshot(current.id, current.save_hash);

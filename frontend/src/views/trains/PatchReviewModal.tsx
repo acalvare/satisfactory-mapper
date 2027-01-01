@@ -51,6 +51,7 @@ export function PatchReviewModal() {
   const stagedOperations = useAppStore((s) => s.stagedOperations);
   const stagedSourceSnapshotId = useAppStore((s) => s.stagedSourceSnapshotId);
   const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
+  const setActiveSnapshot = useAppStore((s) => s.setActiveSnapshot);
   const pendingProposalCount = useAppStore((s) => s.pendingProposalCount);
   const setPendingProposalCount = useAppStore((s) => s.setPendingProposalCount);
   const stageOperationsBatch = useAppStore((s) => s.stageOperationsBatch);
@@ -169,7 +170,7 @@ export function PatchReviewModal() {
     return () => ctrl.abort();
   }, [open, proposalFilter, dataVersion, loadProposals]);
 
-  // Fetch patch preview whenever staged ops, snapshot, or docked override changes
+  // Fetch patch preview whenever staged ops, snapshot, docked override, or live dataVersion changes
   useEffect(() => {
     if (!open || stagedOperations.length === 0 || effectiveSnapshotId === null) {
       setPreview(null);
@@ -197,7 +198,7 @@ export function PatchReviewModal() {
         if (!ctrl.signal.aborted) setPreviewLoading(false);
       });
     return () => ctrl.abort();
-  }, [open, stagedOperations, effectiveSnapshotId, allowDockedOverride]);
+  }, [open, stagedOperations, effectiveSnapshotId, allowDockedOverride, dataVersion]);
 
   const activeExportRecord = useMemo(() => {
     if (selectedExportId !== null) {
@@ -231,13 +232,24 @@ export function PatchReviewModal() {
 
   if (!open) return null;
 
-  const isDrifted = Boolean(
-    preview?.snapshot_drifted ||
-      (activeSnapshotId !== null &&
-        stagedSourceSnapshotId !== null &&
-        activeSnapshotId !== stagedSourceSnapshotId),
-  );
   const latestSnapId = preview?.latest_snapshot_id ?? activeSnapshotId;
+  const previewMatchesSource =
+    preview !== null &&
+    effectiveSnapshotId !== null &&
+    preview.source_snapshot_id === effectiveSnapshotId;
+  const isDrifted = previewMatchesSource
+    ? Boolean(
+        preview.snapshot_drifted &&
+          latestSnapId !== null &&
+          latestSnapId !== undefined &&
+          latestSnapId !== effectiveSnapshotId,
+      )
+    : Boolean(
+        latestSnapId !== null &&
+          latestSnapId !== undefined &&
+          stagedSourceSnapshotId !== null &&
+          latestSnapId !== stagedSourceSnapshotId,
+      );
 
   const hasDockedIssues = Boolean(
     (preview?.blocking_errors ?? []).some((e) => e.toLowerCase().includes('dock')) ||
@@ -257,6 +269,10 @@ export function PatchReviewModal() {
     if (latestSnapId === null || latestSnapId === undefined) return;
     rebaseStagedSnapshot(latestSnapId);
     setAcknowledgeDrift(false);
+    if (activeSnapshotId !== latestSnapId) {
+      setActiveSnapshot(latestSnapId, preview?.source_save_hash ?? '');
+      bumpDataVersion();
+    }
   };
 
   const handleExportLocal = async () => {
@@ -512,7 +528,11 @@ export function PatchReviewModal() {
               </div>
 
               {/* Snapshot drift rebase alert */}
-              {isDrifted && stagedOperations.length > 0 && (
+              {isDrifted &&
+                stagedOperations.length > 0 &&
+                latestSnapId !== null &&
+                latestSnapId !== undefined &&
+                latestSnapId !== effectiveSnapshotId && (
                 <div className="rounded border border-rose-500/50 bg-rose-500/10 p-3.5">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="flex items-start gap-2.5">
