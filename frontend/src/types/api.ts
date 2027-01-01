@@ -549,6 +549,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/patch/exports/{export_id}/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Download Patch Export
+         * @description Download a patched .sav file from the exports directory with strict path containment.
+         */
+        get: operations["download_patch_export_api_patch_exports__export_id__download_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/health": {
         parameters: {
             query?: never;
@@ -834,7 +854,7 @@ export interface paths {
         put?: never;
         /**
          * Upload Save To Server
-         * @description Upload a verified, locally tested export to the Dedicated Server with LoadSaveGame=false.
+         * @description Upload a 4-layer verified export to the Dedicated Server with LoadSaveGame=false.
          */
         post: operations["upload_save_to_server_api_server_upload_post"];
         delete?: never;
@@ -4112,7 +4132,8 @@ export interface components {
             target_save_name: string;
             /**
              * Confirm Local Client Tested
-             * @description Must be true; export must also be marked local_client_tested in audit DB.
+             * @description Optional backwards-compatibility flag; 4-layer automated verification is enforced by the server.
+             * @default false
              */
             confirm_local_client_tested: boolean;
             /**
@@ -6163,6 +6184,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ExportAuditRecord"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    download_patch_export_api_patch_exports__export_id__download_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                export_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */

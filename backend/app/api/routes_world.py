@@ -1303,7 +1303,7 @@ async def upload_plan_file(file: UploadFile = File(...)) -> PlanUploadResponse:
 
 
 # ---------------------------------------------------------------------------
-# Dedicated Server HTTPS API Routes (never auto-mutates, local-client gate)
+# Dedicated Server HTTPS API Routes (never auto-mutates, 4-layer verified upload)
 # ---------------------------------------------------------------------------
 
 
@@ -1398,38 +1398,24 @@ async def trigger_server_save(body: ServerSaveRequest) -> ServerSaveResponse:
     dependencies=[Depends(require_api_key)],
 )
 async def upload_save_to_server(body: ServerUploadRequest) -> ServerUploadResponse:
-    """Upload a verified, locally tested export to the Dedicated Server with LoadSaveGame=false."""
+    """Upload a 4-layer verified export to the Dedicated Server with LoadSaveGame=false."""
     rt = get_runtime()
 
-    # Gate 1: Explicit request confirmation
-    if not body.confirm_local_client_tested:
-        return ServerUploadResponse(
-            status="blocked",
-            message="Export must be verified offline in the local game client before upload.",
-        )
+    # Gate 1: Explicit server-write confirmation
     if not body.confirm_server_write:
         return ServerUploadResponse(
             status="blocked",
             message="confirm_server_write must be true before uploading to the Dedicated Server.",
         )
 
-    # Gate 2: Audit DB record must exist, be verified, and be marked local_client_tested=True
+    # Gate 2: Audit DB record must exist and have passed 4-layer automated verification
     export_rec = rt.db.get_export(body.export_id)
     if export_rec is None:
         raise HTTPException(status_code=404, detail=f"Export {body.export_id} not found.")
     if not export_rec["verified"]:
         return ServerUploadResponse(
             status="blocked",
-            message="Export did not pass round-trip verification and cannot be uploaded.",
-        )
-    if not export_rec["local_client_tested"]:
-        return ServerUploadResponse(
-            status="blocked",
-            message=(
-                "Export has not been marked local_client_tested in the audit log. "
-                "Load the exported .sav offline in your local game client first, "
-                "then mark it tested."
-            ),
+            message="Export did not pass 4-layer round-trip verification and cannot be uploaded.",
         )
 
     if rt.server_api is None:

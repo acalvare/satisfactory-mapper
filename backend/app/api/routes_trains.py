@@ -7,11 +7,13 @@ export_patched_save}` and protects all mutating endpoints with API key auth.
 from __future__ import annotations
 
 import copy
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import FileResponse
 from pydantic import TypeAdapter
 
 from app.analysis.factories import compute_plan_scope
@@ -807,4 +809,64 @@ async def mark_export_tested(export_id: int, body: MarkTestedRequest) -> ExportA
         local_client_tested=bool(updated["local_client_tested"]),
         uploaded_as=updated.get("uploaded_as"),
         summary=dict(updated.get("summary", {})),
+    )
+
+
+def _sanitize_download_save_filename(raw_name: str, fallback_stem: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name.strip()).strip("._")
+    if not cleaned:
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", fallback_stem.strip()).strip("._")
+    if not cleaned:
+        cleaned = "patched_save"
+    if cleaned.lower().endswith(".sav"):
+        return cleaned
+    return f"{cleaned}.sav"
+
+
+@router.get("/patch/exports/{export_id}/download")
+async def download_patch_export(export_id: int) -> FileResponse:
+    """Download a patched .sav file from the exports directory with strict path containment."""
+    rt = _get_runtime()
+    db = getattr(rt, "db", None)
+    if db is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Audit database is unavailable.",
+        )
+    export_rec = db.get_export(export_id)
+    if export_rec is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Export record not found: {export_id}",
+        )
+
+    exports_root = Path(rt.settings.exports_dir).resolve()
+    try:
+        out_path = Path(str(export_rec["output_path"])).resolve()
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid export file path.",
+        ) from exc
+
+    if out_path == exports_root or not out_path.is_relative_to(exports_root):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Export file path is outside the allowed exports directory.",
+        )
+
+    if not out_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Exported save file not found on disk for export {export_id}.",
+        )
+
+    filename = _sanitize_download_save_filename(
+        str(export_rec.get("output_save_name") or ""),
+        out_path.stem or f"export_{export_id}",
+    )
+    return FileResponse(
+        path=str(out_path),
+        media_type="application/octet-stream",
+        filename=filename,
     )

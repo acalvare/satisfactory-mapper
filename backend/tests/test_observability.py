@@ -956,7 +956,9 @@ def test_api_routes_auth_and_upload_safety_gates(
         assert client.get("/api/plan/compare").json()["plan_loaded"] is True
 
         # Server upload safety gate tests (mocked transport, NEVER live server)
-        export_file = tmp_path / "exported_test.sav"
+        exports_dir = rt.settings.exports_dir
+        exports_dir.mkdir(parents=True, exist_ok=True)
+        export_file = exports_dir / "exported_test.sav"
         export_file.write_bytes(b"FAKE_PATCHED_SAV_PAYLOAD")
         export_id = rt.db.record_export(
             source_snapshot_id=snap_id,
@@ -964,6 +966,26 @@ def test_api_routes_auth_and_upload_safety_gates(
             output_save_name="Grassy_Patched_v1",
             output_path=str(export_file),
             backup_path=str(export_file),
+            verified=True,
+            local_client_tested=False,
+        )
+        unverified_export_id = rt.db.record_export(
+            source_snapshot_id=snap_id,
+            source_save="latest.sav",
+            output_save_name="Grassy_Unverified_v1",
+            output_path=str(export_file),
+            backup_path=str(export_file),
+            verified=False,
+            local_client_tested=False,
+        )
+        escaped_file = tmp_path / "outside_exports.sav"
+        escaped_file.write_bytes(b"OUTSIDE_DIR")
+        escaped_export_id = rt.db.record_export(
+            source_snapshot_id=snap_id,
+            source_save="latest.sav",
+            output_save_name="Escaped_Save",
+            output_path=str(escaped_file),
+            backup_path=str(escaped_file),
             verified=True,
             local_client_tested=False,
         )
@@ -1000,31 +1022,43 @@ def test_api_routes_auth_and_upload_safety_gates(
             transport=httpx.MockTransport(_mock_handler),
         )
 
-        # Gate 1: Blocked when DB local_client_tested is False
-        r_blocked = client.post(
+        # Gate 1: Blocked when confirm_server_write is False
+        r_no_confirm = client.post(
             "/api/server/upload",
             json={
                 "export_id": export_id,
                 "target_save_name": "Brand_New_Save",
-                "confirm_local_client_tested": True,
+                "confirm_local_client_tested": False,
+                "confirm_server_write": False,
+            },
+            headers=headers,
+        )
+        assert r_no_confirm.status_code == 200
+        assert r_no_confirm.json()["status"] == "blocked"
+        assert "confirm_server_write" in r_no_confirm.json()["message"]
+
+        # Gate 2: Blocked when export is unverified (verified=False)
+        r_unverified = client.post(
+            "/api/server/upload",
+            json={
+                "export_id": unverified_export_id,
+                "target_save_name": "Brand_New_Save",
+                "confirm_local_client_tested": False,
                 "confirm_server_write": True,
             },
             headers=headers,
         )
-        assert r_blocked.status_code == 200
-        assert r_blocked.json()["status"] == "blocked"
-        assert "local_client_tested" in r_blocked.json()["message"]
+        assert r_unverified.status_code == 200
+        assert r_unverified.json()["status"] == "blocked"
+        assert "verification" in r_unverified.json()["message"].lower()
 
-        # Mark export as locally tested in DB
-        rt.db.mark_export_local_client_tested(export_id, tested=True)
-
-        # Gate 2: Blocked on EnumerateSessions save-name collision
+        # Gate 3: Blocked on EnumerateSessions save-name collision
         r_collision = client.post(
             "/api/server/upload",
             json={
                 "export_id": export_id,
                 "target_save_name": "Existing_Save",
-                "confirm_local_client_tested": True,
+                "confirm_local_client_tested": False,
                 "confirm_server_write": True,
             },
             headers=headers,
@@ -1033,13 +1067,13 @@ def test_api_routes_auth_and_upload_safety_gates(
         assert r_collision.json()["status"] == "blocked"
         assert "already exists" in r_collision.json()["message"]
 
-        # Gate 3: Succeeds with brand-new name and LoadSaveGame=false
+        # Gate 4: 4-layer verified export uploads directly without local_client_tested
         r_ok = client.post(
             "/api/server/upload",
             json={
                 "export_id": export_id,
                 "target_save_name": "Brand_New_Save_2026",
-                "confirm_local_client_tested": True,
+                "confirm_local_client_tested": False,
                 "confirm_server_write": True,
             },
             headers=headers,
@@ -1050,6 +1084,18 @@ def test_api_routes_auth_and_upload_safety_gates(
         assert data_ok["load_save_game"] is False
         assert data_ok["uploaded_as"] == "Brand_New_Save_2026"
         assert len(uploaded_envelopes) == 1
+
+        # Download endpoint: valid export inside exports_dir returns bytes; outside path blocked
+        r_dl = client.get(f"/api/patch/exports/{export_id}/download")
+        assert r_dl.status_code == 200
+        assert r_dl.content == b"FAKE_PATCHED_SAV_PAYLOAD"
+        assert "Grassy_Patched_v1.sav" in r_dl.headers.get("content-disposition", "")
+
+        r_dl_escaped = client.get(f"/api/patch/exports/{escaped_export_id}/download")
+        assert r_dl_escaped.status_code == 403
+
+        r_dl_missing = client.get("/api/patch/exports/999999/download")
+        assert r_dl_missing.status_code == 404
     finally:
         set_runtime(None)
         monkeypatch.delenv("MAPPER_API_KEY", raising=False)

@@ -13,7 +13,6 @@ import {
   History,
   Info,
   Loader2,
-  Lock,
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
@@ -60,6 +59,7 @@ export function PatchReviewModal() {
   const setActiveView = useAppStore((s) => s.setActiveView);
   const removeStagedOperation = useAppStore((s) => s.removeStagedOperation);
   const clearStagedOperations = useAppStore((s) => s.clearStagedOperations);
+  const clearStagedQueueOnly = useAppStore((s) => s.clearStagedQueueOnly);
   const rebaseStagedSnapshot = useAppStore((s) => s.rebaseStagedSnapshot);
   const dataVersion = useAppStore((s) => s.dataVersion);
   const bumpDataVersion = useAppStore((s) => s.bumpDataVersion);
@@ -74,6 +74,7 @@ export function PatchReviewModal() {
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   const [exporting, setExporting] = useState(false);
+  const [exportAction, setExportAction] = useState<'local' | 'upload' | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [lastExport, setLastExport] = useState<PatchExportResponse | null>(null);
 
@@ -85,19 +86,14 @@ export function PatchReviewModal() {
   const [actingProposalId, setActingProposalId] = useState<number | null>(null);
   const [proposalActionError, setProposalActionError] = useState<string | null>(null);
 
-  // Audit exports list & local-client test gate / server upload
+  // Audit exports list & direct Dedicated Server upload state
   const [exportsList, setExportsList] = useState<ExportAuditRecord[]>([]);
   const [exportsLoading, setExportsLoading] = useState(false);
   const [selectedExportId, setSelectedExportId] = useState<number | null>(null);
-  const [localTestChecked, setLocalTestChecked] = useState(false);
-  const [localTestNotes, setLocalTestNotes] = useState('');
-  const [markingTested, setMarkingTested] = useState(false);
-  const [markTestedError, setMarkTestedError] = useState<string | null>(null);
 
-  // Optional Dedicated Server upload state
+  // Direct Dedicated Server upload state
   const [serverState, setServerState] = useState<ServerStateResponse | null>(null);
   const [uploadTargetName, setUploadTargetName] = useState('');
-  const [confirmServerWrite, setConfirmServerWrite] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadResult, setUploadResult] = useState<ServerUploadResponse | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -225,10 +221,9 @@ export function PatchReviewModal() {
 
   useEffect(() => {
     if (activeExportRecord) {
-      setUploadTargetName((prev) => prev || activeExportRecord.output_save_name);
-      setLocalTestChecked(activeExportRecord.local_client_tested);
+      setUploadTargetName(activeExportRecord.output_save_name);
     }
-  }, [activeExportRecord?.id, activeExportRecord?.local_client_tested]);
+  }, [activeExportRecord?.id]);
 
   if (!open) return null;
 
@@ -256,11 +251,25 @@ export function PatchReviewModal() {
       (preview?.warnings ?? []).some((w) => w.toLowerCase().includes('dock')),
   );
 
+  const serverConfigured = serverState === null || serverState.configured;
+
+  const lastExportAuditRecord = lastExport
+    ? exportsList.find((e) => e.id === lastExport.export_id) ?? null
+    : null;
+  const lastExportUploadedAs =
+    lastExportAuditRecord?.uploaded_as ??
+    (uploadResult?.status === 'uploaded' &&
+    lastExport &&
+    selectedExportId === lastExport.export_id
+      ? uploadResult.uploaded_as ?? null
+      : null);
+
   const canRunExport = Boolean(
     stagedOperations.length > 0 &&
       effectiveSnapshotId !== null &&
       outputSaveName.trim().length > 0 &&
       !exporting &&
+      !uploading &&
       (!preview || preview.can_export) &&
       (!isDrifted || acknowledgeDrift),
   );
@@ -278,6 +287,7 @@ export function PatchReviewModal() {
   const handleExportLocal = async () => {
     if (effectiveSnapshotId === null || stagedOperations.length === 0) return;
     setExporting(true);
+    setExportAction('local');
     setExportError(null);
     setUploadResult(null);
     setUploadError(null);
@@ -292,60 +302,85 @@ export function PatchReviewModal() {
       setLastExport(res);
       setSelectedExportId(res.export_id);
       setUploadTargetName(res.output_save_name);
-      setLocalTestChecked(res.local_client_tested);
-      setConfirmServerWrite(false);
+      clearStagedQueueOnly();
+      setOutputSaveName(buildDefaultExportName('patched'));
       await loadExportsAndServer();
       bumpDataVersion();
     } catch (err: unknown) {
       setExportError(err instanceof Error ? err.message : 'Local export failed.');
     } finally {
       setExporting(false);
+      setExportAction(null);
     }
   };
 
-  const handleMarkTested = async () => {
-    if (!activeExportRecord || !localTestChecked) return;
-    setMarkingTested(true);
-    setMarkTestedError(null);
+  const handleExportAndUpload = async () => {
+    if (effectiveSnapshotId === null || stagedOperations.length === 0) return;
+    const trimmedName = outputSaveName.trim();
+    if (!trimmedName) return;
+    setExporting(true);
+    setExportAction('upload');
+    setExportError(null);
+    setUploadResult(null);
+    setUploadError(null);
     try {
-      const updated = await api.markExportTested(activeExportRecord.id, {
-        tested: true,
-        notes: localTestNotes.trim() || null,
+      const exportRes = await api.exportPatch({
+        source_snapshot_id: effectiveSnapshotId,
+        output_save_name: trimmedName,
+        operations: stagedOperations,
+        allow_docked_override: allowDockedOverride,
+        acknowledge_snapshot_drift: acknowledgeDrift,
       });
-      setExportsList((prev) => {
-        const exists = prev.some((e) => e.id === updated.id);
-        return exists ? prev.map((e) => (e.id === updated.id ? updated : e)) : [updated, ...prev];
-      });
-      if (lastExport && lastExport.export_id === updated.id) {
-        setLastExport({ ...lastExport, local_client_tested: updated.local_client_tested });
+      setLastExport(exportRes);
+      setSelectedExportId(exportRes.export_id);
+      setUploadTargetName(exportRes.output_save_name);
+      clearStagedQueueOnly();
+      setOutputSaveName(buildDefaultExportName('patched'));
+
+      if (exportRes.verified) {
+        setUploading(true);
+        try {
+          const uploadRes = await api.uploadSaveToServer({
+            export_id: exportRes.export_id,
+            target_save_name: exportRes.output_save_name,
+            confirm_local_client_tested: false,
+            confirm_server_write: true,
+          });
+          setUploadResult(uploadRes);
+        } catch (err: unknown) {
+          setUploadError(err instanceof Error ? err.message : 'Upload to server failed.');
+        } finally {
+          setUploading(false);
+        }
       }
+
+      await loadExportsAndServer();
       bumpDataVersion();
     } catch (err: unknown) {
-      setMarkTestedError(
-        err instanceof Error ? err.message : 'Could not record local-client verification.',
-      );
+      setExportError(err instanceof Error ? err.message : 'Export and upload failed.');
     } finally {
-      setMarkingTested(false);
+      setExporting(false);
+      setExportAction(null);
     }
   };
 
-  const handleUploadToServer = async () => {
-    if (!activeExportRecord || !activeExportRecord.verified || !activeExportRecord.local_client_tested) {
-      return;
-    }
-    if (!confirmServerWrite || !uploadTargetName.trim()) return;
+  const handleUploadExport = async (exportId: number, targetName: string) => {
+    const cleanTarget = targetName.trim();
+    if (!cleanTarget) return;
+    setSelectedExportId(exportId);
     setUploading(true);
     setUploadError(null);
     setUploadResult(null);
     try {
       const res = await api.uploadSaveToServer({
-        export_id: activeExportRecord.id,
-        target_save_name: uploadTargetName.trim(),
-        confirm_local_client_tested: true,
+        export_id: exportId,
+        target_save_name: cleanTarget,
+        confirm_local_client_tested: false,
         confirm_server_write: true,
       });
       setUploadResult(res);
       await loadExportsAndServer();
+      bumpDataVersion();
     } catch (err: unknown) {
       setUploadError(err instanceof Error ? err.message : 'Upload to server failed.');
     } finally {
@@ -436,10 +471,10 @@ export function PatchReviewModal() {
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                Surgical .sav Patch Review & 4-Layer Verification Gate
+                Surgical .sav Patch Review &amp; 4-Layer Verification
               </h2>
               <p className="font-mono text-[11px] text-slate-400">
-                Snapshot-bound edits, byte-verified local export, mandatory offline local-client test gate.
+                4-layer byte-verified export and direct Dedicated Server upload (LoadSaveGame=false).
               </p>
             </div>
           </div>
@@ -481,7 +516,7 @@ export function PatchReviewModal() {
                 }`}
               >
                 <History className="h-3.5 w-3.5" />
-                Exports & Test Gate ({exportsList.length})
+                Exports &amp; Upload ({exportsList.length})
               </button>
             </div>
 
@@ -571,12 +606,27 @@ export function PatchReviewModal() {
 
               {/* Staged operations queue */}
               {stagedOperations.length === 0 ? (
-                <div className="rounded border border-dashed border-[#1e2a3d] bg-[#0b1019] p-8 text-center">
-                  <p className="text-sm text-slate-300">No surgical patch operations are currently staged.</p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Stage timetable edits, clones, freight platform flips, train/station renames, or self-driving toggles in the Trains view.
-                  </p>
-                </div>
+                lastExport ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#1e2a3d] bg-[#0b1019] px-3.5 py-2.5 font-mono text-xs text-slate-400">
+                    <span>
+                      Staged queue cleared after export. Your verified save is ready below.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setTab('exports')}
+                      className="text-cyan-300 hover:text-cyan-200"
+                    >
+                      View all exports ({exportsList.length})
+                    </button>
+                  </div>
+                ) : (
+                  <div className="rounded border border-dashed border-[#1e2a3d] bg-[#0b1019] p-8 text-center">
+                    <p className="text-sm text-slate-300">No surgical patch operations are currently staged.</p>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Stage timetable edits, clones, freight platform flips, train/station renames, or self-driving toggles in the Trains view.
+                    </p>
+                  </div>
+                )
               ) : (
                 <>
                   <div className="rounded border border-[#1e2a3d] bg-[#0b1019]">
@@ -748,13 +798,30 @@ export function PatchReviewModal() {
                     </>
                   )}
 
-                  {/* Local export trigger */}
+                  {/* Export & direct server upload trigger */}
                   <div className="rounded border border-[#2c3e59] bg-[#0c1320] p-4">
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                      <label className="block font-mono text-[11px] uppercase text-slate-400">
+                        Output Save Name (Written Locally to data/exports/ &amp; Collision-Checked on Server)
+                      </label>
+                      {serverState && (
+                        <span
+                          className={`rounded border px-2 py-0.5 font-mono text-[10px] uppercase ${
+                            serverState.configured && serverState.reachable
+                              ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                              : 'border-slate-600/50 bg-slate-800/60 text-slate-400'
+                          }`}
+                        >
+                          {serverState.configured
+                            ? serverState.reachable
+                              ? `Server Online (${serverState.server_name ?? 'DS'})`
+                              : 'Server Unreachable'
+                            : 'DS API Not Configured'}
+                        </span>
+                      )}
+                    </div>
                     <div className="flex flex-wrap items-end gap-3">
                       <div className="min-w-[240px] flex-1">
-                        <label className="mb-1 block font-mono text-[11px] uppercase text-slate-400">
-                          Output Save Name (Written Locally to data/exports/)
-                        </label>
                         <input
                           type="text"
                           value={outputSaveName}
@@ -768,14 +835,39 @@ export function PatchReviewModal() {
                         type="button"
                         onClick={handleExportLocal}
                         disabled={!canRunExport}
-                        className="inline-flex items-center gap-2 rounded border border-emerald-500/60 bg-emerald-500/20 px-4 py-2 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/30 disabled:cursor-not-allowed disabled:opacity-40"
+                        className="inline-flex items-center gap-2 rounded border border-emerald-500/50 bg-emerald-500/15 px-3.5 py-2 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:cursor-not-allowed disabled:opacity-40"
                       >
-                        {exporting ? (
+                        {exporting && exportAction === 'local' ? (
                           <Loader2 className="h-4 w-4 animate-spin" />
                         ) : (
                           <Download className="h-4 w-4" />
                         )}
-                        {exporting ? 'Writing & Verifying...' : 'Export Verified .sav Locally'}
+                        {exporting && exportAction === 'local'
+                          ? 'Writing & Verifying...'
+                          : 'Export Verified .sav Locally'}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleExportAndUpload}
+                        disabled={!canRunExport || !serverConfigured}
+                        title={
+                          !serverConfigured
+                            ? 'Configure Dedicated Server API in Settings to enable direct uploads'
+                            : 'Run 4-layer verification and upload directly to the Dedicated Server with LoadSaveGame=false'
+                        }
+                        className="inline-flex items-center gap-2 rounded border border-cyan-400/70 bg-cyan-500/25 px-4 py-2 font-mono text-xs font-semibold text-cyan-100 shadow-sm transition hover:bg-cyan-500/35 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        {exportAction === 'upload' && (exporting || uploading) ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <CloudUpload className="h-4 w-4" />
+                        )}
+                        {exportAction === 'upload' && uploading
+                          ? 'Uploading to Server...'
+                          : exportAction === 'upload' && exporting
+                            ? 'Verifying & Uploading...'
+                            : 'Export & Upload to Server'}
                       </button>
                     </div>
 
@@ -799,22 +891,95 @@ export function PatchReviewModal() {
                         <ShieldAlert className="h-5 w-5 text-rose-400" />
                       )}
                       <div>
-                        <h3 className="font-mono text-xs font-semibold uppercase text-emerald-200">
-                          4-Layer Verification {lastExport.verified ? 'Passed' : 'Failed'} (Export #{lastExport.export_id})
-                        </h3>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="font-mono text-xs font-semibold uppercase text-emerald-200">
+                            4-Layer Verification {lastExport.verified ? 'Passed' : 'Failed'} (Export #{lastExport.export_id})
+                          </h3>
+                          {lastExportUploadedAs && (
+                            <span className="rounded border border-emerald-400/50 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                              Uploaded as &quot;{lastExportUploadedAs}&quot;
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-slate-300">
                           Round-trip re-parse confirmed chunk EOF alignment, object count, untouched object SHA-256 identity, and semantic validity.
                         </p>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setTab('exports')}
-                      className="rounded border border-cyan-500/40 bg-cyan-500/15 px-3 py-1 font-mono text-xs text-cyan-200 hover:bg-cyan-500/25"
-                    >
-                      Proceed to Local-Client Test Gate
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {lastExport.verified && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUploadExport(
+                              lastExport.export_id,
+                              lastExport.output_save_name,
+                            )
+                          }
+                          disabled={uploading || !serverConfigured}
+                          title={
+                            !serverConfigured
+                              ? 'Configure Dedicated Server API in Settings to enable direct uploads'
+                              : 'Upload this verified export to the Dedicated Server with LoadSaveGame=false'
+                          }
+                          className="inline-flex items-center gap-1.5 rounded border border-cyan-400/60 bg-cyan-500/20 px-3 py-1.5 font-mono text-xs font-semibold text-cyan-100 transition hover:bg-cyan-500/30 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          {uploading && selectedExportId === lastExport.export_id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <CloudUpload className="h-3.5 w-3.5" />
+                          )}
+                          {uploading && selectedExportId === lastExport.export_id
+                            ? 'Uploading...'
+                            : 'Upload to Server'}
+                        </button>
+                      )}
+                      <a
+                        href={api.getPatchExportDownloadUrl(lastExport.export_id)}
+                        download
+                        className="inline-flex items-center gap-1.5 rounded border border-emerald-500/45 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Download .sav
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setTab('exports')}
+                        className="rounded border border-[#243349] bg-[#0e141f] px-3 py-1.5 font-mono text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200"
+                      >
+                        Exports &amp; Upload
+                      </button>
+                    </div>
                   </div>
+
+                  {uploadError && selectedExportId === lastExport.export_id && (
+                    <div className="mt-3 rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300">
+                      Upload error: {uploadError}
+                    </div>
+                  )}
+
+                  {uploadResult && selectedExportId === lastExport.export_id && (
+                    <div
+                      className={`mt-3 rounded border px-3 py-2.5 text-xs ${
+                        uploadResult.status === 'uploaded'
+                          ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-200'
+                          : uploadResult.status === 'blocked'
+                            ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                            : 'border-rose-500/45 bg-rose-500/10 text-rose-200'
+                      }`}
+                    >
+                      <div className="font-mono font-semibold">
+                        Server Upload Status: {uploadResult.status}
+                        {uploadResult.uploaded_as ? ` as "${uploadResult.uploaded_as}"` : ''} (LoadSaveGame=false)
+                      </div>
+                      {uploadResult.message && <div className="mt-1">{uploadResult.message}</div>}
+                      {uploadResult.status === 'uploaded' && (
+                        <div className="mt-1 text-[11px] opacity-85">
+                          {uploadResult.is_edited_save_notice}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
                   <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2">
                     {(lastExport.verification_checks ?? []).map((chk) => (
@@ -1245,7 +1410,7 @@ export function PatchReviewModal() {
                 <div className="rounded border border-dashed border-[#1e2a3d] bg-[#0b1019] p-8 text-center">
                   <p className="text-sm text-slate-300">No verified local exports recorded yet.</p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Export a verified .sav locally from the Staged tab first.
+                    Export a verified .sav locally from the Staged Patches tab first.
                   </p>
                 </div>
               ) : (
@@ -1267,8 +1432,8 @@ export function PatchReviewModal() {
                       >
                         {exportsList.map((exp) => (
                           <option key={exp.id} value={exp.id}>
-                            #{exp.id} {exp.output_save_name} ({exp.verified ? 'Verified' : 'Failed'},{' '}
-                            {exp.local_client_tested ? 'Local-Tested' : 'Awaiting Local Test'})
+                            #{exp.id} {exp.output_save_name} ({exp.verified ? '4-Layer Verified' : 'Failed'}
+                            {exp.uploaded_as ? `, Uploaded as ${exp.uploaded_as}` : ''})
                           </option>
                         ))}
                       </select>
@@ -1278,7 +1443,7 @@ export function PatchReviewModal() {
                   {/* Selected export details */}
                   <div className="rounded border border-[#1e2a3d] bg-[#0b1019] p-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <FileCheck2 className="h-4 w-4 text-emerald-400" />
                         <span className="font-mono text-xs font-semibold text-slate-100">
                           {activeExportRecord.output_save_name}
@@ -1287,7 +1452,7 @@ export function PatchReviewModal() {
                           ({formatRelativeAge(activeExportRecord.created_at)})
                         </span>
                       </div>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span
                           className={`rounded border px-2 py-0.5 font-mono text-[10px] uppercase ${
                             activeExportRecord.verified
@@ -1297,109 +1462,74 @@ export function PatchReviewModal() {
                         >
                           {activeExportRecord.verified ? '4-Layer Verified' : 'Unverified'}
                         </span>
-                        <span
-                          className={`rounded border px-2 py-0.5 font-mono text-[10px] uppercase ${
-                            activeExportRecord.local_client_tested
-                              ? 'border-cyan-500/40 bg-cyan-500/15 text-cyan-300'
-                              : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
-                          }`}
+                        {activeExportRecord.uploaded_as && (
+                          <span className="rounded border border-emerald-400/50 bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-200">
+                            Uploaded as &quot;{activeExportRecord.uploaded_as}&quot;
+                          </span>
+                        )}
+                        <a
+                          href={api.getPatchExportDownloadUrl(activeExportRecord.id)}
+                          download
+                          className="inline-flex items-center gap-1.5 rounded border border-emerald-500/45 bg-emerald-500/15 px-2.5 py-1 font-mono text-[11px] font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
                         >
-                          {activeExportRecord.local_client_tested
-                            ? 'Local Windows Tested'
-                            : 'Offline Test Required'}
-                        </span>
+                          <Download className="h-3.5 w-3.5" />
+                          Download .sav
+                        </a>
                       </div>
                     </div>
 
                     <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2 font-mono text-[11px]">
-                      <div className="rounded border border-[#1a2538] bg-[#080c12] px-2.5 py-2">
-                        <div className="text-[10px] uppercase text-slate-500">Patched Local .sav</div>
-                        <div className="mt-0.5 break-all text-emerald-300">{activeExportRecord.output_path}</div>
-                      </div>
-                      <div className="rounded border border-[#1a2538] bg-[#080c12] px-2.5 py-2">
-                        <div className="text-[10px] uppercase text-slate-500">Original Backup .sav</div>
-                        <div className="mt-0.5 break-all text-slate-300">{activeExportRecord.backup_path}</div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Step 1: Mandatory Offline Local-Client Test Gate */}
-                  <div className="rounded border border-amber-500/40 bg-amber-950/15 p-4">
-                    <div className="flex items-center gap-2 font-mono text-xs font-semibold uppercase text-amber-300">
-                      <ShieldCheck className="h-4 w-4" />
-                      <span>Mandatory Gate: Manual Offline Local-Client Test</span>
-                    </div>
-                    <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
-                      Before any server upload is unlocked, copy{' '}
-                      <code className="font-mono text-amber-200">{activeExportRecord.output_path}</code>{' '}
-                      to your local Windows Satisfactory save directory, load it offline in the local game client, and verify that all edited trains, timetables, and platforms behave as expected.
-                    </p>
-
-                    {activeExportRecord.local_client_tested ? (
-                      <div className="mt-3 flex items-center gap-2 rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-200">
-                        <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                        <span>
-                          Verified offline in local Windows client. Optional Server Upload is now unlocked below.
-                        </span>
-                      </div>
-                    ) : (
-                      <div className="mt-3 space-y-2.5">
-                        <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-100">
-                          <input
-                            type="checkbox"
-                            checked={localTestChecked}
-                            onChange={(e) => setLocalTestChecked(e.target.checked)}
-                            className="h-4 w-4 rounded accent-amber-500"
-                          />
-                          <span>
-                            I loaded this exported .sav offline in my local Windows Satisfactory client and verified it cleanly.
-                          </span>
-                        </label>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <input
-                            type="text"
-                            value={localTestNotes}
-                            onChange={(e) => setLocalTestNotes(e.target.value)}
-                            placeholder="Optional test notes (e.g. checked HMF train docking & stop order)"
-                            className="min-w-[240px] flex-1 rounded border border-[#1e2a3d] bg-[#080c12] px-3 py-1.5 text-xs text-slate-100 focus:border-amber-500/50 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={handleMarkTested}
-                            disabled={!localTestChecked || !activeExportRecord.verified || markingTested}
-                            className="inline-flex items-center gap-1.5 rounded border border-amber-500/50 bg-amber-500/20 px-3.5 py-1.5 font-mono text-xs font-semibold text-amber-200 hover:bg-amber-500/30 disabled:cursor-not-allowed disabled:opacity-40"
-                          >
-                            {markingTested ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                            )}
-                            Mark Tested in Local Client
-                          </button>
+                      <div className="flex items-center justify-between gap-2 rounded border border-[#1a2538] bg-[#080c12] px-2.5 py-2">
+                        <div className="min-w-0">
+                          <div className="text-[10px] uppercase text-slate-500">Patched Local .sav</div>
+                          <div className="mt-0.5 break-all text-emerald-300">{activeExportRecord.output_path}</div>
                         </div>
-                        {markTestedError && (
-                          <div className="font-mono text-xs text-rose-300">{markTestedError}</div>
-                        )}
+                        <button
+                          type="button"
+                          onClick={() => copyToClipboard(activeExportRecord.output_path)}
+                          className="shrink-0 rounded border border-[#1e2a3d] p-1 text-slate-400 hover:text-slate-100"
+                          title="Copy output path"
+                        >
+                          {copiedPath === activeExportRecord.output_path ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
                       </div>
-                    )}
+                      <div className="flex items-center justify-between gap-2 rounded border border-[#1a2538] bg-[#080c12] px-2.5 py-2">
+                        <div className="min-w-0">
+                          <div className="text-[10px] uppercase text-slate-500">Original Backup .sav</div>
+                          <div className="mt-0.5 break-all text-slate-300">{activeExportRecord.backup_path}</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => copyToClipboard(activeExportRecord.backup_path)}
+                          className="shrink-0 rounded border border-[#1e2a3d] p-1 text-slate-400 hover:text-slate-100"
+                          title="Copy backup path"
+                        >
+                          {copiedPath === activeExportRecord.backup_path ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
-                  {/* Step 2: Optional Upload to Server (LoadSaveGame=false) */}
+                  {/* Direct Upload to Dedicated Server (LoadSaveGame=false) */}
                   <div
                     className={`rounded border p-4 ${
-                      activeExportRecord.verified && activeExportRecord.local_client_tested
+                      activeExportRecord.verified
                         ? 'border-cyan-500/40 bg-cyan-950/15'
                         : 'border-[#1e2a3d] bg-[#0a0f18] opacity-75'
                     }`}
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2 font-mono text-xs font-semibold uppercase text-cyan-300">
-                        {activeExportRecord.verified && activeExportRecord.local_client_tested ? (
-                          <CloudUpload className="h-4 w-4" />
-                        ) : (
-                          <Lock className="h-4 w-4 text-slate-400" />
-                        )}
-                        <span>Optional: Upload to Dedicated Server (LoadSaveGame=false)</span>
+                        <CloudUpload className="h-4 w-4" />
+                        <span>Upload to Dedicated Server (LoadSaveGame=false)</span>
                       </div>
                       {serverState && (
                         <span
@@ -1418,15 +1548,15 @@ export function PatchReviewModal() {
                       )}
                     </div>
 
-                    {!activeExportRecord.local_client_tested ? (
-                      <p className="mt-2 font-mono text-xs text-slate-400">
-                        Locked until you complete the Manual Offline Local-Client Test Gate above.
+                    {!activeExportRecord.verified ? (
+                      <p className="mt-2 font-mono text-xs text-rose-300">
+                        This export did not pass 4-layer automated verification and cannot be uploaded to the Dedicated Server.
                       </p>
                     ) : (
                       <div className="mt-3 space-y-3">
                         <p className="text-xs text-slate-300">
-                          Uploads to a collision-checked brand-new save name with{' '}
-                          <code className="font-mono text-cyan-300">LoadSaveGame: false</code>. LoadGame is never invoked automatically; load the save manually from the in-game Server Manager when ready.
+                          Uploads this 4-layer verified save to a collision-checked brand-new save name with{' '}
+                          <code className="font-mono text-cyan-300">LoadSaveGame: false</code>. Existing server saves are never overwritten and LoadGame is never invoked automatically; load the save manually from the in-game Server Manager when ready.
                         </p>
                         <div className="flex flex-wrap items-end gap-3">
                           <div className="min-w-[220px] flex-1">
@@ -1442,13 +1572,19 @@ export function PatchReviewModal() {
                           </div>
                           <button
                             type="button"
-                            onClick={handleUploadToServer}
+                            onClick={() =>
+                              handleUploadExport(activeExportRecord.id, uploadTargetName)
+                            }
                             disabled={
-                              !confirmServerWrite ||
                               !uploadTargetName.trim() ||
                               uploading ||
                               !activeExportRecord.verified ||
-                              !activeExportRecord.local_client_tested
+                              !serverConfigured
+                            }
+                            title={
+                              !serverConfigured
+                                ? 'Configure Dedicated Server API in Settings to enable direct uploads'
+                                : 'Upload directly to Dedicated Server with collision check and LoadSaveGame=false'
                             }
                             className="inline-flex items-center gap-1.5 rounded border border-cyan-500/60 bg-cyan-500/20 px-4 py-1.5 font-mono text-xs font-semibold text-cyan-200 hover:bg-cyan-500/30 disabled:cursor-not-allowed disabled:opacity-40"
                           >
@@ -1457,21 +1593,9 @@ export function PatchReviewModal() {
                             ) : (
                               <CloudUpload className="h-3.5 w-3.5" />
                             )}
-                            Upload to Server (LoadSaveGame=false)
+                            {uploading ? 'Uploading...' : 'Upload to Server (LoadSaveGame=false)'}
                           </button>
                         </div>
-
-                        <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
-                          <input
-                            type="checkbox"
-                            checked={confirmServerWrite}
-                            onChange={(e) => setConfirmServerWrite(e.target.checked)}
-                            className="h-3.5 w-3.5 rounded accent-cyan-500"
-                          />
-                          <span>
-                            Confirm uploading this locally verified save to the Dedicated Server without auto-loading it.
-                          </span>
-                        </label>
 
                         {uploadError && (
                           <div className="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300">
@@ -1480,15 +1604,25 @@ export function PatchReviewModal() {
                         )}
 
                         {uploadResult && (
-                          <div className="rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-200">
+                          <div
+                            className={`rounded border px-3 py-2.5 text-xs ${
+                              uploadResult.status === 'uploaded'
+                                ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                                : uploadResult.status === 'blocked'
+                                  ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                                  : 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                            }`}
+                          >
                             <div className="font-mono font-semibold">
                               Upload Status: {uploadResult.status}
                               {uploadResult.uploaded_as ? ` as "${uploadResult.uploaded_as}"` : ''} (LoadSaveGame=false)
                             </div>
                             {uploadResult.message && <div className="mt-1">{uploadResult.message}</div>}
-                            <div className="mt-1 text-[11px] text-emerald-200/80">
-                              {uploadResult.is_edited_save_notice}
-                            </div>
+                            {uploadResult.status === 'uploaded' && (
+                              <div className="mt-1 text-[11px] opacity-85">
+                                {uploadResult.is_edited_save_notice}
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

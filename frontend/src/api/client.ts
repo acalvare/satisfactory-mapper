@@ -368,6 +368,10 @@ function makeFileFormData(file: File): FormData {
   return fd;
 }
 
+export function getPatchExportDownloadUrl(exportId: number): string {
+  return `/api/patch/exports/${encodeURIComponent(String(exportId))}/download`;
+}
+
 export const api = {
   // World, Health, Snapshots & Settings
   getHealth: (signal?: AbortSignal) =>
@@ -521,6 +525,8 @@ export const api = {
 
   listPatchExports: (signal?: AbortSignal) =>
     requestJson<ExportAuditListResponse>('/api/patch/exports', { signal }),
+
+  getPatchExportDownloadUrl: (exportId: number) => getPatchExportDownloadUrl(exportId),
 
   markExportTested: (exportId: number, body: MarkTestedRequest, signal?: AbortSignal) =>
     requestJson<ExportAuditRecord>(

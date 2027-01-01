@@ -435,11 +435,20 @@ def test_patch_preview_export_roundtrip_and_mark_tested(
     assert pp is not None
     assert pp.is_in_load_mode is target_flip_mode
 
-    # 4. GET /api/patch/exports & POST /api/patch/exports/{id}/mark-tested
+    # 4. GET /api/patch/exports, GET /api/patch/exports/{id}/download, and mark-tested
     r_exps = client.get("/api/patch/exports")
     assert r_exps.status_code == 200, r_exps.text
     exps_list = ExportAuditListResponse.model_validate(r_exps.json())
     assert any(rec.id == exp.export_id for rec in exps_list.exports)
+
+    r_dl = client.get(f"/api/patch/exports/{exp.export_id}/download")
+    assert r_dl.status_code == 200, r_dl.text
+    assert r_dl.headers.get("content-type", "").startswith("application/octet-stream")
+    assert "qa_integration_surgical_patch.sav" in r_dl.headers.get("content-disposition", "")
+    assert r_dl.content == out_path.read_bytes()
+
+    r_dl_404 = client.get("/api/patch/exports/999999/download")
+    assert r_dl_404.status_code == 404
 
     r_mark = client.post(
         f"/api/patch/exports/{exp.export_id}/mark-tested",

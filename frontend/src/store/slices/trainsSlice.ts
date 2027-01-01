@@ -21,6 +21,7 @@ export interface TrainsSlice {
   stageOperationsBatch: (snapshotId: number, ops: StagedPatchOperation[]) => void;
   removeStagedOperation: (index: number) => void;
   clearStagedOperations: () => void;
+  clearStagedQueueOnly: () => void;
   rebaseStagedSnapshot: (snapshotId: number) => void;
   setPatchReviewOpen: (open: boolean) => void;
   setOptimizerMode: (mode: 'cyclic' | 'car_simulated') => void;
@@ -100,6 +101,11 @@ export const createTrainsSlice: StateCreator<TrainsSlice, [], [], TrainsSlice> =
       stagedSourceSnapshotId: null,
       stagedOperations: [],
       patchReviewOpen: false,
+    }),
+  clearStagedQueueOnly: () =>
+    set({
+      stagedSourceSnapshotId: null,
+      stagedOperations: [],
     }),
   rebaseStagedSnapshot: (snapshotId) =>
     set((state) => ({

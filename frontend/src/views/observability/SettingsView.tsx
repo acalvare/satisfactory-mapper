@@ -1208,6 +1208,8 @@ export function SettingsView() {
                   Manual Server Save Trigger (Requires Explicit Confirmation)
                 </div>
                 <p className="mt-1 text-xs text-slate-400">
+                  Creates a fresh snapshot of the server&apos;s current live world state (does not
+                  apply staged patches; use Patch Review to export and upload patched saves).
                   Instructs the Dedicated Server HTTPS API to execute{' '}
                   <code className="font-mono text-slate-300">SaveGame</code> with a brand-new save
                   name. Never called automatically.

@@ -294,8 +294,8 @@ class ServerUploadRequest(BaseModel):
     export_id: int
     target_save_name: str = Field(..., min_length=1, max_length=128)
     confirm_local_client_tested: bool = Field(
-        ...,
-        description="Must be true; export must also be marked local_client_tested in audit DB.",
+        default=False,
+        description="Optional backwards-compatibility flag; 4-layer automated verification is enforced by the server.",
     )
     confirm_server_write: bool = True
 
