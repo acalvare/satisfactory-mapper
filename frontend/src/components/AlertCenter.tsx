@@ -127,6 +127,7 @@ const ALERT_CODE_LABELS: Record<string, string> = {
   MACHINE_STARVING: 'Starving',
   MACHINE_BACK_PRESSURED: 'Backed Up',
   POWER_DEFICIT: 'Power Deficit',
+  POWER_DEFICIT_INFERRED: 'Power Deficit',
   POWER_CIRCUIT_DEFICIT: 'Power Deficit',
   FACTORY_UNPOWERED: 'Unpowered',
   UNPOWERED_MACHINE: 'Unpowered',
@@ -159,7 +160,11 @@ function humanizeAlertCode(code: string, category?: string): string {
 }
 
 function cleanDiagnosisCopy(text: string): string {
-  return text.replace(/([a-zA-Z])m3\/min\b/g, '$1 m3/min').trim();
+  return text
+    .replace(/([a-zA-Z])m3\/min\b/g, '$1 m3/min')
+    .replace(/\bpower deficit inferred\b/gi, 'Power Deficit')
+    .replace(/\bdeficit inferred\b/gi, 'estimated deficit')
+    .trim();
 }
 
 function deduplicateDiagnosis(
@@ -201,32 +206,63 @@ function MiniManifoldHeatStrip({ hops }: { hops: ManifoldHeatHop[] }) {
   const ordered = [...hops].sort((a, b) => a.hop_index - b.hop_index);
   if (ordered.length === 0) return null;
 
+  const isTrimmed = ordered.length > 10;
+  const head = isTrimmed ? ordered.slice(0, 2) : ordered;
+  const middle = isTrimmed ? ordered.slice(2, ordered.length - 6) : [];
+  const tail = isTrimmed ? ordered.slice(-6) : [];
+
+  const middleAllFull =
+    middle.length > 0 && middle.every((h) => Math.round(h.efficiency_pct) >= 98);
+  const middleMinEff =
+    middle.length > 0
+      ? Math.round(Math.min(...middle.map((h) => h.efficiency_pct)))
+      : 100;
+  const middleMaxEff =
+    middle.length > 0
+      ? Math.round(Math.max(...middle.map((h) => h.efficiency_pct)))
+      : 100;
+  const middleTooltip =
+    middle.length > 0
+      ? `Hops #${middle[0].hop_index}-#${middle[middle.length - 1].hop_index}: ${
+          middleMinEff === middleMaxEff
+            ? `${middleMinEff}% eff`
+            : `${middleMinEff}%-${middleMaxEff}% eff`
+        }`
+      : '';
+
+  const renderPill = (hop: ManifoldHeatHop) => {
+    const effRounded = Math.round(hop.efficiency_pct);
+    const bufFormatted = formatCompactMetric(hop.fluid_buffer_m3);
+    const tooltip = `#${hop.hop_index} ${hop.recipe_name || 'Machine'}: ${effRounded}% eff, ${bufFormatted} m3 buffer`;
+    return (
+      <span
+        key={`${hop.actor_id}-${hop.hop_index}`}
+        title={tooltip}
+        className={`cad-num inline-flex min-w-[22px] cursor-help items-center justify-center rounded border px-1 py-0.25 font-mono text-[9px] font-semibold leading-tight ${getHeatStripPillClass(hop.efficiency_pct)}`}
+      >
+        {effRounded}
+      </span>
+    );
+  };
+
   return (
     <div
       onClick={(e) => e.stopPropagation()}
       className="mt-1.5 flex flex-wrap items-center gap-1"
-      title="Manifold efficiency from feed to tail"
+      title="Manifold efficiency from feed to dead-end tail"
     >
       <Droplets className="mr-0.5 h-3 w-3 shrink-0 text-cyan-400" />
-      {ordered.slice(0, 14).map((hop) => {
-        const effRounded = Math.round(hop.efficiency_pct);
-        const bufFormatted = formatCompactMetric(hop.fluid_buffer_m3);
-        const tooltip = `#${hop.hop_index} ${hop.recipe_name || 'Machine'}: ${effRounded}% eff, ${bufFormatted} m3 buffer`;
-        return (
-          <span
-            key={`${hop.actor_id}-${hop.hop_index}`}
-            title={tooltip}
-            className={`cad-num inline-flex min-w-[22px] cursor-help items-center justify-center rounded border px-1 py-0.25 font-mono text-[9px] font-semibold leading-tight ${getHeatStripPillClass(hop.efficiency_pct)}`}
-          >
-            {effRounded}
-          </span>
-        );
-      })}
-      {ordered.length > 14 && (
-        <span className="font-mono text-[9px] text-slate-500">
-          +{ordered.length - 14}
+      <span className="mr-0.5 font-mono text-[9px] text-slate-500">Feed -&gt; Tail</span>
+      {head.map(renderPill)}
+      {isTrimmed && middle.length > 0 && (
+        <span
+          title={middleTooltip}
+          className="cad-num inline-flex cursor-help items-center rounded border border-[#243349] bg-[#0b1220] px-1.5 py-0.25 font-mono text-[9px] text-slate-400"
+        >
+          ... +{middle.length} {middleAllFull ? '@ 100%' : `(${middleMinEff}%+)`}
         </span>
       )}
+      {tail.map(renderPill)}
     </div>
   );
 }
@@ -238,7 +274,7 @@ function ManifoldHeatStrip({ hops }: { hops: ManifoldHeatHop[] }) {
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="mt-2.5 rounded-md border border-cyan-500/25 bg-[#0a121f] px-3 py-2"
+      className="mt-2 rounded-md border border-cyan-500/25 bg-[#0a121f] px-2.5 py-1.5"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
@@ -249,7 +285,7 @@ function ManifoldHeatStrip({ hops }: { hops: ManifoldHeatHop[] }) {
           Feed -&gt; Dead-End Tail (hover hop for buffer)
         </span>
       </div>
-      <div className="mt-2 flex flex-wrap items-center gap-1">
+      <div className="mt-1.5 flex flex-wrap items-center gap-1">
         {ordered.map((hop) => {
           const effRounded = Math.round(hop.efficiency_pct);
           const bufFormatted = formatCompactMetric(hop.fluid_buffer_m3);
@@ -258,7 +294,7 @@ function ManifoldHeatStrip({ hops }: { hops: ManifoldHeatHop[] }) {
             <span
               key={`${hop.actor_id}-${hop.hop_index}`}
               title={tooltip}
-              className={`cad-num inline-flex min-w-[28px] cursor-help items-center justify-center rounded border px-1 py-0.5 font-mono text-[10px] font-semibold ${getHeatStripPillClass(hop.efficiency_pct)}`}
+              className={`cad-num inline-flex min-w-[26px] cursor-help items-center justify-center rounded border px-1 py-0.5 font-mono text-[10px] font-semibold ${getHeatStripPillClass(hop.efficiency_pct)}`}
             >
               {effRounded}
             </span>
@@ -278,10 +314,10 @@ function FuelBudgetDiagnosticCard({ summary }: { summary: FuelBudgetSummary }) {
   return (
     <div
       onClick={(e) => e.stopPropagation()}
-      className="mt-2.5 space-y-2 rounded-md border border-fuchsia-500/35 bg-[#130d1c] px-3 py-2.5"
+      className="mt-2 space-y-1.5 rounded-md border border-fuchsia-500/35 bg-[#130d1c] px-2.5 py-2"
     >
       {/* Wasted Fuel & MW Metric Strip */}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px]">
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[11px]">
         <span className="inline-flex items-center gap-1 font-semibold text-amber-200">
           <Flame className="h-3.5 w-3.5 text-fuchsia-400" />
           Wasting ~{formatCompactMetric(summary.wasted_fuel_per_min)} {fuelName}/min
@@ -303,7 +339,7 @@ function FuelBudgetDiagnosticCard({ summary }: { summary: FuelBudgetSummary }) {
 
       {/* Shared PipeNet Fuel-Theft Callout */}
       {sharedPipes.length > 0 && (
-        <div className="flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 font-mono text-[11px] text-amber-200">
+        <div className="flex items-center gap-1.5 rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 font-mono text-[11px] text-amber-200">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-400" />
           <span>
             Shares PipeNet {sharedPipeList}
@@ -317,7 +353,7 @@ function FuelBudgetDiagnosticCard({ summary }: { summary: FuelBudgetSummary }) {
       )}
 
       {/* Fuel Budget Split Box */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[#2b223d] bg-[#0b0e18] px-2.5 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-[#2b223d] bg-[#0b0e18] px-2 py-1.5">
         <div className="font-mono text-[11px] text-slate-200">
           <span className="font-semibold text-slate-100">
             {summary.total_built_gens} built vs {summary.max_supported_gens} max supported
@@ -1148,7 +1184,10 @@ export function AlertCenter() {
   };
 
   // Single unified footer action row: merges Show Fix in 3D / Open 3D so they never both appear
-  const renderFooterActions = (alert: ActionableAlertItem) => {
+  const renderFooterActions = (
+    alert: ActionableAlertItem,
+    options?: { omitPrimary3D?: boolean },
+  ) => {
     const isBusy = mutingFingerprint === alert.fingerprint;
     const showReasonBox = reasonDraftFor === alert.fingerprint;
     const factoryId =
@@ -1162,12 +1201,12 @@ export function AlertCenter() {
         ? alert.related_circuit_id
         : null;
     const fixOverlayId = alert.fix_overlay_id ?? null;
-    const canShowFixIn3D = Boolean(fixOverlayId && factoryId);
+    const canShowFixIn3D = Boolean(!options?.omitPrimary3D && fixOverlayId && factoryId);
     const canHighlightItemIn3D = Boolean(
-      !canShowFixIn3D && alert.highlight_item_class && factoryId,
+      !options?.omitPrimary3D && !canShowFixIn3D && alert.highlight_item_class && factoryId,
     );
     const canOpen3DFallback = Boolean(
-      !canShowFixIn3D && !canHighlightItemIn3D && factoryId,
+      !options?.omitPrimary3D && !canShowFixIn3D && !canHighlightItemIn3D && factoryId,
     );
     const hasQuickFix = Boolean(alert.quick_fix_op);
     const canShowOnMap = Boolean(
@@ -1183,7 +1222,7 @@ export function AlertCenter() {
       <>
         <div
           onClick={(e) => e.stopPropagation()}
-          className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] pt-2.5"
+          className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[#1e2a3d] pt-2"
         >
           <div className="flex flex-wrap items-center gap-1.5">
             {canShowFixIn3D && factoryId && fixOverlayId && (
@@ -1483,6 +1522,12 @@ export function AlertCenter() {
     );
     const fuelBudget = alert.fuel_budget_summary ?? null;
     const heatStrip = alert.manifold_heat_strip ?? [];
+    const headerFactoryId =
+      alert.related_factory_id ??
+      (alert.entity_type === 'factory' ? alert.entity_id : null);
+    const hasHeader3DCta = Boolean(
+      isExpanded && headerFactoryId && (alert.fix_overlay_id || alert.highlight_item_class),
+    );
 
     return (
       <article
@@ -1493,10 +1538,10 @@ export function AlertCenter() {
             : undefined
         }
         className={`cad-surface rounded-md border-l-2 transition-colors hover:border-[#2c3f5c] ${getSeverityBorderAccent(alert.severity)} ${
-          isExpanded ? 'p-3.5' : 'cursor-pointer px-3.5 py-2.5'
+          isExpanded ? 'p-3' : 'cursor-pointer px-3.5 py-2.5'
         } ${alert.muted ? 'opacity-65' : ''}`}
       >
-        {/* Top Row: Rank + max 3 high-signal badges + Expand/Collapse toggle */}
+        {/* Top Row: Rank + max 3 high-signal badges + Primary 3D CTA (when expanded) + Expand/Collapse toggle */}
         <div className="flex items-start justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <span
@@ -1511,28 +1556,31 @@ export function AlertCenter() {
             })}
           </div>
 
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleTopFixExpanded(alert.fingerprint, isExpanded);
-            }}
-            aria-expanded={isExpanded}
-            className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white"
-            title={isExpanded ? 'Collapse fix details' : 'Expand fix details'}
-          >
-            {isExpanded ? (
-              <>
-                <ChevronDown className="h-3 w-3 text-cyan-300" />
-                Less
-              </>
-            ) : (
-              <>
-                <ChevronRight className="h-3 w-3 text-slate-400" />
-                Details
-              </>
-            )}
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {hasHeader3DCta && renderPrimaryQuickAction(alert)}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleTopFixExpanded(alert.fingerprint, isExpanded);
+              }}
+              aria-expanded={isExpanded}
+              className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0b1019] px-1.5 py-0.5 font-mono text-[10px] text-slate-300 hover:border-slate-500 hover:text-white"
+              title={isExpanded ? 'Collapse fix details' : 'Expand fix details'}
+            >
+              {isExpanded ? (
+                <>
+                  <ChevronDown className="h-3 w-3 text-cyan-300" />
+                  Less
+                </>
+              ) : (
+                <>
+                  <ChevronRight className="h-3 w-3 text-slate-400" />
+                  Details
+                </>
+              )}
+            </button>
+          </div>
         </div>
 
         {/* Collapsed Scannable Summary Row (#2+ by default) */}
@@ -1570,10 +1618,10 @@ export function AlertCenter() {
         ) : (
           <>
             {/* Expanded Full Details (#1 by default) */}
-            <h3 className="mt-2 text-sm font-semibold text-slate-100">{alert.title}</h3>
+            <h3 className="mt-1.5 text-sm font-semibold text-slate-100">{alert.title}</h3>
 
             {referencedStation && (
-              <div className="mt-1.5">
+              <div className="mt-1">
                 <StationPill
                   station={referencedStation}
                   size="sm"
@@ -1587,17 +1635,17 @@ export function AlertCenter() {
             )}
 
             {alert.muted && (alert.mute_reason || alert.muted_until) && (
-              <div className="mt-2 rounded bg-[#0b1019] px-2.5 py-1.5 font-mono text-[10px] text-slate-400">
+              <div className="mt-1.5 rounded bg-[#0b1019] px-2.5 py-1 font-mono text-[10px] text-slate-400">
                 {alert.mute_reason && <span>Reason: {alert.mute_reason}. </span>}
                 {alert.muted_until && <span>Until: {alert.muted_until}</span>}
               </div>
             )}
 
             {/* Deduplicated Root-Cause Diagnosis Callout */}
-            <div className="mt-2.5 rounded border border-cyan-500/25 border-l-2 border-l-cyan-400 bg-[#0c1421] px-3 py-2.5">
+            <div className="mt-2 rounded border border-cyan-500/25 border-l-2 border-l-cyan-400 bg-[#0c1421] px-2.5 py-2">
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
-                  <Stethoscope className="h-3.5 w-3.5" />
+                  <Stethoscope className="h-3 w-3" />
                   Root-Cause Diagnosis
                 </span>
                 <span
@@ -1607,7 +1655,7 @@ export function AlertCenter() {
                   Priority {roundedScore}/100
                 </span>
               </div>
-              <p className="mt-1.5 text-xs leading-relaxed text-slate-100">
+              <p className="mt-1 text-xs leading-snug text-slate-100">
                 {primaryCalloutText}
               </p>
             </div>
@@ -1617,16 +1665,16 @@ export function AlertCenter() {
 
             {/* Numbered Recommended Actions */}
             {recommendedActions.length > 0 && (
-              <div className="mt-2.5">
+              <div className="mt-2">
                 <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
-                  <ListChecks className="h-3.5 w-3.5" />
+                  <ListChecks className="h-3 w-3" />
                   Recommended Actions
                 </div>
-                <ol className="mt-1.5 space-y-1.5">
+                <ol className="mt-1 space-y-1">
                   {recommendedActions.map((step, idx) => (
                     <li
                       key={`${alert.fingerprint}-triage-step-${idx}`}
-                      className="flex items-start gap-2 rounded border border-[#1a2536] bg-[#0b111c] px-2.5 py-1.5 text-xs leading-relaxed text-slate-300"
+                      className="flex items-start gap-2 rounded border border-[#1a2536] bg-[#0b111c] px-2 py-1 text-[11px] leading-snug text-slate-300"
                     >
                       <span className="cad-num mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border border-amber-500/40 bg-amber-500/10 font-mono text-[10px] font-semibold text-amber-200">
                         {idx + 1}
@@ -1642,7 +1690,7 @@ export function AlertCenter() {
             {renderDownstreamSubPanel(incident)}
 
             {/* Unified Deep-Link, 3D Fix & Snooze / Mute Footer */}
-            {renderFooterActions(alert)}
+            {renderFooterActions(alert, { omitPrimary3D: hasHeader3DCta })}
           </>
         )}
       </article>
@@ -2015,7 +2063,7 @@ export function AlertCenter() {
     >
       <div className="cad-panel flex h-full w-full max-w-2xl flex-col border-l border-[#1e2a3d] shadow-2xl">
         {/* Header */}
-        <div className="border-b border-[#1e2a3d] bg-[#0b1019] px-5 py-3.5">
+        <div className="border-b border-[#1e2a3d] bg-[#0b1019] px-4 py-2.5">
           <div className="flex items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <div className="flex h-8 w-8 items-center justify-center rounded border border-rose-500/40 bg-rose-500/10 text-rose-400">
@@ -2096,7 +2144,7 @@ export function AlertCenter() {
 
           {/* Mode Switcher: Top Fixes (Root Causes) vs All Raw Alerts */}
           <div
-            className="mt-3 grid grid-cols-2 gap-1 rounded-md border border-[#1e2a3d] bg-[#070b11] p-1"
+            className="mt-2 grid grid-cols-2 gap-1 rounded-md border border-[#1e2a3d] bg-[#070b11] p-1"
             role="tablist"
             aria-label="Alert Center view mode"
           >
@@ -2174,7 +2222,7 @@ export function AlertCenter() {
           )}
 
           {/* Filter & Toggles Toolbar */}
-          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <div className="mt-2 flex flex-wrap items-center gap-2">
             <div className="relative min-w-[180px] flex-1">
               <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-500" />
               <input
@@ -2214,7 +2262,7 @@ export function AlertCenter() {
           </div>
 
           {/* Category Filter Chips */}
-          <div className="mt-2.5 flex flex-wrap gap-1">
+          <div className="mt-2 flex flex-wrap gap-1">
             {CATEGORIES.map((cat) => (
               <button
                 key={cat}
@@ -2233,7 +2281,7 @@ export function AlertCenter() {
         </div>
 
         {/* Body */}
-        <div className="flex-1 space-y-5 overflow-y-auto p-5">
+        <div className="flex-1 space-y-3.5 overflow-y-auto p-4">
           {error && (
             <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
               {error}

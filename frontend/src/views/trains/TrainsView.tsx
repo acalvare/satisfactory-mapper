@@ -560,7 +560,7 @@ export function TrainsView() {
           </span>
         </aside>
       ) : (
-      <aside className="flex w-72 shrink-0 flex-col border-r border-[#1e2a3d] bg-[#0b1019]">
+      <aside className="flex w-64 shrink-0 flex-col border-r border-[#1e2a3d] bg-[#0b1019]">
         <div className="space-y-2.5 border-b border-[#1e2a3d] p-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -600,7 +600,7 @@ export function TrainsView() {
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search train, consist, diagnostic..."
+              placeholder="Search trains or routes..."
               className="w-full rounded border border-[#1e2a3d] bg-[#0e141f] py-1.5 pl-8 pr-7 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-amber-500/50 focus:outline-none"
             />
             {searchQuery && (
@@ -874,12 +874,15 @@ export function TrainsView() {
                       {trainDetail.consist}
                     </span>
                     {trainDetail.is_push_pull && (
-                      <span className="rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-indigo-300">
+                      <span
+                        className="whitespace-nowrap rounded border border-indigo-500/40 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] uppercase text-indigo-300"
+                        title="Push-pull consist with lead and rear locomotives"
+                      >
                         Push-Pull
                       </span>
                     )}
-                    {trainDetail.has_rear_loco && (
-                      <span className="rounded border border-slate-600/60 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+                    {trainDetail.has_rear_loco && !trainDetail.is_push_pull && (
+                      <span className="whitespace-nowrap rounded border border-slate-600/60 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
                         Rear Loco
                       </span>
                     )}
@@ -980,7 +983,7 @@ export function TrainsView() {
             </header>
 
             {/* Scrollable Inspector Body */}
-            <div className="flex-1 space-y-5 overflow-y-auto p-5">
+            <div className="flex-1 space-y-4 overflow-y-auto p-4">
               {/* Metrics Strip (always visible in Inspector tab) */}
               {inspectorTab === 'inspector' && (
                 <>
@@ -1133,11 +1136,11 @@ export function TrainsView() {
                       </div>
                     </div>
 
-                    <div className="overflow-x-auto p-3">
+                    <div className="overflow-x-auto p-2.5">
                       <table className="w-full border-collapse text-left">
                         <thead>
                           <tr>
-                            <th className="w-48 border border-[#1e2a3d] bg-[#0e1522] p-2.5 align-bottom font-mono text-[10px] uppercase text-slate-400">
+                            <th className="w-44 border border-[#1e2a3d] bg-[#0e1522] px-2 py-2 align-bottom font-mono text-[10px] uppercase text-slate-400">
                               Stop / Station Bays
                             </th>
                             {(trainDetail.vehicles ?? []).map((veh) => {
@@ -1152,8 +1155,8 @@ export function TrainsView() {
                               return (
                                 <th
                                   key={veh.actor_id}
-                                  className={`border border-[#1e2a3d] bg-[#0e1522] p-2 align-top ${
-                                    isLoco ? 'w-28 min-w-[100px] max-w-[116px]' : 'min-w-[140px]'
+                                  className={`border border-[#1e2a3d] bg-[#0e1522] px-2 py-1.5 align-top ${
+                                    isLoco ? 'w-24 min-w-[88px] max-w-[96px]' : 'min-w-[124px]'
                                   }`}
                                 >
                                   <div className="flex items-center justify-between gap-1">
@@ -1271,7 +1274,7 @@ export function TrainsView() {
 
                             return (
                               <tr key={`align-${align.stop_index}-${align.station_id}`}>
-                                <td className="border border-[#1e2a3d] bg-[#0c1320] p-2.5 align-top">
+                                <td className="border border-[#1e2a3d] bg-[#0c1320] px-2 py-2 align-top">
                                   <div className="flex items-start justify-between gap-1.5">
                                     <div className="min-w-0">
                                       <div className="flex items-center gap-1.5">

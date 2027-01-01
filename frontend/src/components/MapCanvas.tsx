@@ -28,6 +28,7 @@ import {
 import { useAppStore } from '../store';
 import type { MapLayerVisibility } from '../store/slices/mapSlice';
 import { getViewById } from '../views/registry';
+import { cacheFactoryDisplayNames } from './FactoryDrawer';
 import { drawBuiltInTerrainBackdrop } from './terrainBackdrop';
 import {
   StationBayStripChips,
@@ -646,12 +647,21 @@ export function MapCanvas() {
     const el = tooltipRef.current;
     if (!hovered || !el) return;
     const { width: viewW, height: viewH } = sizeRef.current;
+    const drawerInset = selectedFactoryId && viewW > 520 ? 434 : 0;
+    const effectiveViewW = Math.max(280, viewW - drawerInset);
     const w = el.offsetWidth || 284;
     const h = el.offsetHeight || 200;
-    const pos = clampTooltipPosition(hovered.clientX, hovered.clientY, w, h, viewW, viewH);
+    const pos = clampTooltipPosition(
+      hovered.clientX,
+      hovered.clientY,
+      w,
+      h,
+      effectiveViewW,
+      viewH,
+    );
     el.style.left = `${pos.left}px`;
     el.style.top = `${pos.top}px`;
-  }, [hovered]);
+  }, [hovered, selectedFactoryId]);
   const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number } | null>(null);
   const [hudZoom, setHudZoom] = useState(0.14);
   const [selectedTrainStationIds, setSelectedTrainStationIds] = useState<Set<string>>(
@@ -667,6 +677,9 @@ export function MapCanvas() {
         .getWorldMap({ hide_legacy: hideLegacy, plan_only: planOnly }, signal)
         .then((res) => {
           setWorldMap(res);
+          if (res.factories && res.factories.length > 0) {
+            cacheFactoryDisplayNames(res.factories);
+          }
           setInPlanFactoryCount(res.in_plan_factory_count ?? 0);
           if (
             !syncedTerrainDefaultRef.current &&
@@ -2971,6 +2984,13 @@ export function MapCanvas() {
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
 
+    // Guard against stale mouse pointer capture after clicking an entity or opening FactoryDrawer
+    if (e.pointerType === 'mouse' && e.buttons === 0 && activePointersRef.current.size > 0) {
+      activePointersRef.current.clear();
+      wasPinchRef.current = false;
+      gestureRef.current.moved = false;
+    }
+
     if (activePointersRef.current.has(e.pointerId)) {
       activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
 
@@ -3561,18 +3581,21 @@ export function MapCanvas() {
           const hasStations = Boolean(arc.sourceStationName || arc.targetStationName);
           estHeight = 128 + (hasStations ? 20 : 0) + Math.min(8, arc.items.length) * 20;
         }
+        const drawerInset =
+          selectedFactoryId && sizeRef.current.width > 520 ? 434 : 0;
+        const effectiveViewW = Math.max(280, sizeRef.current.width - drawerInset);
         const initialPos = clampTooltipPosition(
           hovered.clientX,
           hovered.clientY,
           estWidth,
           estHeight,
-          sizeRef.current.width,
+          effectiveViewW,
           sizeRef.current.height,
         );
         return (
           <div
             ref={tooltipRef}
-            className={`cad-panel pointer-events-none absolute z-30 max-h-[calc(100%-24px)] overflow-y-auto rounded-md p-2.5 text-xs shadow-2xl ${
+            className={`cad-panel pointer-events-none absolute z-40 max-h-[calc(100%-24px)] overflow-y-auto rounded-md p-2.5 text-xs shadow-2xl ${
               isWideTooltip ? 'w-[284px] max-w-[296px]' : 'w-64'
             }`}
             style={{

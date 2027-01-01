@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Copy,
   Cpu,
   Droplets,
   Flame,
@@ -443,6 +444,30 @@ function MachineRow({ machine }: { machine: MachineDetail }) {
   );
 }
 
+const factoryDisplayNameCache = new Map<string, string>();
+
+export function cacheFactoryDisplayNames(
+  factories: Array<{ factory_id: string; name: string }>,
+): void {
+  for (const fac of factories) {
+    if (fac.factory_id && fac.name) {
+      factoryDisplayNameCache.set(fac.factory_id, fac.name);
+    }
+  }
+}
+
+function humanizeFactorySlug(slug: string): string {
+  const cleaned = slug
+    .replace(/^fac[-_]/i, '')
+    .replace(/[-_]+/g, ' ')
+    .trim();
+  if (!cleaned) return 'Factory';
+  return cleaned
+    .split(/\s+/)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
 export function FactoryDrawer() {
   const selectedFactoryId = useAppStore((s) => s.selectedFactoryId);
   const setSelectedFactoryId = useAppStore((s) => s.setSelectedFactoryId);
@@ -491,6 +516,8 @@ export function FactoryDrawer() {
     null,
   );
 
+  const [copiedId, setCopiedId] = useState(false);
+
   useEffect(() => {
     if (!selectedFactoryId) {
       setDetail(null);
@@ -501,6 +528,7 @@ export function FactoryDrawer() {
     setLoading(true);
     setError(null);
     setSaveMessage(null);
+    setCopiedId(false);
     setCollapsedExtractorGroups({});
 
     Promise.all([
@@ -510,6 +538,12 @@ export function FactoryDrawer() {
       api.getPlanCompare(ctrl.signal).catch(() => null),
     ])
       .then(([facDetail, facList, stList, planCompare]) => {
+        if (facDetail.factory_id && facDetail.name) {
+          factoryDisplayNameCache.set(facDetail.factory_id, facDetail.name);
+        }
+        if (facList?.factories) {
+          cacheFactoryDisplayNames(facList.factories);
+        }
         setDetail(facDetail);
         setAllFactories(facList?.factories ?? []);
         setAllStations(stList?.stations ?? []);
@@ -837,15 +871,28 @@ export function FactoryDrawer() {
     }
   };
 
-  const recipes = (detail?.recipe_summary ?? []) as RecipeSummaryRow[];
-  const machines = detail?.machines ?? [];
-  const alerts = detail?.alerts ?? [];
-  const outputs = detail?.outputs ?? [];
-  const inputs = detail?.inputs ?? [];
-  const servingStations = detail?.serving_stations ?? [];
-  const mergeCandidates = allFactories.filter((f) => f.factory_id !== detail?.factory_id);
-  const effBandStyle = detail
-    ? getEfficiencyBandStyle(detail.avg_efficiency, detail.health_status, detail.is_legacy)
+  const activeDetail = detail?.factory_id === selectedFactoryId ? detail : null;
+  const cachedDisplayName =
+    activeDetail?.name ??
+    allFactories.find((f) => f.factory_id === selectedFactoryId)?.name ??
+    factoryDisplayNameCache.get(selectedFactoryId) ??
+    null;
+  const headerDisplayName =
+    cachedDisplayName ?? (loading ? null : humanizeFactorySlug(selectedFactoryId));
+
+  const recipes = (activeDetail?.recipe_summary ?? []) as RecipeSummaryRow[];
+  const machines = activeDetail?.machines ?? [];
+  const alerts = activeDetail?.alerts ?? [];
+  const outputs = activeDetail?.outputs ?? [];
+  const inputs = activeDetail?.inputs ?? [];
+  const servingStations = activeDetail?.serving_stations ?? [];
+  const mergeCandidates = allFactories.filter((f) => f.factory_id !== activeDetail?.factory_id);
+  const effBandStyle = activeDetail
+    ? getEfficiencyBandStyle(
+        activeDetail.avg_efficiency,
+        activeDetail.health_status,
+        activeDetail.is_legacy,
+      )
     : null;
   const hasTrendContent =
     historySeries.points.length >= 2 ||
@@ -866,9 +913,14 @@ export function FactoryDrawer() {
                 className="truncate text-sm font-semibold text-slate-100"
                 title={`Factory ID: ${selectedFactoryId}`}
               >
-                {detail?.name ?? selectedFactoryId}
+                {headerDisplayName ?? (
+                  <span
+                    className="inline-block h-4 w-36 animate-pulse rounded bg-slate-700/70 align-middle"
+                    aria-label="Loading factory"
+                  />
+                )}
               </h2>
-              {detail && effBandStyle && (
+              {activeDetail && effBandStyle && (
                 <span
                   className={`cad-num inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${effBandStyle.badgeClass}`}
                   title={`Efficiency band: ${effBandStyle.label}`}
@@ -877,40 +929,40 @@ export function FactoryDrawer() {
                     className="h-1.5 w-1.5 shrink-0 rounded-full"
                     style={{ backgroundColor: effBandStyle.hex }}
                   />
-                  {formatNumber(detail.avg_efficiency, 1)}%
+                  {formatNumber(activeDetail.avg_efficiency, 1)}%
                 </span>
               )}
-              {detail?.in_plan && (
+              {activeDetail?.in_plan && (
                 <span className="inline-flex items-center gap-1 rounded border border-cyan-500/45 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-cyan-200">
                   <span className="h-1.5 w-1.5 rounded-full bg-cyan-300" />
                   In Plan
                 </span>
               )}
-              {detail?.is_legacy && <LegacyBadge />}
+              {activeDetail?.is_legacy && <LegacyBadge />}
             </div>
-            {detail && (
+            {activeDetail && (
               <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10px] text-slate-400">
                 <button
                   type="button"
                   onClick={() =>
                     focusMapOn({
-                      x: detail.centroid_m.x,
-                      y: detail.centroid_m.y,
+                      x: activeDetail.centroid_m.x,
+                      y: activeDetail.centroid_m.y,
                       zoom: 0.65,
                       entityType: 'factory',
-                      entityId: detail.factory_id,
+                      entityId: activeDetail.factory_id,
                     })
                   }
                   className="inline-flex items-center gap-1 text-amber-300 hover:underline"
                   title="Center map on this factory"
                 >
                   <MapPin className="h-3 w-3" />
-                  {Math.round(detail.centroid_m.x)}, {Math.round(detail.centroid_m.y)}m
+                  {Math.round(activeDetail.centroid_m.x)}, {Math.round(activeDetail.centroid_m.y)}m
                 </button>
-                {detail.linked_plan_id && (
+                {activeDetail.linked_plan_id && (
                   <span className="inline-flex items-center gap-1 rounded bg-indigo-500/15 px-1.5 py-0.5 text-indigo-300">
                     <Link2 className="h-2.5 w-2.5" />
-                    {detail.linked_plan_id}
+                    {activeDetail.linked_plan_id}
                   </span>
                 )}
               </div>
@@ -951,20 +1003,20 @@ export function FactoryDrawer() {
 
       {/* Body */}
       <div className="flex-1 space-y-4 overflow-y-auto p-4">
-        {loading && !detail && (
+        {loading && !activeDetail && (
           <div className="flex items-center gap-2 py-8 font-mono text-xs text-slate-400">
             <RefreshCw className="h-3.5 w-3.5 animate-spin text-amber-400" />
             Loading factory telemetry...
           </div>
         )}
 
-        {error && !detail && (
+        {error && !activeDetail && (
           <div className="rounded border border-rose-500/35 bg-rose-500/10 p-3 text-xs text-rose-200">
             {error}
           </div>
         )}
 
-        {detail && (
+        {activeDetail && detail && (
           <>
             {/* Health & KPI Strip */}
             <div className="space-y-2">
@@ -2042,16 +2094,35 @@ export function FactoryDrawer() {
                     </div>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={saving}
-                    className="flex w-full items-center justify-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
-                  >
-                    <Save className="h-3.5 w-3.5" />
-                    {saving ? 'Saving Overrides...' : 'Save Factory Overrides'}
-                  </button>
-                  <div className="pt-0.5 font-mono text-[10px] text-slate-500">
-                    ID: {detail.factory_id}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={saving}
+                      className="flex flex-1 items-center justify-center gap-1.5 rounded border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      {saving ? 'Saving Overrides...' : 'Save Factory Overrides'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (navigator.clipboard?.writeText) {
+                          void navigator.clipboard.writeText(detail.factory_id);
+                          setCopiedId(true);
+                          window.setTimeout(() => setCopiedId(false), 1800);
+                        }
+                      }}
+                      title={`Copy internal factory ID (${detail.factory_id})`}
+                      aria-label="Copy internal factory ID"
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-[#243349] bg-[#0e141f] px-2 py-1.5 font-mono text-[10px] text-slate-400 transition hover:border-slate-500 hover:text-slate-200"
+                    >
+                      {copiedId ? (
+                        <Check className="h-3 w-3 text-emerald-300" />
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
+                      <span>{copiedId ? 'Copied' : 'ID'}</span>
+                    </button>
                   </div>
                 </form>
               )}

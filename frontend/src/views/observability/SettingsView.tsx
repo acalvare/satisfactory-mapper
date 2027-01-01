@@ -694,9 +694,14 @@ export function SettingsView() {
                       <div className="font-mono text-[10px] uppercase text-slate-400">
                         Active Map Image
                       </div>
-                      <div className="font-mono text-[11px] text-slate-400 break-all">
-                        <span className={calibration.image_url ? 'text-sky-300' : 'text-emerald-300'}>
-                          {calibration.image_url ?? 'Built-in Biome Map (MASSAGE-2(A-B)b)'}
+                      <div className="font-mono text-[11px] text-slate-400">
+                        <span
+                          className={calibration.image_url ? 'text-sky-300' : 'text-emerald-300'}
+                          title={calibration.image_url ?? undefined}
+                        >
+                          {calibration.image_url
+                            ? 'Custom map PNG (loaded)'
+                            : 'Built-in Biome Map (MASSAGE-2(A-B)b)'}
                         </span>
                       </div>
                       <label className="flex items-center gap-2 text-xs text-slate-300">

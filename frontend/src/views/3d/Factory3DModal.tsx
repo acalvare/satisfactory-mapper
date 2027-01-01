@@ -1014,6 +1014,23 @@ function OverlayKindIcon({
   return <Gauge className={className} />;
 }
 
+function stripFactoryPrefix(title: string, factoryName?: string | null): string {
+  const clean = humanizeOverlayText(title);
+  if (!factoryName) return clean;
+  const trimmedName = factoryName.trim();
+  if (!trimmedName) return clean;
+  const lower = clean.toLowerCase();
+  const prefixColon = `${trimmedName.toLowerCase()}:`;
+  if (lower.startsWith(prefixColon)) {
+    return clean.slice(prefixColon.length).trim() || clean;
+  }
+  const prefixDash = `${trimmedName.toLowerCase()} -`;
+  if (lower.startsWith(prefixDash)) {
+    return clean.slice(prefixDash.length).trim() || clean;
+  }
+  return clean;
+}
+
 function FixChecklistHUD({
   overlay,
   overlayIndex,
@@ -1041,11 +1058,15 @@ function FixChecklistHUD({
   onNextOverlay: () => void;
   onExitFocus: () => void;
 }) {
+  const [showAllHops, setShowAllHops] = useState(false);
   const kindMeta = getOverlayKindMeta(overlay.kind);
   const sortedHops = useMemo(
     () => [...(overlay.machine_hops ?? [])].sort((a, b) => a.hop_index - b.hop_index),
     [overlay.machine_hops],
   );
+  useEffect(() => {
+    setShowAllHops(false);
+  }, [overlay.overlay_id]);
   const severityTone =
     overlay.severity === 'critical'
       ? 'border-rose-500/55 bg-rose-500/20 text-rose-200'
@@ -1057,6 +1078,27 @@ function FixChecklistHUD({
   const stepCount = overlay.steps?.length ?? 0;
   const cleanTitle = humanizeOverlayText(overlay.title);
   const cleanSummary = humanizeOverlayText(overlay.summary);
+
+  const isTrimmedStrip = sortedHops.length > 10 && !showAllHops;
+  const headHops = isTrimmedStrip ? sortedHops.slice(0, 2) : sortedHops;
+  const middleHops = isTrimmedStrip ? sortedHops.slice(2, sortedHops.length - 6) : [];
+  const tailHops = isTrimmedStrip ? sortedHops.slice(-6) : [];
+
+  const renderHopTile = (hop: DiagnosticMachineHop3D) => {
+    const hex = getHopEfficiencyHex(hop.efficiency_pct);
+    return (
+      <button
+        key={`${hop.actor_id}-${hop.hop_index}`}
+        type="button"
+        onClick={() => onSelectHop(hop)}
+        title={`Hop #${hop.hop_index}: ${Math.round(hop.efficiency_pct)}% eff, ${formatNumber(hop.fluid_buffer_m3, 1)} m3 buffer (click to center camera)`}
+        className="flex h-5 min-w-[24px] items-center justify-center rounded border border-black/40 px-1 font-mono text-[10px] font-bold text-slate-950 transition hover:scale-105 hover:ring-1 hover:ring-white"
+        style={{ backgroundColor: hex }}
+      >
+        #{hop.hop_index}
+      </button>
+    );
+  };
 
   if (collapsed) {
     return (
@@ -1086,9 +1128,9 @@ function FixChecklistHUD({
   }
 
   return (
-    <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[46] flex max-h-[60vh] w-[330px] max-w-[min(330px,calc(100vw-2rem))] flex-col overflow-hidden rounded-lg border border-amber-500/45 bg-[#080d16]/95 shadow-2xl backdrop-blur-md transition-all">
+    <div className="cad-panel pointer-events-auto absolute bottom-4 left-4 z-[46] flex max-h-[calc(100vh-110px)] w-[336px] max-w-[min(336px,calc(100vw-2rem))] flex-col overflow-hidden rounded-lg border border-amber-500/45 bg-[#080d16]/95 shadow-2xl backdrop-blur-md transition-all">
       {/* Header */}
-      <div className="flex items-start justify-between gap-2 border-b border-[#1e2a3d] bg-[#0c1422] px-3 py-2.5">
+      <div className="flex items-start justify-between gap-2 border-b border-[#1e2a3d] bg-[#0c1422] px-3 py-2">
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider">
             <span className={`rounded border px-1.5 py-0.5 font-bold ${severityTone}`}>
@@ -1106,7 +1148,7 @@ function FixChecklistHUD({
               </span>
             )}
           </div>
-          <h3 className="mt-1 text-xs font-semibold leading-snug text-slate-100">
+          <h3 className="mt-1 truncate text-xs font-semibold leading-snug text-slate-100" title={cleanTitle}>
             {cleanTitle}
           </h3>
         </div>
@@ -1121,19 +1163,21 @@ function FixChecklistHUD({
         </button>
       </div>
 
-      <div className="flex-1 space-y-2.5 overflow-y-auto px-3 py-2.5 text-xs">
-        {/* Summary & fluid stats */}
+      <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2 text-xs">
+        {/* Compact Summary & fluid stats */}
         <div className="space-y-1.5">
-          <p className="leading-relaxed text-slate-300">{cleanSummary}</p>
+          <p className="line-clamp-2 text-[11px] leading-snug text-slate-300" title={cleanSummary}>
+            {cleanSummary}
+          </p>
           {(overlay.pipe_network_id !== null &&
             overlay.pipe_network_id !== undefined) ||
           overlay.demand_m3_min ||
           overlay.min_cut_cap_m3_min ? (
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+            <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
               {overlay.pipe_network_id !== null &&
                 overlay.pipe_network_id !== undefined && (
                   <span className="rounded border border-[#23334b] bg-[#0e1624] px-1.5 py-0.5 text-slate-300">
-                    Pipe Network #{overlay.pipe_network_id}
+                    PipeNet #{overlay.pipe_network_id}
                   </span>
                 )}
               {overlay.fluid_item_name && (
@@ -1157,73 +1201,62 @@ function FixChecklistHUD({
           ) : null}
         </div>
 
-        {/* Mini Hop Heat Strip for Fluid Sloshing */}
+        {/* Single-Row Compact Hop Heat Strip for Fluid Sloshing */}
         {sortedHops.length > 0 && (
-          <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2">
-            <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
+          <div className="rounded border border-[#1e2a3d] bg-[#0b1220] px-2 py-1.5">
+            <div className="mb-1 flex items-center justify-between font-mono text-[9.5px] uppercase tracking-wider text-slate-400">
               <span>
-                Manifold Efficiency (#{sortedHops[0].hop_index} to #
+                Feed -&gt; Tail (#{sortedHops[0].hop_index}..#
                 {sortedHops[sortedHops.length - 1].hop_index})
               </span>
-              <span>Click to focus</span>
+              {sortedHops.length > 10 ? (
+                <button
+                  type="button"
+                  onClick={() => setShowAllHops((v) => !v)}
+                  className="text-sky-300 hover:text-sky-200"
+                >
+                  {showAllHops ? 'Compact' : 'Show all'}
+                </button>
+              ) : (
+                <span>Click to focus</span>
+              )}
             </div>
-            <div className="flex flex-wrap gap-1">
-              {sortedHops.map((hop) => {
-                const hex = getHopEfficiencyHex(hop.efficiency_pct);
-                return (
-                  <button
-                    key={`${hop.actor_id}-${hop.hop_index}`}
-                    type="button"
-                    onClick={() => onSelectHop(hop)}
-                    title={`Hop #${hop.hop_index}: ${Math.round(hop.efficiency_pct)}% eff, ${formatNumber(hop.fluid_buffer_m3, 1)} m3 buffer (click to center camera)`}
-                    className="flex h-6 min-w-[26px] items-center justify-center rounded border border-black/40 px-1 font-mono text-[10px] font-bold text-slate-950 transition hover:scale-105 hover:ring-1 hover:ring-white"
-                    style={{ backgroundColor: hex }}
-                  >
-                    #{hop.hop_index}
-                  </button>
-                );
-              })}
-            </div>
-            <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-slate-400">
-              <span className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-sm bg-emerald-500" />
-                &gt;=95%
-              </span>
-              <span className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-sm bg-yellow-500" />
-                70-94%
-              </span>
-              <span className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-sm bg-orange-500" />
-                40-69%
-              </span>
-              <span className="flex items-center gap-1">
-                <span className="h-2 w-2 rounded-sm bg-rose-500" />
-                &lt;40%
-              </span>
+            <div className={`flex items-center gap-1 ${showAllHops ? 'flex-wrap' : 'flex-nowrap overflow-x-auto'}`}>
+              {headHops.map(renderHopTile)}
+              {isTrimmedStrip && middleHops.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllHops(true)}
+                  title={`Click to show ${middleHops.length} middle hops (#${middleHops[0].hop_index}-#${middleHops[middleHops.length - 1].hop_index})`}
+                  className="flex h-5 shrink-0 items-center justify-center rounded border border-[#24344d] bg-[#101827] px-1.5 font-mono text-[9.5px] text-slate-300 hover:border-sky-400/60 hover:text-sky-200"
+                >
+                  +{middleHops.length}
+                </button>
+              )}
+              {tailHops.map(renderHopTile)}
             </div>
           </div>
         )}
 
         {/* Fuel-Budget Split Pills for Isolated Generators */}
         {fb && (
-          <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2.5">
-            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+          <div className="rounded border border-[#1e2a3d] bg-[#0b1220] p-2">
+            <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
               {fb.dismantle_count > 0 && (
-                <span className="rounded border border-rose-400/70 bg-rose-500/20 px-2 py-0.5 font-bold text-rose-200">
+                <span className="rounded border border-rose-400/70 bg-rose-500/20 px-1.5 py-0.5 font-bold text-rose-200">
                   Dismantle {fb.dismantle_count}
                 </span>
               )}
               {fb.wire_count > 0 && (
-                <span className="rounded border border-emerald-400/70 bg-emerald-500/20 px-2 py-0.5 font-bold text-emerald-200">
+                <span className="rounded border border-emerald-400/70 bg-emerald-500/20 px-1.5 py-0.5 font-bold text-emerald-200">
                   Wire {fb.wire_count}
                 </span>
               )}
-              <span className="rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-sky-200">
+              <span className="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 text-sky-200">
                 Fuel supports {fb.max_supported_gens}/{fb.total_built_gens} gens
               </span>
             </div>
-            <div className="mt-1.5 font-mono text-[11px] text-slate-300">
+            <div className="mt-1 font-mono text-[10.5px] text-slate-300">
               Burning{' '}
               <span className="font-semibold text-amber-300">
                 {formatNumber(fb.wasted_fuel_per_min, 1)}/m {fb.fuel_item_name}
@@ -1235,25 +1268,27 @@ function FixChecklistHUD({
 
         {/* Numbered Clickable Fix Steps */}
         {stepCount > 0 && (
-          <div className="space-y-1.5">
+          <div className="space-y-1">
             <div className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
               Fix Steps (click to focus)
             </div>
             {overlay.steps.map((step) => {
               const isActive = activeStepNumber === step.step_number;
+              const cleanDetail = humanizeOverlayText(step.detail);
               return (
                 <button
                   key={step.step_number}
                   type="button"
                   onClick={() => onSelectStep(step)}
-                  className={`group flex w-full items-start gap-2 rounded-md border p-2 text-left transition ${
+                  title={cleanDetail}
+                  className={`group flex w-full items-start gap-2 rounded-md border px-2 py-1.5 text-left transition ${
                     isActive
                       ? 'border-sky-400/80 bg-sky-500/15'
                       : 'border-[#1e2a3d] bg-[#0c1320] hover:border-amber-400/60 hover:bg-[#101a2c]'
                   }`}
                 >
                   <span
-                    className={`mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
+                    className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full font-mono text-[10px] font-bold ${
                       isActive
                         ? 'bg-sky-400 text-slate-950'
                         : 'bg-amber-500/20 text-amber-300 group-hover:bg-amber-400 group-hover:text-slate-950'
@@ -1263,13 +1298,13 @@ function FixChecklistHUD({
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="font-medium text-slate-100">
+                      <span className="text-[11px] font-medium leading-snug text-slate-100">
                         {humanizeOverlayText(step.title)}
                       </span>
-                      <Focus className="h-3.5 w-3.5 shrink-0 text-slate-500 group-hover:text-amber-300" />
+                      <Focus className="h-3 w-3 shrink-0 text-slate-500 group-hover:text-amber-300" />
                     </div>
-                    <p className="mt-0.5 text-[11px] leading-snug text-slate-400">
-                      {humanizeOverlayText(step.detail)}
+                    <p className="mt-0.5 line-clamp-2 text-[10.5px] leading-snug text-slate-400">
+                      {cleanDetail}
                     </p>
                   </div>
                 </button>
@@ -1280,7 +1315,7 @@ function FixChecklistHUD({
       </div>
 
       {/* Footer Controls */}
-      <div className="flex items-center justify-between gap-1.5 border-t border-[#1e2a3d] bg-[#0c1422] px-3 py-2 font-mono text-[11px]">
+      <div className="flex items-center justify-between gap-1.5 border-t border-[#1e2a3d] bg-[#0c1422] px-3 py-1.5 font-mono text-[11px]">
         <button
           type="button"
           onClick={onFrameWholeFix}
@@ -1872,7 +1907,10 @@ export function Factory3DModal() {
                     <Wrench className="h-3.5 w-3.5 shrink-0" />
                     <span className="max-w-[165px] truncate">
                       {activeFixOverlay
-                        ? humanizeOverlayText(activeFixOverlay.title)
+                        ? stripFactoryPrefix(
+                            activeFixOverlay.title,
+                            activeLayout?.factory_name ?? activeDetail?.name,
+                          )
                         : `Fixes (${fixOverlays.length})`}
                     </span>
                     {activeFixOverlay && fixOverlays.length > 1 && (
@@ -1956,7 +1994,10 @@ export function Factory3DModal() {
                                 </span>
                               </div>
                               <div className="text-xs font-semibold text-slate-100">
-                                {humanizeOverlayText(ov.title)}
+                                {stripFactoryPrefix(
+                                  ov.title,
+                                  activeLayout?.factory_name ?? activeDetail?.name,
+                                )}
                               </div>
                               <div className="line-clamp-2 text-[11px] text-slate-400">
                                 {humanizeOverlayText(ov.summary)}
