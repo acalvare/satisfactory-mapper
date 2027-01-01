@@ -30,6 +30,146 @@ SERVER_VERSION = "1.0.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_MAPPER_URL = "http://localhost:8000"
 DEFAULT_TIMEOUT_SEC = 30.0
+LOCAL_PLAN_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "schemas" / "factory-plan.v1.schema.json"
+
+FALLBACK_PLAN_SCHEMA_CONVENTIONS: list[str] = [
+    "Strict JSON Schema Draft 2020-12 with additionalProperties: false on all objects; required top-level fields are schema_version ('1.0'), plan_name, and factories.",
+    "Catalog-backed resolution (Satisfactory 1.2.6, Build 588266): item, recipe, and building fields accept either official 1.2.6 ClassNames (e.g. Desc_AluminumIngot_C) or exact display names resolved via catalog_1_2.json.",
+    "Train stop load/unload filters (FilterSpec): explicit [] means None (FGNoneDescriptor), '*' means All items, or provide an explicit list of item display names or ClassNames.",
+    "Merged stations: set stations[].is_merged and define 1-indexed stations[].bays[] (bay_index, direction in load/unload/empty, item, owner_train) to model shared multi-train or multi-item stations.",
+    "Train route metadata: specify fleet_count (>=1), consist matching ^(L|Lr|W|Wr)(-(L|Lr|W|Wr))*$ (e.g. L-W-W), expected_loop_min (>=0.1), and locked (boolean).",
+    "World coordinates: express match_hints.approx_coords_m in Unreal X, Y (and optional Z) meters (Unreal cm / 100), with optional match_hints.radius_m (default 250.0).",
+    "Publishing plans: validate and upload factory-plan.v1.json via MCP upload_plan, CLI mapper_cli.py upload-plan, or HTTP multipart POST /api/settings/plan-file.",
+]
+
+FALLBACK_PLAN_SCHEMA_EXAMPLE: dict[str, Any] = {
+    "schema_version": "1.0",
+    "game_build": 588266,
+    "plan_name": "Phase 4 Example Plan",
+    "phase": 4,
+    "tolerance_pct": 5.0,
+    "notes": "Compact valid factory-plan.v1.json example covering targets, merged stations, factories, and train routes.",
+    "global_targets": [
+        {
+            "item": "Assembly Director System",
+            "target_net_per_min": 4.0,
+            "purpose": "space_elevator",
+            "priority": "critical",
+        }
+    ],
+    "stations": [
+        {
+            "station_id": "st-alum-out",
+            "name_hint": "OUT: Aluminum Ingot",
+            "is_merged": True,
+            "bays": [
+                {
+                    "bay_index": 1,
+                    "direction": "load",
+                    "item": "Aluminum Ingot",
+                    "owner_train": "Aluminum Express",
+                },
+                {
+                    "bay_index": 2,
+                    "direction": "empty",
+                    "item": None,
+                    "owner_train": None,
+                },
+            ],
+        }
+    ],
+    "factories": [
+        {
+            "plan_id": "fac-aluminum-ingots",
+            "name": "Aluminum Ingots",
+            "category": "advanced",
+            "priority": "high",
+            "status": "built",
+            "match_hints": {
+                "station_names": ["OUT: Aluminum Ingot"],
+                "primary_output_item": "Aluminum Ingot",
+                "approx_coords_m": {"x": -1250.0, "y": 840.0, "z": 120.0},
+                "radius_m": 250.0,
+            },
+            "outputs": [
+                {
+                    "item": "Aluminum Ingot",
+                    "target_per_min": 600.0,
+                    "is_primary": True,
+                }
+            ],
+            "inputs": [
+                {
+                    "item": "Bauxite",
+                    "target_per_min": 600.0,
+                    "supply_mode": "train",
+                }
+            ],
+            "byproducts": [
+                {
+                    "item": "Water",
+                    "target_per_min": 180.0,
+                    "disposition": "recycle",
+                }
+            ],
+            "recipes": [
+                {
+                    "recipe": "Pure Aluminum Ingot",
+                    "building": "Smelter",
+                    "target_machine_count": 20,
+                    "target_clock_sum": 20.0,
+                    "somersloop_count": 0,
+                    "power_shard_count": 0,
+                }
+            ],
+            "target_power_mw": 80.0,
+        }
+    ],
+    "train_routes": [
+        {
+            "route_id": "route-aluminum-express",
+            "name": "Aluminum Express",
+            "train_name_hint": "Aluminum Express",
+            "locked": False,
+            "fleet_count": 1,
+            "consist": "L-W-W",
+            "expected_loop_min": 6.5,
+            "cars": [
+                {
+                    "slot_index": 1,
+                    "item": "Aluminum Ingot",
+                    "target_throughput_per_min": 600.0,
+                    "cargo_type": "solid",
+                }
+            ],
+            "stops": [
+                {
+                    "station_id": "st-alum-out",
+                    "station_name_hint": "OUT: Aluminum Ingot",
+                    "load": ["Aluminum Ingot"],
+                    "unload": [],
+                    "wait_rule": {
+                        "mode": "fully_load_unload",
+                        "duration_sec": 15.0,
+                        "is_and_rule": False,
+                        "ignore_if_blocked_by_filters": False,
+                    },
+                },
+                {
+                    "station_name_hint": "IN: Aluminum Ingot",
+                    "load": [],
+                    "unload": "*",
+                    "wait_rule": {
+                        "mode": "load_unload_once",
+                        "duration_sec": 15.0,
+                        "is_and_rule": False,
+                        "ignore_if_blocked_by_filters": False,
+                    },
+                },
+            ],
+        }
+    ],
+}
 
 
 class MapperAPIError(RuntimeError):
@@ -388,6 +528,26 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_plan_schema",
+        "description": (
+            "Fetch the authoritative factory-plan.v1.json JSON Schema, Satisfactory 1.2.6 catalog "
+            "authoring conventions, and an optional validated example payload from Satisfactory Mapper "
+            "(GET /api/plan/schema, falling back gracefully to local schemas/factory-plan.v1.schema.json "
+            "if the server is older or unreachable; read-only)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_example": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include a compact validated factory-plan.v1.json example payload (default: true).",
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -794,12 +954,42 @@ def _resolve_train_id(client: MapperHttpClient, query: str) -> str:
     )
 
 
+def _load_local_plan_schema_fallback(
+    *,
+    include_example: bool,
+    fallback_reason: str,
+) -> dict[str, Any]:
+    path = LOCAL_PLAN_SCHEMA_PATH
+    if not path.is_file():
+        raise MapperAPIError(
+            f"{fallback_reason} (local fallback schema not found at {path})"
+        )
+    try:
+        schema_doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MapperAPIError(
+            f"{fallback_reason} (failed to read local fallback schema at {path}: {exc})"
+        ) from exc
+
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "game_build": 588266,
+        "schema": schema_doc,
+        "conventions": list(FALLBACK_PLAN_SCHEMA_CONVENTIONS),
+        "source": "local_fallback",
+        "fallback_reason": fallback_reason,
+    }
+    if include_example:
+        payload["example"] = json.loads(json.dumps(FALLBACK_PLAN_SCHEMA_EXAMPLE))
+    return payload
+
+
 def execute_tool(
     name: str,
     arguments: dict[str, Any],
     client: MapperHttpClient,
 ) -> tuple[str, bool]:
-    """Execute one of the 17 Mapper telemetry, preview, metadata, or proposal tools.
+    """Execute one of the 18 Mapper telemetry, preview, metadata, or proposal tools.
 
     Returns (text, is_error).
     """
@@ -939,6 +1129,21 @@ def execute_tool(
         if name == "get_power_grid":
             data = client.request_json("GET", "/api/power")
             return json.dumps(data, indent=2), False
+
+        if name == "get_plan_schema":
+            include_example = bool(arguments.get("include_example", True))
+            try:
+                data = client.request_json("GET", "/api/plan/schema")
+                if isinstance(data, dict) and not include_example and "example" in data:
+                    data = dict(data)
+                    data.pop("example", None)
+                return json.dumps(data, indent=2), False
+            except MapperAPIError as exc:
+                fallback = _load_local_plan_schema_fallback(
+                    include_example=include_example,
+                    fallback_reason=str(exc),
+                )
+                return json.dumps(fallback, indent=2), False
 
         if name == "get_plan_comparison":
             data = client.request_json("GET", "/api/plan/compare")

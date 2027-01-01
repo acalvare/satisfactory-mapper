@@ -9,13 +9,13 @@ Use this skill whenever the user asks about their live Satisfactory 1.2.6 factor
 
 ## 1. Access Methods
 
-Prefer the configured `satisfactory-mapper` MCP server tools (17 tools total) when available. If MCP tools are not connected in the current session, fall back to the zero-dependency Python 3 CLI (uses only Python stdlib):
+Prefer the configured `satisfactory-mapper` MCP server tools (18 tools total) when available. If MCP tools are not connected in the current session, fall back to the zero-dependency Python 3 CLI (uses only Python stdlib):
 
 - Environment variables:
   - `MAPPER_URL` (default `http://localhost:8000`, or the Unraid LAN URL such as `http://<unraid-ip>:8000`)
   - `MAPPER_API_KEY` (optional, sent as `X-API-Key` header if configured on the server)
 
-### Read-Only Telemetry & Preview Tools (10 tools; never touch `.sav` files or game server)
+### Read-Only Telemetry & Preview Tools (11 tools; never touch `.sav` files or game server)
 
 | Goal | MCP Tool | CLI Fallback |
 | --- | --- | --- |
@@ -27,6 +27,7 @@ Prefer the configured `satisfactory-mapper` MCP server tools (17 tools total) wh
 | Simulate train loop optimization | `optimize_train_loop` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py optimize-train <train_id> --mode car_simulated` |
 | Global item balance & locations | `get_item_balance` (`plan_only?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py balance --deficits-only [--plan-only]` |
 | Power grid & fuel buffers | `get_power_grid` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py power` |
+| Authoritative plan JSON Schema & example | `get_plan_schema` (`include_example?`) | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py plan-schema [--schema-only] [--json]` |
 | Phase 4 plan vs live save | `get_plan_comparison` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py plan-compare` |
 | Dry-run surgical patch preview | `preview_patch` | `python3 /home/alexc/src/satsifactory-mapper/scripts/mapper_cli.py preview-patch ops.json` |
 
@@ -92,13 +93,17 @@ When recommending a surgical timetable, platform-mode, rename, or self-driving f
 3. Call `propose_patch(title, rationale, operations)` (which auto-resolves `source_snapshot_id` from `/api/health` if omitted) to validate and queue the proposal in Satisfactory Mapper's SQLite approval inbox.
 4. Report the proposal ID, verified diff summary, and any docked or snapshot-drift warnings to the user. The user reviews the proposal in the Web UI (`Agent Proposals` tab inside the Patch Review modal) to either **Approve & Stage**, **Open in Timetable Editor** to tweak stops/filters first, or **Dismiss**, and then manually exports, runs the mandatory offline local Windows client load test, and uploads with `LoadSaveGame=false`.
 
-## 6. Phase 4 Plan Schema Compliance
+## 6. Phase 4 Plan Schema Compliance & Publishing Workflow
 
-When authoring or updating factory and rail plan JSON files, strictly adhere to `/home/alexc/src/satsifactory-mapper/schemas/factory-plan.v1.schema.json`:
-- JSON Schema Draft 2020-12 with `additionalProperties: false` on schema objects.
-- Required top-level fields: `schema_version: "1.0"`, `plan_name`, `factories`. Optional: `game_build` (default `588266`), `phase`, `tolerance_pct`, `global_targets`, `stations`, `train_routes`, `generated_at`, `notes`.
-- All item, recipe, and building names must use exact Satisfactory 1.2.6 `ClassName` values (e.g., `Desc_IronPlate_C`) or exact display names from `catalog_1_2.json`.
-- Train stop filters must be `[]` (None), `"*"` (All), or an explicit list of valid item names/ClassNames.
+Before generating or updating `factory-plan.v1.json`, always fetch the live authoritative schema, conventions, and validated example first, then publish back to Satisfactory Mapper:
+1. **Fetch schema & conventions**: Call MCP `get_plan_schema` (`include_example: true`, or CLI `mapper_cli.py plan-schema [--schema-only] [--json]`, or HTTP `GET /api/plan/schema`).
+2. **Author strictly to schema**:
+   - JSON Schema Draft 2020-12 with `additionalProperties: false` on schema objects.
+   - Required top-level fields: `schema_version: "1.0"`, `plan_name`, `factories`. Optional: `game_build` (default `588266`), `phase`, `tolerance_pct`, `global_targets`, `stations`, `train_routes`, `generated_at`, `notes`.
+   - All item, recipe, and building names must use exact Satisfactory 1.2.6 `ClassName` values (e.g., `Desc_IronPlate_C`) or exact display names from `catalog_1_2.json`.
+   - Train stop filters must be `[]` (None), `"*"` (All), or an explicit list of valid item names/ClassNames.
+   - Use `stations[].bays[]` (1-indexed) and `is_merged` for merged stations, `fleet_count`/`consist`/`expected_loop_min`/`locked` on `train_routes[]`, and Unreal X/Y meters (`cm / 100`) in `match_hints.approx_coords_m`.
+3. **Validate & publish**: Call MCP `upload_plan` (passing `plan_json_path` or inline `plan_json`, or CLI `mapper_cli.py upload-plan path/to/factory-plan.v1.json`) to validate against the schema and 1.2.6 catalog and load it into Satisfactory Mapper, then call `get_plan_comparison` to verify live save matching.
 
 ## 7. Hard Safety Rules
 

@@ -718,6 +718,33 @@ def format_power(power: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_plan_schema(payload: dict[str, Any]) -> str:
+    """Render concise human/LLM-friendly summary of GET /api/plan/schema."""
+    schema = payload.get("schema") or {}
+    required = schema.get("required") or []
+    defs = sorted((schema.get("$defs") or {}).keys())
+    lines: list[str] = [
+        f"Factory Plan Schema v{payload.get('schema_version', '1.0')} "
+        f"(Satisfactory 1.2.6 Build {payload.get('game_build', 588266)})",
+        f"Title: {schema.get('title', 'Satisfactory Mapper Factory Plan v1')}",
+        f"Schema ID: {schema.get('$id', 'n/a')}",
+        f"Required Top-Level Fields: {', '.join(str(r) for r in required)}",
+        f"Definitions ({len(defs)}): {', '.join(defs)}",
+    ]
+    conventions = payload.get("conventions") or []
+    if conventions:
+        lines.append("")
+        lines.append(f"Authoring Conventions ({len(conventions)}):")
+        for idx, rule in enumerate(conventions, start=1):
+            lines.append(f"  {idx}. {rule}")
+    example = payload.get("example")
+    if isinstance(example, dict):
+        lines.append("")
+        lines.append("Example Payload (factory-plan.v1.json):")
+        lines.append(json.dumps(example, indent=2))
+    return "\n".join(lines)
+
+
 def format_plan_compare(plan: dict[str, Any]) -> str:
     """Render concise summary of PlanCompareResponse."""
     if not plan.get("plan_loaded"):
@@ -1172,6 +1199,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show power grid capacity, consumption, batteries, and per-circuit telemetry.",
     )
 
+    p_plan_schema = sub.add_parser(
+        "plan-schema",
+        parents=[common],
+        help="Fetch the authoritative factory-plan.v1.json schema, conventions, and example.",
+    )
+    p_plan_schema.add_argument(
+        "--schema-only",
+        action="store_true",
+        default=False,
+        help="Print only the raw JSON Schema document.",
+    )
+
     sub.add_parser(
         "plan-compare",
         parents=[common],
@@ -1435,6 +1474,16 @@ def run_cli(argv: list[str] | None = None, client: MapperClient | None = None) -
                 print(json.dumps(power, indent=2))
             else:
                 print(format_power(power))
+            return 0
+
+        if args.command == "plan-schema":
+            payload = api.request_json("GET", "/api/plan/schema")
+            if args.schema_only:
+                print(json.dumps(payload.get("schema", {}), indent=2))
+            elif raw_json:
+                print(json.dumps(payload, indent=2))
+            else:
+                print(format_plan_schema(payload))
             return 0
 
         if args.command == "plan-compare":

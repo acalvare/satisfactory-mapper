@@ -10,10 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+import jsonschema
 import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings, reset_settings_cache
+from app.infra.plan_loader import parse_and_validate_plan
 from app.main import app
 from app.parser.domain_extract import extract_train_platforms, extract_trains
 from app.parser.save_model import SaveWorld
@@ -561,6 +563,26 @@ def test_observability_suite_endpoints(integrated_env: IntegratedEnv) -> None:
     assert r_plan.status_code == 200, r_plan.text
     plan = PlanCompareResponse.model_validate(r_plan.json())
     assert plan.plan_loaded is False
+
+    # /api/plan/schema
+    r_schema = client.get("/api/plan/schema")
+    assert r_schema.status_code == 200, r_schema.text
+    schema_body = r_schema.json()
+    assert schema_body["schema_version"] == "1.0"
+    assert schema_body["game_build"] == 588266
+    assert isinstance(schema_body["schema"], dict)
+    assert schema_body["schema"].get("type") == "object"
+    assert isinstance(schema_body["conventions"], list)
+    assert len(schema_body["conventions"]) >= 5
+    assert isinstance(schema_body["example"], dict)
+    # Example payload must pass strict JSON Schema validation and 1.2.6 catalog validation
+    jsonschema.validate(instance=schema_body["example"], schema=schema_body["schema"])
+    resolved_example = parse_and_validate_plan(
+        schema_body["example"],
+        catalog=integrated_env.runtime.catalog,
+    )
+    assert resolved_example.schema_version == "1.0"
+    assert len(resolved_example.factories) >= 1
 
 
 def test_terrain_map_upload_cache_bust_and_delete(integrated_env: IntegratedEnv) -> None:

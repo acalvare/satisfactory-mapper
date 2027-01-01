@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import jsonschema
 import pytest
 
 
@@ -113,6 +114,7 @@ EXPECTED_TOOL_NAMES = {
     "optimize_train_loop",
     "get_item_balance",
     "get_power_grid",
+    "get_plan_schema",
     "get_plan_comparison",
     "preview_patch",
     "set_factory_override",
@@ -161,7 +163,7 @@ def test_mcp_initialize_ping_and_notification() -> None:
     assert ping_resp == {"jsonrpc": "2.0", "id": 2, "result": {}}
 
 
-def test_mcp_tools_list_exposes_exact_17_safe_tools() -> None:
+def test_mcp_tools_list_exposes_exact_18_safe_tools() -> None:
     client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
     resp = mcp_server.handle_jsonrpc_message(
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
@@ -169,7 +171,7 @@ def test_mcp_tools_list_exposes_exact_17_safe_tools() -> None:
     )
     assert resp is not None
     tools = resp["result"]["tools"]
-    assert len(tools) == 17
+    assert len(tools) == 18
     names = {t["name"] for t in tools}
     assert names == EXPECTED_TOOL_NAMES
     tools_by_name = {t["name"]: t for t in tools}
@@ -428,7 +430,7 @@ def test_mcp_stdio_roundtrip_stream() -> None:
     assert first["id"] == 1
     assert first["result"]["serverInfo"]["name"] == "satisfactory-mapper"
     assert second["id"] == 2
-    assert len(second["result"]["tools"]) == 17
+    assert len(second["result"]["tools"]) == 18
 
 
 def test_mcp_plan_only_query_params_passed() -> None:
@@ -835,6 +837,105 @@ def test_mcp_patch_proposal_tools() -> None:
             "status": "dismissed",
             "resolution_note": "Superseded",
         }
+
+
+def test_mcp_call_get_plan_schema_http_and_local_fallback() -> None:
+    mock_payload = {
+        "schema_version": "1.0",
+        "game_build": 588266,
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "Satisfactory Mapper Factory Plan v1",
+            "type": "object",
+            "required": ["schema_version", "plan_name", "factories"],
+        },
+        "conventions": ["Use 1.2.6 catalog names."],
+        "example": {
+            "schema_version": "1.0",
+            "plan_name": "Mock Example",
+            "factories": [],
+        },
+    }
+    router = _MockRouter({("GET", "/api/plan/schema"): mock_payload})
+    client = mcp_server.MapperHttpClient(base_url="http://mock.local:8000")
+
+    # 1. Live HTTP path (default include_example=True and include_example=False)
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=router):
+        r_full = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 60,
+                "method": "tools/call",
+                "params": {"name": "get_plan_schema", "arguments": {}},
+            },
+            client,
+        )
+        assert r_full is not None and r_full["result"]["isError"] is False
+        parsed_full = json.loads(r_full["result"]["content"][0]["text"])
+        assert parsed_full["schema_version"] == "1.0"
+        assert parsed_full["game_build"] == 588266
+        assert parsed_full["example"]["plan_name"] == "Mock Example"
+
+        r_no_ex = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "tools/call",
+                "params": {"name": "get_plan_schema", "arguments": {"include_example": False}},
+            },
+            client,
+        )
+        assert r_no_ex is not None and r_no_ex["result"]["isError"] is False
+        parsed_no_ex = json.loads(r_no_ex["result"]["content"][0]["text"])
+        assert "example" not in parsed_no_ex
+        assert parsed_no_ex["schema"]["title"] == "Satisfactory Mapper Factory Plan v1"
+
+    # 2. Local fallback when server is older (HTTP 404)
+    http_404 = urllib.error.HTTPError(
+        url="http://mock.local:8000/api/plan/schema",
+        code=404,
+        msg="Not Found",
+        hdrs=None,  # type: ignore[arg-type]
+        fp=io.BytesIO(b'{"detail":"Not Found"}'),
+    )
+    with patch.object(mcp_server.urllib.request, "urlopen", side_effect=http_404):
+        r_fb_404 = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 62,
+                "method": "tools/call",
+                "params": {"name": "get_plan_schema", "arguments": {}},
+            },
+            client,
+        )
+        assert r_fb_404 is not None and r_fb_404["result"]["isError"] is False
+        parsed_fb = json.loads(r_fb_404["result"]["content"][0]["text"])
+        assert parsed_fb["source"] == "local_fallback"
+        assert parsed_fb["schema_version"] == "1.0"
+        assert parsed_fb["game_build"] == 588266
+        assert len(parsed_fb["conventions"]) >= 5
+        jsonschema.validate(instance=parsed_fb["example"], schema=parsed_fb["schema"])
+
+    # 3. Local fallback when server is unreachable (URLError) with include_example=False
+    with patch.object(
+        mcp_server.urllib.request,
+        "urlopen",
+        side_effect=urllib.error.URLError("Connection refused"),
+    ):
+        r_fb_down = mcp_server.handle_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 63,
+                "method": "tools/call",
+                "params": {"name": "get_plan_schema", "arguments": {"include_example": False}},
+            },
+            client,
+        )
+        assert r_fb_down is not None and r_fb_down["result"]["isError"] is False
+        parsed_down = json.loads(r_fb_down["result"]["content"][0]["text"])
+        assert parsed_down["source"] == "local_fallback"
+        assert "example" not in parsed_down
+        assert "$defs" in parsed_down["schema"]
 
 
 # ---------------------------------------------------------------------------
@@ -1410,14 +1511,69 @@ def test_cli_patch_proposal_subcommands(
         }
 
 
+def test_cli_plan_schema_subcommand(capsys: pytest.CaptureFixture[str]) -> None:
+    schema_payload = {
+        "schema_version": "1.0",
+        "game_build": 588266,
+        "schema": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://satisfactory-mapper.local/schemas/factory-plan.v1.schema.json",
+            "title": "Satisfactory Mapper Factory Plan v1",
+            "type": "object",
+            "required": ["schema_version", "plan_name", "factories"],
+            "$defs": {"PlanFactory": {"type": "object"}},
+        },
+        "conventions": [
+            "Catalog-backed Display Name or 1.2.6 ClassName resolution.",
+            "Explicit [] = None vs '*' = All stop filters.",
+        ],
+        "example": {
+            "schema_version": "1.0",
+            "plan_name": "CLI Schema Example",
+            "factories": [],
+        },
+    }
+    router = _MockRouter({("GET", "/api/plan/schema"): schema_payload})
+    client = mapper_cli.MapperClient(base_url="http://mock.local:8000")
+
+    with patch.object(mapper_cli.urllib.request, "urlopen", side_effect=router):
+        # Default formatted output
+        rc1 = mapper_cli.run_cli(["plan-schema"], client=client)
+        out1 = capsys.readouterr().out
+        assert rc1 == 0
+        assert "Factory Plan Schema v1.0" in out1
+        assert "Authoring Conventions (2):" in out1
+        assert "CLI Schema Example" in out1
+
+        # --schema-only prints raw JSON Schema object
+        rc2 = mapper_cli.run_cli(["plan-schema", "--schema-only"], client=client)
+        out2 = capsys.readouterr().out
+        assert rc2 == 0
+        parsed_schema = json.loads(out2)
+        assert parsed_schema["title"] == "Satisfactory Mapper Factory Plan v1"
+        assert "conventions" not in parsed_schema
+
+        # --json prints full API payload
+        rc3 = mapper_cli.run_cli(["plan-schema", "--json"], client=client)
+        out3 = capsys.readouterr().out
+        assert rc3 == 0
+        parsed_full = json.loads(out3)
+        assert parsed_full["schema_version"] == "1.0"
+        assert parsed_full["game_build"] == 588266
+        assert parsed_full["example"]["plan_name"] == "CLI Schema Example"
+
+
 def test_skill_frontmatter_and_zero_em_dashes() -> None:
     """Verify Antigravity SKILL.md frontmatter and zero U+2014 across owned files."""
     skill_text = SKILL_PATH.read_text(encoding="utf-8")
     assert skill_text.startswith("---\n")
     assert "name: satisfactory-mapper" in skill_text
     assert "description:" in skill_text
+    assert "18 tools total" in skill_text
+    assert "get_plan_schema" in skill_text
 
     owned_files = [
+        REPO_ROOT / "backend" / "app" / "api" / "routes_observability.py",
         MCP_SERVER_PATH,
         CLI_PATH,
         SKILL_PATH,
@@ -1426,6 +1582,7 @@ def test_skill_frontmatter_and_zero_em_dashes() -> None:
         REPO_ROOT / "docker-compose.yml",
         REPO_ROOT / "README.md",
         Path(__file__),
+        REPO_ROOT / "backend" / "tests" / "test_api_integration.py",
     ]
     for fpath in owned_files:
         text = fpath.read_text(encoding="utf-8")
