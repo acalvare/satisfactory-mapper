@@ -15,14 +15,20 @@ from typing import Any
 
 import pytest
 
+from app.analysis.alerts import analyze_alerts
 from app.analysis.balance import analyze_balance
-from app.analysis.factories import analyze_factories
+from app.analysis.factories import (
+    _rollup_factory_health,
+    analyze_factories,
+    find_harmless_internal_bp_machine_ids,
+    find_terminal_machine_ids,
+)
 from app.analysis.plan_compare import compare_plan
 from app.infra.catalog import GameCatalog
 from app.infra.plan_loader import parse_and_validate_plan
 from app.parser.domain_extract import short_class_name
 from app.parser.save_model import SaveWorld
-from app.schemas import FactoryDetail, FactorySummary, ItemRate, Vec3M
+from app.schemas import FactoryDetail, FactorySummary, ItemRate, MachineDetail, Vec3M
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LATEST_SAVE = REPO_ROOT / "data" / "test-saves" / "latest.sav"
@@ -37,6 +43,7 @@ def catalog() -> GameCatalog:
 class _FakeFactoriesContainer:
     summaries: list[FactorySummary]
     all_factories: list[FactoryDetail] = field(default_factory=list)
+    factories: list[FactoryDetail] = field(default_factory=list)
     net_item_flows: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict)
 
 
@@ -268,3 +275,192 @@ def test_plan_compare_multi_output_without_primary_hint_uses_first_primary(
     # Overall status still escalates to under_producing because Alclad Sheet is 200 vs 280
     assert comp.status == "under_producing"
     assert comp.all_outputs_on_target is False
+
+
+@pytest.mark.skipif(not LATEST_SAVE.exists(), reason="latest.sav fixture unavailable")
+def test_real_save_terminal_efficiency_rollup(catalog: GameCatalog) -> None:
+    """Factory avg_efficiency must measure terminal output machines + generators, not internal feeders."""
+    world = SaveWorld.from_file(LATEST_SAVE)
+    facs = analyze_factories(world, catalog)
+    by_id = {f.factory_id: f for f in facs.all_factories}
+
+    # Modular Frame: 26 Steeled Frame Assemblers (~92.36%), NOT 82.9% dragged down by Copper Smelters
+    mf = by_id["fac-modular-frame"]
+    assert mf.avg_efficiency == pytest.approx(92.36, abs=0.2)
+
+    # Aluminum Casing & Alclad Sheet: 100% active output machines, NOT 62.7% from Copper Smelters
+    alu = by_id["fac-aluminum-casing-alclad-alumi"]
+    assert alu.avg_efficiency == pytest.approx(100.0, abs=0.1)
+    assert alu.health_status == "healthy"
+
+    # Rotor: 100% active Steel Rotor Assemblers, NOT 88% from overbuilt Caterium Wire Constructors
+    rotor = by_id["fac-rotor--200_2100"]
+    assert rotor.avg_efficiency == pytest.approx(100.0, abs=0.1)
+    assert rotor.health_status == "healthy"
+
+    # Motor: reflects true Motor Assembler output (~51.2%), NOT inflated to 73% by upstream feeders
+    motor = next(f for f in facs.all_factories if f.name == "Motor")
+    assert motor.avg_efficiency == pytest.approx(51.2, abs=0.3)
+
+    # Rubber & Plastic: still includes Fuel Generators (~86.5%) so starving power gens stay visible
+    rp = by_id["fac-rubber-plastic"]
+    assert 84.0 <= rp.avg_efficiency <= 89.0
+
+
+def _make_synth_machine(
+    actor_id: str,
+    building_class: str,
+    building_name: str,
+    recipe_class: str,
+    recipe_name: str,
+    eff: float,
+    health: str,
+) -> MachineDetail:
+    return MachineDetail(
+        actor_id=actor_id,
+        building_class=building_class,
+        building_name=building_name,
+        recipe_class=recipe_class,
+        recipe_name=recipe_name,
+        pos_m=Vec3M(x=0.0, y=0.0, z=0.0),
+        clock_pct=100.0,
+        somersloop_count=0,
+        production_boost_pct=100.0,
+        is_producing=(health == "healthy"),
+        efficiency_5m=eff,
+        power_mw=15.0 if health != "unpowered" else 0.0,
+        health_status=health,  # type: ignore[arg-type]
+    )
+
+
+def test_internal_machines_only_warn_when_top_level_efficiency_drops(
+    catalog: GameCatalog,
+) -> None:
+    """Starving/unpowered internal feeder machines must NOT warn when top-level output is >= 97.5%,
+    but MUST surface warnings as soon as top-level efficiency drops below 97.5%."""
+    leaving = {"Desc_ModularFrame_C"}
+    outputs = [
+        ItemRate(
+            item_class="Desc_ModularFrame_C",
+            display_name="Modular Frame",
+            rate_per_min=12.0,
+            max_rate_per_min=12.0,
+        )
+    ]
+
+    # Case A: Top-level Steeled Frame assemblers running at 100%, internal Copper Smelters broken
+    machines_healthy_top = [
+        _make_synth_machine(
+            f"asm_{i}",
+            "Build_AssemblerMk1_C",
+            "Assembler",
+            "Recipe_Alternate_ModularFrame_C",
+            "Alternate: Steeled Frame",
+            100.0,
+            "healthy",
+        )
+        for i in range(4)
+    ] + [
+        _make_synth_machine(
+            "smelter_unp",
+            "Build_SmelterMk1_C",
+            "Smelter",
+            "Recipe_IngotCopper_C",
+            "Copper Ingot",
+            0.0,
+            "unpowered",
+        ),
+        _make_synth_machine(
+            "smelter_starv",
+            "Build_SmelterMk1_C",
+            "Smelter",
+            "Recipe_IngotCopper_C",
+            "Copper Ingot",
+            35.0,
+            "starving",
+        ),
+    ]
+
+    harmless_a = find_harmless_internal_bp_machine_ids(machines_healthy_top, leaving, catalog)
+    terminal_a = find_terminal_machine_ids(machines_healthy_top, leaving, catalog)
+    assert terminal_a == {f"asm_{i}" for i in range(4)}
+
+    health_a, flags_a, eff_a, _ = _rollup_factory_health(
+        machines_healthy_top,
+        harmless_internal_bp_ids=harmless_a,
+        terminal_machine_ids=terminal_a,
+    )
+    assert eff_a == pytest.approx(100.0)
+    assert health_a == "healthy"
+    assert flags_a == []
+
+    fac_a = FactoryDetail(
+        factory_id="fac-synth-mf-healthy",
+        name="Synthetic Modular Frame",
+        centroid_m=Vec3M(x=0.0, y=0.0, z=0.0),
+        machine_count=len(machines_healthy_top),
+        active_machines=4,
+        avg_efficiency=eff_a,
+        health_status=health_a,
+        inferred_flags=flags_a,
+        power_mw=60.0,
+        outputs=outputs,
+        machines=machines_healthy_top,
+    )
+    alerts_a = analyze_alerts(
+        factories_result=_FakeFactoriesContainer(
+            summaries=[], all_factories=[fac_a], factories=[fac_a]
+        ),
+        catalog=catalog,
+    )
+    codes_a = {a.code for a in alerts_a.alerts}
+    assert not (codes_a & {"FACTORY_UNPOWERED", "FACTORY_STARVING", "FACTORY_BACK_PRESSURED", "FACTORY_WARNING"})
+
+    # Case B: Top-level Steeled Frame assemblers drop to 80% -> internal broken Smelters MUST warn!
+    machines_degraded_top = [
+        _make_synth_machine(
+            f"asm_{i}",
+            "Build_AssemblerMk1_C",
+            "Assembler",
+            "Recipe_Alternate_ModularFrame_C",
+            "Alternate: Steeled Frame",
+            80.0,
+            "degraded",
+        )
+        for i in range(4)
+    ] + machines_healthy_top[4:]
+
+    harmless_b = find_harmless_internal_bp_machine_ids(machines_degraded_top, leaving, catalog)
+    terminal_b = find_terminal_machine_ids(machines_degraded_top, leaving, catalog)
+    health_b, flags_b, eff_b, _ = _rollup_factory_health(
+        machines_degraded_top,
+        harmless_internal_bp_ids=harmless_b,
+        terminal_machine_ids=terminal_b,
+    )
+    assert eff_b == pytest.approx(80.0)
+    assert health_b == "warning"
+    assert "unpowered_inferred" in flags_b
+
+    fac_b = FactoryDetail(
+        factory_id="fac-synth-mf-degraded",
+        name="Synthetic Modular Frame",
+        centroid_m=Vec3M(x=0.0, y=0.0, z=0.0),
+        machine_count=len(machines_degraded_top),
+        active_machines=4,
+        avg_efficiency=eff_b,
+        health_status=health_b,
+        inferred_flags=flags_b,
+        power_mw=60.0,
+        outputs=outputs,
+        machines=machines_degraded_top,
+    )
+    alerts_b = analyze_alerts(
+        factories_result=_FakeFactoriesContainer(
+            summaries=[], all_factories=[fac_b], factories=[fac_b]
+        ),
+        catalog=catalog,
+    )
+    codes_b = {a.code for a in alerts_b.alerts}
+    assert "FACTORY_UNPOWERED" in codes_b
+    assert "FACTORY_STARVING" in codes_b
+

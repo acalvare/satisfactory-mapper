@@ -23,6 +23,7 @@ from app.analysis.factories import (
     PlanScope,
     compute_plan_scope,
     find_harmless_internal_bp_machine_ids,
+    find_terminal_machine_ids,
 )
 from app.analysis.fluid_diagnostics import (
     analyze_fluid_and_power_diagnostics,
@@ -811,15 +812,31 @@ def _build_factory_alerts(
             leaving_output_items,
             resolved_catalog,
         )
+        terminal_ids = find_terminal_machine_ids(
+            machines,
+            leaving_output_items,
+            resolved_catalog,
+        )
+        fac_avg_eff = float(getattr(fac, "avg_efficiency", 0.0))
+        # Internal (non-terminal) machines only raise warnings when top-level
+        # product/generator efficiency is actually dropping (< 97.5%).
+        suppress_internal_warnings = bool(terminal_ids) and (
+            fac_avg_eff >= _NEAR_100_HYSTERESIS_EFF_PCT
+        )
+        eval_machines = (
+            [m for m in machines if str(getattr(m, "actor_id", "")) in terminal_ids]
+            if suppress_internal_warnings
+            else machines
+        )
 
-        starving_machines = [m for m in machines if getattr(m, "health_status", "") == "starving"]
+        starving_machines = [m for m in eval_machines if getattr(m, "health_status", "") == "starving"]
         bp_machines = [
             m
-            for m in machines
+            for m in eval_machines
             if getattr(m, "health_status", "") == "back_pressured"
             and str(getattr(m, "actor_id", "")) not in harmless_internal_bp_ids
         ]
-        unpowered_machines = [m for m in machines if getattr(m, "health_status", "") == "unpowered"]
+        unpowered_machines = [m for m in eval_machines if getattr(m, "health_status", "") == "unpowered"]
 
         starving_count = len(starving_machines)
         back_pressured_count = len(bp_machines)

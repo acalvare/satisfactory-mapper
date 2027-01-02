@@ -1707,69 +1707,179 @@ def find_harmless_internal_bp_machine_ids(
     return harmless_ids
 
 
+def find_terminal_machine_ids(
+    machines: list[MachineDetail],
+    leaving_output_items: set[str],
+    catalog: Any,
+    buildings_by_id: dict[str, FactoryBuildingData] | None = None,
+) -> set[str]:
+    """Identify terminal machines whose efficiency defines the factory's headline efficiency.
+
+    A machine is terminal when:
+      1. It is a power generator (produces power for the grid / combined oil plants), OR
+      2. Its recipe produces at least one item in `leaving_output_items`.
+
+    Internal-only feeder stages (such as overbuilt Copper Ingot Smelters or Wire
+    Constructors consumed solely on-site) are excluded so harmlessly back-pressured
+    feeders do not drag down a healthy factory's efficiency, and healthy upstream
+    feeders do not mask a starving output stage.
+    """
+    if not machines:
+        return set()
+
+    recipes_map = (getattr(catalog, "recipes", None) or {}) if catalog is not None else {}
+    buildings_meta = (getattr(catalog, "buildings", None) or {}) if catalog is not None else {}
+
+    terminal_ids: set[str] = set()
+    for m in machines:
+        aid = str(getattr(m, "actor_id", ""))
+        if not aid:
+            continue
+
+        # 1. Power generators are always terminal outputs (MW)
+        is_gen = False
+        if buildings_by_id is not None and aid in buildings_by_id:
+            is_gen = buildings_by_id[aid].category == "generator"
+        else:
+            bcls = str(getattr(m, "building_class", "") or "")
+            bmeta = buildings_meta.get(bcls) or {}
+            if bmeta.get("category") == "generator":
+                is_gen = True
+            elif any(tok in bcls for tok in ("Generator", "Biomass", "Nuclear")):
+                is_gen = True
+        if is_gen:
+            terminal_ids.add(aid)
+            continue
+
+        # 2. Production machines producing at least one leaving output item
+        if not leaving_output_items or not recipes_map:
+            continue
+        rc = getattr(m, "recipe_class", None)
+        if not rc:
+            continue
+        rec = recipes_map.get(short_class_name(str(rc))) or recipes_map.get(str(rc))
+        if not rec:
+            continue
+        for prod in rec.get("products") or []:
+            prod_cls = short_class_name(str(prod.get("item_class", "")))
+            if prod_cls and prod_cls in leaving_output_items:
+                terminal_ids.add(aid)
+                break
+
+    return terminal_ids
+
+
 def _rollup_factory_health(
     machines: list[MachineDetail],
     harmless_internal_bp_ids: set[str] | None = None,
+    terminal_machine_ids: set[str] | None = None,
 ) -> tuple[FactoryHealthStatus, list[str], float, int]:
     if not machines:
         return "idle", [], 0.0, 0
 
     harmless_bp = harmless_internal_bp_ids or set()
     status_counts = Counter(m.health_status for m in machines)
-    effective_bp_count = sum(
-        1
-        for m in machines
-        if m.health_status == "back_pressured" and m.actor_id not in harmless_bp
-    )
     active_count = sum(1 for m in machines if m.is_producing)
     eff_machines = [
         m for m in machines if m.health_status not in ("standby", "no_recipe")
     ]
-    avg_eff = (
+    raw_avg_eff = (
         round(sum(m.efficiency_5m for m in eff_machines) / len(eff_machines), 2)
         if eff_machines
         else 0.0
     )
 
-    health_eff_machines = [
-        m for m in eff_machines if m.actor_id not in harmless_bp
-    ]
-    health_eff = (
-        round(
-            sum(m.efficiency_5m for m in health_eff_machines) / len(health_eff_machines),
+    # Prefer terminal machines (leaving-output producers + power generators) when
+    # supplied so overbuilt on-site feeder stages never distort factory efficiency.
+    terminal_eff_machines = (
+        [m for m in eff_machines if m.actor_id in terminal_machine_ids]
+        if terminal_machine_ids
+        else []
+    )
+    if terminal_eff_machines:
+        avg_eff = round(
+            sum(m.efficiency_5m for m in terminal_eff_machines) / len(terminal_eff_machines),
             2,
         )
-        if health_eff_machines
-        else avg_eff
+        health_eff_machines = [
+            m for m in terminal_eff_machines if m.actor_id not in harmless_bp
+        ]
+        health_eff = (
+            round(
+                sum(m.efficiency_5m for m in health_eff_machines) / len(health_eff_machines),
+                2,
+            )
+            if health_eff_machines
+            else avg_eff
+        )
+    else:
+        health_eff_machines = [
+            m for m in eff_machines if m.actor_id not in harmless_bp
+        ]
+        health_eff = (
+            round(
+                sum(m.efficiency_5m for m in health_eff_machines) / len(health_eff_machines),
+                2,
+            )
+            if health_eff_machines
+            else raw_avg_eff
+        )
+        avg_eff = health_eff
+
+    # Internal (non-terminal) machines only raise factory health warnings if top-level
+    # terminal efficiency is actually dropping (< 97.5%).
+    suppress_internal_warnings = bool(terminal_eff_machines) and (health_eff >= 97.5)
+    warn_machines = (
+        [m for m in machines if m.actor_id in terminal_machine_ids]
+        if (suppress_internal_warnings and terminal_machine_ids)
+        else machines
     )
-    non_harmless_count = sum(1 for m in machines if m.actor_id not in harmless_bp)
-    effective_n = non_harmless_count if non_harmless_count > 0 else len(machines)
+    warn_status_counts = Counter(m.health_status for m in warn_machines)
+    effective_bp_count = sum(
+        1
+        for m in warn_machines
+        if m.health_status == "back_pressured" and m.actor_id not in harmless_bp
+    )
+    non_harmless_count = sum(1 for m in warn_machines if m.actor_id not in harmless_bp)
+    effective_n = non_harmless_count if non_harmless_count > 0 else len(warn_machines)
 
     inferred_flags: list[str] = []
-    if status_counts["unpowered"] > 0:
+    if warn_status_counts["unpowered"] > 0:
         inferred_flags.append("unpowered_inferred")
 
     n = len(machines)
-    if status_counts["unpowered"] >= max(1, (n + 1) // 2):
+    warn_n = len(warn_machines) or n
+    if warn_status_counts["unpowered"] >= max(1, (warn_n + 1) // 2):
         health: FactoryHealthStatus = "unpowered"
     elif status_counts["standby"] + status_counts["no_recipe"] == n or (
         active_count == 0
-        and avg_eff < 1.0
+        and raw_avg_eff < 1.0
         and status_counts["starving"] == 0
         and status_counts["back_pressured"] == 0
     ):
         health = "idle"
     elif (
         health_eff >= 97.5
-        and status_counts["unpowered"] == 0
+        and warn_status_counts["unpowered"] == 0
         and effective_bp_count < max(1, (effective_n + 1) // 2)
     ):
         health = "healthy"
-    elif health_eff >= 95.0 and status_counts["starving"] == 0 and status_counts["unpowered"] == 0:
+    elif (
+        health_eff >= 95.0
+        and warn_status_counts["starving"] == 0
+        and warn_status_counts["unpowered"] == 0
+    ):
         health = "healthy"
-    elif health_eff < 50.0 or (status_counts["starving"] + status_counts["unpowered"]) > effective_n * 0.5:
+    elif (
+        health_eff < 50.0
+        or (warn_status_counts["starving"] + warn_status_counts["unpowered"]) > effective_n * 0.5
+    ):
         health = "critical"
-    elif health_eff < 80.0 or status_counts["starving"] > 0 or effective_bp_count > 0:
+    elif (
+        health_eff < 80.0
+        or warn_status_counts["starving"] > 0
+        or effective_bp_count > 0
+    ):
         health = "warning"
     else:
         health = "degraded"
@@ -3385,9 +3495,16 @@ def analyze_factories(
             catalog,
             internally_consumed_items=internally_consumed_items,
         )
+        terminal_machine_ids = find_terminal_machine_ids(
+            machines,
+            leaving_output_items,
+            catalog,
+            buildings_by_id=extracted.buildings_by_id,
+        )
         health_status, inferred_flags, avg_eff, active_machines = _rollup_factory_health(
             machines,
             harmless_internal_bp_ids=harmless_internal_bp_ids,
+            terminal_machine_ids=terminal_machine_ids,
         )
 
         # Recipe summary grouped by (recipe_class, building_name)
@@ -3409,10 +3526,17 @@ def analyze_factories(
                 }
             )
 
-        # Factory-scoped alerts
+        # Factory-scoped alerts (internal machines only trigger warnings when
+        # top-level terminal product efficiency is actually dropping < 97.5%)
         alerts: list[FactoryAlertRef] = []
+        suppress_internal_alerts = bool(terminal_machine_ids) and (avg_eff >= 97.5)
+        alert_machines = (
+            [m for m in machines if m.actor_id in terminal_machine_ids]
+            if suppress_internal_alerts
+            else machines
+        )
         by_status: dict[str, list[MachineDetail]] = defaultdict(list)
-        for m in machines:
+        for m in alert_machines:
             by_status[m.health_status].append(m)
 
         if by_status["unpowered"]:
@@ -3642,5 +3766,6 @@ __all__ = [
     "compute_plan_scope",
     "compute_platform_fill_pct",
     "find_harmless_internal_bp_machine_ids",
+    "find_terminal_machine_ids",
     "normalize_station_base_name",
 ]

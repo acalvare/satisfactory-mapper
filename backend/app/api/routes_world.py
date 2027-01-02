@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.analysis.diff import _dict_to_snapshot_summary
-from app.analysis.factories import compute_plan_scope
+from app.analysis.factories import compute_plan_scope, find_terminal_machine_ids
 from app.analysis.fluid_diagnostics import (
     _generator_fuel_rate_per_min,
     analyze_fluid_and_power_diagnostics,
@@ -291,6 +291,18 @@ def _compute_factory_hover_bottlenecks(
         for out in raw_outputs
         if getattr(out, "item_class", None)
     }
+    terminal_ids = find_terminal_machine_ids(
+        machines,
+        leaving_output_items,
+        catalog,
+        buildings_by_id=buildings_by_id,
+    )
+    fac_eff = float(
+        getattr(summary, "avg_efficiency", None)
+        if (summary is not None and getattr(summary, "avg_efficiency", None) is not None)
+        else getattr(detail, "avg_efficiency", 0.0)
+    )
+    suppress_internal_warnings = bool(terminal_ids) and (fac_eff >= 97.5)
 
     internally_consumed_items: set[str] = set()
     for m in machines:
@@ -351,6 +363,8 @@ def _compute_factory_hover_bottlenecks(
 
         if is_paused:
             paused_machines += 1
+            continue
+        if suppress_internal_warnings and actor_id not in terminal_ids:
             continue
         if is_unpowered:
             unpowered_machines += 1
