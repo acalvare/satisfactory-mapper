@@ -53,6 +53,7 @@ import {
   classifyFilterList,
   computeThroughputMargin,
   formatDistanceKm,
+  type CarCapacityDetail,
   type CatalogItemOption,
   type PlatformBayDetail,
   type SlotBayMatch,
@@ -1104,8 +1105,14 @@ export function TrainsView() {
                       </div>
                       <div className="cad-num text-[10px] text-slate-500">
                         Max {formatNumber(throughputSummary.totalMaxThroughput, 1)}/m vs{' '}
-                        {formatNumber(throughputSummary.totalDemand, 1)}/m demand
+                        {formatNumber(throughputSummary.totalDemand, 1)}/m{' '}
+                        {throughputSummary.maxFleetTrains > 1 ? 'share' : 'demand'}
                       </div>
+                      {throughputSummary.fleetSummaryText && (
+                        <div className="cad-num mt-0.5 text-[10px] text-cyan-300/80">
+                          Fleet ({throughputSummary.fleetSummaryText})
+                        </div>
+                      )}
                     </div>
                   </section>
 
@@ -1556,10 +1563,12 @@ export function TrainsView() {
                         </div>
                       </div>
                       <div className="grid grid-cols-1 gap-2.5 p-3 md:grid-cols-2 xl:grid-cols-3">
-                        {trainDetail.car_capacities!.map((cap) => {
+                        {trainDetail.car_capacities!.map((rawCap) => {
+                          const cap = rawCap as CarCapacityDetail;
                           const demand = cap.estimated_demand_per_min ?? null;
                           const shortfall =
                             demand !== null && demand > cap.max_throughput_per_min;
+                          const fleetCount = cap.fleet_train_count ?? 1;
                           return (
                             <div
                               key={`cap-${cap.slot_index}`}
@@ -1591,11 +1600,18 @@ export function TrainsView() {
                                   </div>
                                 </div>
                                 <div>
-                                  <div className="text-[10px] text-slate-500">Est. Demand</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {fleetCount > 1 ? `Est. Share (${fleetCount} trains)` : 'Est. Demand'}
+                                  </div>
                                   <div
                                     className={`cad-num ${
                                       shortfall ? 'font-bold text-rose-300' : 'text-slate-300'
                                     }`}
+                                    title={
+                                      fleetCount > 1 && cap.fleet_max_throughput_per_min != null && cap.fleet_demand_per_min != null
+                                        ? `Shared across ${fleetCount} active trains: ${formatNumber(cap.fleet_max_throughput_per_min, 1)} ${cap.unit}/min combined capacity vs ${formatNumber(cap.fleet_demand_per_min, 1)} ${cap.unit}/min demand`
+                                        : undefined
+                                    }
                                   >
                                     {demand !== null
                                       ? `${formatNumber(demand, 1)} ${cap.unit}/min`

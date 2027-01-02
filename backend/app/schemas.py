@@ -1112,6 +1112,9 @@ class CarCapacityDetail(BaseModel):
     unit: Literal["items", "m3"] = "items"
     max_throughput_per_min: float = 0.0
     estimated_demand_per_min: float | None = None
+    fleet_train_count: int = 1
+    fleet_max_throughput_per_min: float | None = None
+    fleet_demand_per_min: float | None = None
 
 
 class TrainSummary(BaseModel):

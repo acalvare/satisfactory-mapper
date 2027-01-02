@@ -7,7 +7,11 @@ export type TimetableStopDetail = Schemas['TimetableStopDetail'];
 export type DockingRuleSetSchema = Schemas['DockingRuleSetSchema'];
 export type StopBayAlignment = Schemas['StopBayAlignment'];
 export type SlotBayMatch = Schemas['SlotBayMatch'];
-export type CarCapacityDetail = Schemas['CarCapacityDetail'];
+export type CarCapacityDetail = Schemas['CarCapacityDetail'] & {
+  fleet_train_count?: number | null;
+  fleet_max_throughput_per_min?: number | null;
+  fleet_demand_per_min?: number | null;
+};
 export type PlatformBayDetail = Schemas['PlatformBayDetail'];
 export type PatchDiffItem = Schemas['PatchDiffItem'];
 export type RailSignalIssue = Schemas['RailSignalIssue'];
@@ -83,6 +87,8 @@ export function computeThroughputMargin(capacities: CarCapacityDetail[] | undefi
   totalMaxThroughput: number;
   totalDemand: number;
   hasShortfall: boolean;
+  maxFleetTrains: number;
+  fleetSummaryText: string | null;
 } {
   if (!capacities || capacities.length === 0) {
     return {
@@ -90,20 +96,39 @@ export function computeThroughputMargin(capacities: CarCapacityDetail[] | undefi
       totalMaxThroughput: 0,
       totalDemand: 0,
       hasShortfall: false,
+      maxFleetTrains: 1,
+      fleetSummaryText: null,
     };
   }
   let totalMax = 0;
   let totalDemand = 0;
   let worstMargin: number | null = null;
   let hasShortfall = false;
+  let maxFleetTrains = 1;
+  let worstFleetSummary: string | null = null;
 
   for (const cap of capacities) {
     totalMax += cap.max_throughput_per_min;
+    const fCount = cap.fleet_train_count ?? 1;
+    if (fCount > maxFleetTrains) {
+      maxFleetTrains = fCount;
+    }
     if (cap.estimated_demand_per_min !== null && cap.estimated_demand_per_min !== undefined && cap.estimated_demand_per_min > 0) {
       totalDemand += cap.estimated_demand_per_min;
       const marginPct = ((cap.max_throughput_per_min - cap.estimated_demand_per_min) / cap.estimated_demand_per_min) * 100;
       if (worstMargin === null || marginPct < worstMargin) {
         worstMargin = marginPct;
+        if (
+          fCount > 1 &&
+          cap.fleet_max_throughput_per_min !== null &&
+          cap.fleet_max_throughput_per_min !== undefined &&
+          cap.fleet_demand_per_min !== null &&
+          cap.fleet_demand_per_min !== undefined
+        ) {
+          worstFleetSummary = `${fCount} trains: ${Math.round(cap.fleet_max_throughput_per_min).toLocaleString()}/m vs ${Math.round(cap.fleet_demand_per_min).toLocaleString()}/m`;
+        } else {
+          worstFleetSummary = null;
+        }
       }
       if (cap.max_throughput_per_min < cap.estimated_demand_per_min) {
         hasShortfall = true;
@@ -116,6 +141,8 @@ export function computeThroughputMargin(capacities: CarCapacityDetail[] | undefi
     totalMaxThroughput: totalMax,
     totalDemand,
     hasShortfall,
+    maxFleetTrains,
+    fleetSummaryText: worstFleetSummary,
   };
 }
 

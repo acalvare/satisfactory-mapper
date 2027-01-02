@@ -812,12 +812,23 @@ def test_multicar_throughput_no_false_shortfall_on_real_save(
     cat_shortfalls = [d for d in cat1.diagnostics if d.code == "THROUGHPUT_SHORTFALL"]
     assert cat_shortfalls == []
 
-    # Genuine multi-car shortfall (e.g. Iron/Iron/Iron: 3 Iron Ingot cars) emits ONE diagnostic
+    # Iron/Iron/Iron & Iron/Iron/Iron 2 share Iron Ingot unload stations across 4 active trains
+    # (~4,113/min combined vs 1,980/min demand) -> ZERO false THROUGHPUT_SHORTFALL
     iron1 = next(t for t in latest_train_analysis.trains if t.name == "Iron/Iron/Iron")
     iron_shortfalls = [d for d in iron1.diagnostics if d.code == "THROUGHPUT_SHORTFALL"]
-    assert len(iron_shortfalls) == 1
-    assert "3 cars" in iron_shortfalls[0].message
-    assert "combined max rail throughput" in iron_shortfalls[0].message
+    assert iron_shortfalls == []
+    iron_cars = [c for c in iron1.car_capacities if c.item_class == "Desc_IronIngot_C"]
+    assert len(iron_cars) == 3
+    assert all(c.fleet_train_count == 4 for c in iron_cars)
+    assert sum(c.max_throughput_per_min for c in iron_cars) > sum(
+        (c.estimated_demand_per_min or 0.0) for c in iron_cars
+    )
+
+    # Genuine single-train shortfall (Frames 2 for Modular Frame: 60.2/min vs 75/min) STILL fires
+    frames2 = next(t for t in latest_train_analysis.trains if "Frames 2" in t.name)
+    frames2_shortfalls = [d for d in frames2.diagnostics if d.code == "THROUGHPUT_SHORTFALL"]
+    assert len(frames2_shortfalls) == 1
+    assert "Modular Frame" in frames2_shortfalls[0].message
 
 
 def test_multicar_throughput_synthetic_shortfall_and_station_dedup(
@@ -1000,3 +1011,99 @@ def test_multicar_throughput_synthetic_shortfall_and_station_dedup(
     )
     assert len(diags_fallback) == 1
     assert all(c.estimated_demand_per_min == pytest.approx(750.0, abs=0.01) for c in caps_fallback)
+
+
+def test_multi_train_fleet_throughput_allocation_and_shortfall(
+    catalog: GameCatalog,
+) -> None:
+    """Multiple active trains serving the same unload station share its demand proportionally
+    to capacity: sufficient combined fleet emits ZERO shortfalls, insufficient combined fleet
+    emits a clear fleet-level THROUGHPUT_SHORTFALL."""
+    from app.analysis.trains import (
+        _extract_train_car_plan_context,
+        _finalize_train_capacities_and_shortfalls,
+    )
+
+    def make_veh(slot: int, is_loco: bool, item_cls: str | None = None) -> TrainVehicleData:
+        inv: list[InventoryItemData] = []
+        if item_cls is not None:
+            inv.append(
+                InventoryItemData(
+                    slot_index=0,
+                    item_class_path=f"/Game/FactoryGame/Resource/Parts/{item_cls}.{item_cls}",
+                    item_short_class=item_cls,
+                    raw_num_items=100,
+                    is_fluid=False,
+                    quantity=100.0,
+                    unit="items",
+                )
+            )
+        return TrainVehicleData(
+            actor_id=f"veh_{slot}",
+            class_path="BP_Locomotive_C" if is_loco else "BP_FreightWagon_C",
+            vehicle_kind="locomotive" if is_loco else "freight_wagon",
+            pos_cm=(0.0, 0.0, 0.0),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            is_orientation_reversed=False,
+            is_simulated=True,
+            track_position=None,
+            coupler_0=None,
+            coupler_1=None,
+            inventory=inv,
+        )
+
+    # Each train has 1 Iron Ingot car (3,200 capacity).
+    # Train A: 6.4 min loop -> 500/min. Train B: 6.4 min loop -> 500/min. Combined = 1,000/min.
+    vehs = [make_veh(0, True), make_veh(1, False, "Desc_IronIngot_C")]
+    unload_stop = TimetableStopDetail(
+        stop_index=0,
+        station_id="ST_IRON_IN",
+        station_name="Steel Ingot",
+        station_identifier_path="ST_IRON_IN",
+        docking_rule_set=DockingRuleSetSchema(
+            load_filter_descriptors=["FGNoneDescriptor"],
+            unload_filter_descriptors=["Desc_IronIngot_C"],
+        ),
+    )
+
+    # Case A: Shared demand 800/min <= combined 1,000/min (even though > single train 500/min) -> OK!
+    dem_ok = {"ST_IRON_IN": {"Desc_IronIngot_C": 800.0}}
+    ctx_a = _extract_train_car_plan_context(
+        "T_A", True, vehs, False, catalog, 6.4, [unload_stop], {}, dem_ok
+    )
+    ctx_b = _extract_train_car_plan_context(
+        "T_B", True, vehs, False, catalog, 6.4, [unload_stop], {}, dem_ok
+    )
+    station_tp = {("ST_IRON_IN", "Desc_IronIngot_C"): 1000.0}
+    station_trains = {("ST_IRON_IN", "Desc_IronIngot_C"): {"T_A", "T_B"}}
+    train_tp = {("T_A", "Desc_IronIngot_C"): 500.0, ("T_B", "Desc_IronIngot_C"): 500.0}
+
+    caps_a, diags_a = _finalize_train_capacities_and_shortfalls(
+        ctx_a,
+        station_fleet_tp=station_tp,
+        station_fleet_trains=station_trains,
+        train_tp_by_id_item=train_tp,
+    )
+    assert diags_a == []
+    assert caps_a[0].estimated_demand_per_min == pytest.approx(400.0, abs=0.1)
+    assert caps_a[0].fleet_train_count == 2
+    assert caps_a[0].fleet_max_throughput_per_min == pytest.approx(1000.0, abs=0.1)
+    assert caps_a[0].fleet_demand_per_min == pytest.approx(800.0, abs=0.1)
+
+    # Case B: Shared demand 1,400/min > combined 1,000/min -> fleet-aware THROUGHPUT_SHORTFALL
+    dem_short = {"ST_IRON_IN": {"Desc_IronIngot_C": 1400.0}}
+    ctx_a2 = _extract_train_car_plan_context(
+        "T_A", True, vehs, False, catalog, 6.4, [unload_stop], {}, dem_short
+    )
+    caps_a2, diags_a2 = _finalize_train_capacities_and_shortfalls(
+        ctx_a2,
+        station_fleet_tp=station_tp,
+        station_fleet_trains=station_trains,
+        train_tp_by_id_item=train_tp,
+    )
+    assert len(diags_a2) == 1
+    assert diags_a2[0].code == "THROUGHPUT_SHORTFALL"
+    assert "Fleet (2 trains)" in diags_a2[0].message
+    assert "1000.0/min" in diags_a2[0].message
+    assert "1400.0/min" in diags_a2[0].message
+    assert caps_a2[0].estimated_demand_per_min == pytest.approx(700.0, abs=0.1)
