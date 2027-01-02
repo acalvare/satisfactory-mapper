@@ -66,6 +66,9 @@ export interface View3DSlice {
   selectedEntity3D: Selected3DEntity | null;
   showFlowAnimation: boolean;
   showFloorSlabs3D: boolean;
+  showStageLabels3D: boolean;
+  showStationLabels3D: boolean;
+  showSplitterTags3D: boolean;
   colorMode3D: ColorMode3D;
   labelMode3D: LabelMode3D;
   labelScale3D: LabelScale3D;
@@ -92,6 +95,9 @@ export interface View3DSlice {
   setSelectedEntity3D: (entity: Selected3DEntity | null) => void;
   setShowFlowAnimation: (enabled: boolean) => void;
   setShowFloorSlabs3D: (enabled: boolean) => void;
+  setShowStageLabels3D: (enabled: boolean) => void;
+  setShowStationLabels3D: (enabled: boolean) => void;
+  setShowSplitterTags3D: (enabled: boolean) => void;
   setColorMode3D: (mode: ColorMode3D) => void;
   setLabelMode3D: (mode: LabelMode3D) => void;
   setLabelScale3D: (scale: LabelScale3D) => void;
@@ -115,6 +121,9 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
   selectedEntity3D: null,
   showFlowAnimation: true,
   showFloorSlabs3D: true,
+  showStageLabels3D: true,
+  showStationLabels3D: true,
+  showSplitterTags3D: false,
   colorMode3D: 'health',
   labelMode3D: loadLabelMode3D(),
   labelScale3D: loadLabelScale3D(),
@@ -195,6 +204,9 @@ export const createView3DSlice: StateCreator<View3DSlice, [], [], View3DSlice> =
     }),
   setShowFlowAnimation: (showFlowAnimation) => set({ showFlowAnimation }),
   setShowFloorSlabs3D: (showFloorSlabs3D) => set({ showFloorSlabs3D }),
+  setShowStageLabels3D: (showStageLabels3D) => set({ showStageLabels3D }),
+  setShowStationLabels3D: (showStationLabels3D) => set({ showStationLabels3D }),
+  setShowSplitterTags3D: (showSplitterTags3D) => set({ showSplitterTags3D }),
   setColorMode3D: (colorMode3D) => set({ colorMode3D }),
   setLabelMode3D: (labelMode3D) => {
     saveLabelMode3D(labelMode3D);

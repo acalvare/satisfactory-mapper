@@ -432,6 +432,22 @@ class FactoryHoverBottleneckItem(BaseModel):
     demand_per_min: float
     unit: Literal["items/min", "m3/min"]
     reason: str | None = None
+    live_rate_per_min: float | None = None
+    required_rate_per_min: float | None = None
+    source_kind: Literal[
+        "train",
+        "belt_pipe",
+        "extractor",
+        "unconnected",
+        "onsite_belt_bottleneck",
+        "onsite_underbuilt",
+        "onsite_standby",
+        "onsite_unpowered",
+        "hybrid",
+        "pipe_sloshing",
+    ] | None = None
+    source_badge: str | None = None
+    causal_chain: str | None = None
 
 
 class MapFactoryFootprint(BaseModel):

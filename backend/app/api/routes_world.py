@@ -20,6 +20,7 @@ from app.analysis.factories import (
     find_harmless_internal_bp_machine_ids,
     find_terminal_machine_ids,
 )
+from app.analysis.factory_logistics import trace_factory_input_sources
 from app.analysis.fluid_diagnostics import (
     _generator_fuel_rate_per_min,
     analyze_fluid_and_power_diagnostics,
@@ -273,8 +274,11 @@ def _compute_factory_hover_bottlenecks(
     sloshing_pairs: set[tuple[str, str]],
     catalog: Any,
     summary: Any | None = None,
+    factories_result: Any | None = None,
+    station_bay_fill_by_key: dict[tuple[str, int], float] | None = None,
 ) -> tuple[list[FactoryHoverBottleneckItem], list[FactoryHoverBottleneckItem], int, int]:
-    """Compute hover bottleneck diagnostics (missing inputs, blocked outputs, unpowered, paused)."""
+    """Compute root-cause hover bottleneck diagnostics (root missing inputs with supply source,
+    blocked outputs, unpowered, paused)."""
     if detail is None:
         return [], [], 0, 0
 
@@ -528,6 +532,390 @@ def _compute_factory_hover_bottlenecks(
                     blocked_counts[ic] += 1
                     blocked_demand[ic] += per_min
 
+    def _item_display(ic: str) -> str:
+        meta = items_map.get(ic) or {}
+        return str(meta.get("display_name") or ic)
+
+    # Index all on-site producers by produced item_class for root-cause chain collapsing
+    onsite_producers_by_item: dict[str, list[Any]] = defaultdict(list)
+    for m in machines:
+        rc = short_class_name(str(getattr(m, "recipe_class", None) or ""))
+        rec = recipes_map.get(rc) if rc else None
+        if not rec:
+            continue
+        for prod in rec.get("products") or []:
+            pc = short_class_name(str(prod.get("item_class", "")))
+            if pc:
+                onsite_producers_by_item[pc].append(m)
+
+    # Collapse intermediate starved symptoms into true leaf root causes + build causal chains
+    input_sources_map: dict[str, list[Any]] = {}
+    if missing_counts and factories_result is not None:
+        try:
+            input_sources_map = trace_factory_input_sources(
+                factories_result, catalog, factory_id
+            )
+        except Exception:
+            input_sources_map = {}
+
+    upstream_starved_by_item: dict[str, list[str]] = defaultdict(list)
+    extra_leaf_counts: dict[str, int] = defaultdict(int)
+    extra_leaf_totals: dict[str, int] = defaultdict(int)
+    extra_leaf_demand: dict[str, float] = defaultdict(float)
+
+    for ic in list(missing_counts.keys()):
+        prods = onsite_producers_by_item.get(ic) or []
+        if not prods:
+            continue
+        for pm in prods:
+            paid = str(getattr(pm, "actor_id", ""))
+            if relevant_warning_ids is not None and paid not in relevant_warning_ids:
+                continue
+            p_hs = str(getattr(pm, "health_status", ""))
+            p_eff = float(getattr(pm, "efficiency_5m", 0.0) or 0.0)
+            if p_hs in ("standby", "no_recipe", "back_pressured") or p_eff >= 95.0:
+                continue
+            prc = short_class_name(str(getattr(pm, "recipe_class", None) or ""))
+            prec = recipes_map.get(prc) if prc else None
+            if not prec:
+                continue
+            pb = buildings_by_id.get(paid)
+            p_clock = max(
+                0.0,
+                float(
+                    getattr(pb, "current_potential", 1.0)
+                    if pb is not None
+                    else float(getattr(pm, "clock_pct", 100.0) or 100.0) / 100.0
+                ),
+            )
+            inv_by_cls = {
+                short_class_name(str(e.item_class)): e
+                for e in (getattr(pm, "input_inventory", None) or [])
+                if getattr(e, "item_class", None)
+            }
+            for ing in prec.get("ingredients") or []:
+                up_ic = short_class_name(str(ing.get("item_class", "")))
+                if not up_ic:
+                    continue
+                entry = inv_by_cls.get(up_ic)
+                amt = float(ing.get("amount", 0.0) or 0.0)
+                is_low = (
+                    entry is None
+                    or (entry.fill_pct is not None and float(entry.fill_pct) < 50.0)
+                    or (amt > 0.0 and float(entry.quantity) < amt * 1.5)
+                )
+                if is_low or up_ic in missing_counts:
+                    if up_ic not in upstream_starved_by_item[ic]:
+                        upstream_starved_by_item[ic].append(up_ic)
+                    if up_ic not in missing_counts:
+                        extra_leaf_counts[up_ic] += 1
+                        extra_leaf_demand[up_ic] += float(ing.get("per_min", 0.0) or 0.0) * p_clock
+                        extra_leaf_totals[up_ic] = max(extra_leaf_totals[up_ic], len(prods))
+
+    candidate_counts: dict[str, int] = dict(missing_counts)
+    candidate_totals: dict[str, int] = dict(total_ing_machines)
+    candidate_demand: dict[str, float] = dict(missing_demand)
+    for up_ic, cnt in extra_leaf_counts.items():
+        if up_ic not in candidate_counts:
+            candidate_counts[up_ic] = cnt
+            candidate_totals[up_ic] = max(cnt, extra_leaf_totals.get(up_ic, cnt))
+            candidate_demand[up_ic] = extra_leaf_demand.get(up_ic, 0.0)
+
+    downstream_chain_by_leaf: dict[str, list[str]] = defaultdict(list)
+    collapsed_intermediates: set[str] = set()
+
+    def _trace_leaves(ic: str, visited: set[str]) -> list[str]:
+        ups = [
+            u
+            for u in upstream_starved_by_item.get(ic, [])
+            if u in candidate_counts and u not in visited
+        ]
+        if not ups:
+            return [ic]
+        has_external = bool(input_sources_map.get(ic))
+        if not has_external:
+            collapsed_intermediates.add(ic)
+        leaves: list[str] = []
+        for u in ups:
+            for lf in _trace_leaves(u, visited | {ic}):
+                if lf not in leaves:
+                    leaves.append(lf)
+                if ic not in downstream_chain_by_leaf[lf]:
+                    downstream_chain_by_leaf[lf].append(ic)
+        return leaves
+
+    for ic in list(candidate_counts.keys()):
+        _trace_leaves(ic, set())
+
+    leaf_missing_keys = [
+        ic for ic in candidate_counts.keys() if ic not in collapsed_intermediates
+    ]
+    if not leaf_missing_keys:
+        leaf_missing_keys = list(candidate_counts.keys())
+
+    fac_input_rates: dict[str, tuple[float, float]] = {}
+    for ir in (getattr(detail, "inputs", None) or []):
+        ir_cls = short_class_name(str(getattr(ir, "item_class", "")))
+        if ir_cls:
+            fac_input_rates[ir_cls] = (
+                float(getattr(ir, "rate_per_min", 0.0) or 0.0),
+                float(
+                    getattr(ir, "max_rate_per_min", None)
+                    or getattr(ir, "rate_per_min", 0.0)
+                    or 0.0
+                ),
+            )
+
+    def _classify_root_cause(
+        item_class: str,
+        is_fl: bool,
+        is_sloshing: bool,
+    ) -> tuple[
+        Literal[
+            "train",
+            "belt_pipe",
+            "extractor",
+            "unconnected",
+            "onsite_belt_bottleneck",
+            "onsite_underbuilt",
+            "onsite_standby",
+            "onsite_unpowered",
+            "hybrid",
+            "pipe_sloshing",
+        ]
+        | None,
+        str | None,
+        str | None,
+        float | None,
+        float | None,
+    ]:
+        srcs = input_sources_map.get(item_class) or []
+        onsite_prods = onsite_producers_by_item.get(item_class) or []
+        downstream_names = [_item_display(d) for d in downstream_chain_by_leaf.get(item_class, [])[:3]]
+
+        # Compute factory-wide apples-to-apples (live_rate, required_rate) for this item
+        live_rate: float | None = None
+        req_rate: float | None = None
+        if onsite_prods and not srcs:
+            prod_live = 0.0
+            for pm in onsite_prods:
+                if str(getattr(pm, "health_status", "")) == "standby":
+                    continue
+                prc = short_class_name(str(getattr(pm, "recipe_class", None) or ""))
+                prec = recipes_map.get(prc) if prc else None
+                if not prec:
+                    continue
+                clk = float(getattr(pm, "clock_pct", 100.0) or 100.0) / 100.0
+                bst = max(1.0, float(getattr(pm, "production_boost_pct", 100.0) or 100.0) / 100.0)
+                eff = float(getattr(pm, "efficiency_5m", 0.0) or 0.0) / 100.0
+                for p in prec.get("products") or []:
+                    if short_class_name(str(p.get("item_class", ""))) == item_class:
+                        prod_live += float(p.get("per_min", 0.0) or 0.0) * clk * bst * eff
+            cons_max = 0.0
+            for cm in machines:
+                if str(getattr(cm, "health_status", "")) == "standby":
+                    continue
+                crc = short_class_name(str(getattr(cm, "recipe_class", None) or ""))
+                crec = recipes_map.get(crc) if crc else None
+                if not crec:
+                    continue
+                clk = float(getattr(cm, "clock_pct", 100.0) or 100.0) / 100.0
+                for ing in crec.get("ingredients") or []:
+                    if short_class_name(str(ing.get("item_class", ""))) == item_class:
+                        cons_max += float(ing.get("per_min", 0.0) or 0.0) * clk
+            if cons_max > 0.0:
+                live_rate = round(prod_live, 1)
+                req_rate = round(cons_max, 1)
+        elif item_class in fac_input_rates:
+            lr, rr = fac_input_rates[item_class]
+            if rr > 0.0:
+                live_rate = round(lr, 1)
+                req_rate = round(rr, 1)
+
+        if is_sloshing:
+            chain_txt = (
+                f"Starves {' -> '.join(downstream_names)}"
+                if downstream_names
+                else "600 m3/min single-ended pipe manifold sloshing"
+            )
+            return "pipe_sloshing", "PIPE SLOSHING", chain_txt, live_rate, req_rate
+
+        train_srcs = [s for s in srcs if getattr(s, "source_type", "") == "station_bay"]
+        fac_srcs = [s for s in srcs if getattr(s, "source_type", "") == "factory"]
+        ext_srcs = [s for s in srcs if getattr(s, "source_type", "") == "extractor"]
+
+        if onsite_prods and (train_srcs or fac_srcs):
+            running_onsite = sum(
+                1 for pm in onsite_prods if float(getattr(pm, "efficiency_5m", 0.0) or 0.0) >= 5.0
+            )
+            if train_srcs:
+                trains: list[str] = []
+                for ts in train_srcs:
+                    for tn in getattr(ts, "visiting_trains", None) or []:
+                        if tn not in trains:
+                            trains.append(tn)
+                train_label = ", ".join(trains[:2]) if trains else (train_srcs[0].station_name or "train")
+                if len(trains) > 2:
+                    train_label += f" +{len(trains) - 2}"
+                chain_parts = [f"Trains ({train_label}) + on-site ({running_onsite}/{len(onsite_prods)} running)"]
+            else:
+                up_names = []
+                for fs in fac_srcs:
+                    for un in getattr(fs, "upstream_factory_names", None) or []:
+                        if un not in up_names:
+                            up_names.append(un)
+                up_label = ", ".join(up_names[:2]) or "upstream factory"
+                chain_parts = [f"Belt from {up_label} + on-site ({running_onsite}/{len(onsite_prods)} running)"]
+            if downstream_names:
+                chain_parts.append(f"starves {' -> '.join(downstream_names)}")
+            badge = "HYBRID: TRAIN + ON-SITE" if train_srcs else "HYBRID: BELT + ON-SITE"
+            return "hybrid", badge, "; ".join(chain_parts), live_rate, req_rate
+
+        if onsite_prods and not srcs:
+            n_tot = len(onsite_prods)
+            n_standby = sum(1 for pm in onsite_prods if str(getattr(pm, "health_status", "")) == "standby")
+            n_unp = sum(1 for pm in onsite_prods if str(getattr(pm, "health_status", "")) == "unpowered")
+            active_prods = [
+                pm for pm in onsite_prods if str(getattr(pm, "health_status", "")) not in ("standby", "no_recipe")
+            ]
+            avg_prod_eff = (
+                sum(float(getattr(pm, "efficiency_5m", 0.0) or 0.0) for pm in active_prods) / len(active_prods)
+                if active_prods
+                else 0.0
+            )
+            # Check if on-site producers have backed-up output slots while downstream starves
+            # -> unmistakable signature of an internal belt/pipe throughput cap or disconnect!
+            backed_up_prods = 0
+            prod_max_rate = 0.0
+            for pm in active_prods:
+                prc = short_class_name(str(getattr(pm, "recipe_class", None) or ""))
+                prec = recipes_map.get(prc) if prc else None
+                if prec:
+                    clk = float(getattr(pm, "clock_pct", 100.0) or 100.0) / 100.0
+                    bst = max(1.0, float(getattr(pm, "production_boost_pct", 100.0) or 100.0) / 100.0)
+                    for p in prec.get("products") or []:
+                        if short_class_name(str(p.get("item_class", ""))) == item_class:
+                            prod_max_rate += float(p.get("per_min", 0.0) or 0.0) * clk * bst
+                p_hs = str(getattr(pm, "health_status", ""))
+                out_full = p_hs == "back_pressured"
+                if not out_full:
+                    for oe in getattr(pm, "output_inventory", None) or []:
+                        if short_class_name(str(getattr(oe, "item_class", ""))) == item_class:
+                            if oe.fill_pct is not None and float(oe.fill_pct) >= 75.0:
+                                out_full = True
+                                break
+                if out_full:
+                    backed_up_prods += 1
+
+            cap_gap_note = ""
+            if req_rate is not None and prod_max_rate > 0.0 and prod_max_rate + 0.5 < req_rate:
+                gap = round(req_rate - prod_max_rate, 1)
+                cap_gap_note = f"; also +{gap:g}/m underbuilt"
+
+            if n_unp > 0:
+                return (
+                    "onsite_unpowered",
+                    f"ON-SITE UNPOWERED ({n_unp}/{n_tot})",
+                    f"Wire on-site {_item_display(item_class)} machines to restore supply",
+                    live_rate,
+                    req_rate,
+                )
+            if backed_up_prods > 0:
+                conduit_word = "pipe" if is_fl else "belt"
+                return (
+                    "onsite_belt_bottleneck",
+                    f"{conduit_word.upper()} BOTTLENECK ({backed_up_prods}/{len(active_prods)} outputs full)",
+                    f"On-site {_item_display(item_class)} outputs are backed up while downstream starves; split/upgrade {conduit_word}s{cap_gap_note}",
+                    live_rate,
+                    req_rate,
+                )
+            if n_standby == n_tot or (n_standby > 0 and avg_prod_eff >= 95.0):
+                return (
+                    "onsite_standby",
+                    f"ON-SITE STANDBY ({n_standby}/{n_tot} paused)",
+                    f"Resume paused on-site {_item_display(item_class)} machines",
+                    live_rate,
+                    req_rate,
+                )
+            if avg_prod_eff >= 95.0:
+                return (
+                    "onsite_underbuilt",
+                    f"ON-SITE UNDERBUILT ({len(active_prods)}/{n_tot} @ {round(avg_prod_eff)}%)",
+                    f"On-site {_item_display(item_class)} inputs are full{cap_gap_note or '; add capacity or overclock'}",
+                    live_rate,
+                    req_rate,
+                )
+            return (
+                "onsite_belt_bottleneck",
+                f"ON-SITE BOTTLENECK ({round(avg_prod_eff)}%)",
+                f"Check on-site {_item_display(item_class)} manifold belts or buffers{cap_gap_note}",
+                live_rate,
+                req_rate,
+            )
+
+        if train_srcs:
+            ts = train_srcs[0]
+            trains = list(getattr(ts, "visiting_trains", None) or [])
+            t_label = trains[0] if trains else (getattr(ts, "station_name", None) or "Train Station")
+            if len(t_label) > 22:
+                t_label = t_label[:21] + ".."
+            bay_idx = getattr(ts, "bay_index", None)
+            st_id = str(getattr(ts, "station_id", "") or "")
+            bay_fill: float | None = None
+            if station_bay_fill_by_key and st_id and bay_idx is not None:
+                bay_fill = station_bay_fill_by_key.get((st_id, int(bay_idx)))
+            bay_parts: list[str] = []
+            if bay_idx is not None:
+                bay_parts.append(f"Bay {bay_idx}")
+            if getattr(ts, "is_mixed_sushi_bay", False):
+                bay_parts.append("Sushi")
+            elif bay_fill is not None:
+                bay_parts.append(f"{round(bay_fill)}% full")
+            suffix = f" ({' · '.join(bay_parts)})" if bay_parts else ""
+            badge = f"TRAIN: {t_label}{suffix}"
+
+            up_names = list(getattr(ts, "upstream_factory_names", None) or [])
+            chain_bits: list[str] = []
+            if up_names:
+                chain_bits.append(f"From {', '.join(up_names[:2])}")
+            if downstream_names:
+                chain_bits.append(f"starves {' -> '.join(downstream_names)}")
+            elif bay_fill is not None and bay_fill < 10.0:
+                chain_bits.append("unload bay empty")
+            chain_txt = " -> ".join(chain_bits) if chain_bits else None
+            return "train", badge, chain_txt, live_rate, req_rate
+
+        if fac_srcs:
+            up_names = []
+            for fs in fac_srcs:
+                for un in getattr(fs, "upstream_factory_names", None) or []:
+                    if un not in up_names:
+                        up_names.append(un)
+            up_label = ", ".join(up_names[:2]) or "Upstream factory"
+            mode_word = "PIPE" if is_fl else "BELT"
+            badge = f"{mode_word} <- {up_label}"
+            chain_txt = f"Starves {' -> '.join(downstream_names)}" if downstream_names else None
+            return "belt_pipe", badge, chain_txt, live_rate, req_rate
+
+        if ext_srcs:
+            badge = "LOCAL EXTRACTOR"
+            chain_txt = (
+                f"Starves {' -> '.join(downstream_names)}"
+                if downstream_names
+                else "Check local miner/extractor clock or belt/pipe tier"
+            )
+            return "extractor", badge, chain_txt, live_rate, req_rate
+
+        if not onsite_prods and not srcs:
+            chain_txt = (
+                f"Stalls on-site {' -> '.join(downstream_names)}"
+                if downstream_names
+                else "No incoming train, belt, pipe, or extractor connected"
+            )
+            return "unconnected", "NO SUPPLY WIRED", chain_txt, live_rate, req_rate
+
+        return None, None, None, live_rate, req_rate
+
     def _build_item(
         item_class: str,
         affected: int,
@@ -539,12 +927,20 @@ def _compute_factory_hover_bottlenecks(
         meta = items_map.get(item_class) or {}
         is_fl = _is_fluid_item(item_class)
         unit: Literal["items/min", "m3/min"] = "m3/min" if is_fl else "items/min"
+        is_sloshing = (not is_blocked_output) and is_fl and (factory_id, item_class) in sloshing_pairs
         if is_blocked_output:
             reason = "output full"
-        elif is_fl and (factory_id, item_class) in sloshing_pairs:
+            source_kind, source_badge, causal_chain, live_rate, req_rate = None, None, None, None, None
+        elif is_sloshing:
             reason = "pipe sloshing"
+            source_kind, source_badge, causal_chain, live_rate, req_rate = _classify_root_cause(
+                item_class, is_fl, True
+            )
         else:
             reason = "empty input"
+            source_kind, source_badge, causal_chain, live_rate, req_rate = _classify_root_cause(
+                item_class, is_fl, False
+            )
         return FactoryHoverBottleneckItem(
             item_class=item_class,
             item_name=str(meta.get("display_name") or item_class),
@@ -554,19 +950,24 @@ def _compute_factory_hover_bottlenecks(
             demand_per_min=round(demand, 1),
             unit=unit,
             reason=reason,
+            live_rate_per_min=live_rate,
+            required_rate_per_min=req_rate,
+            source_kind=source_kind,
+            source_badge=source_badge,
+            causal_chain=causal_chain,
         )
 
     missing_items = [
         _build_item(
             ic,
-            cnt,
-            total_ing_machines.get(ic, cnt),
-            missing_demand.get(ic, 0.0),
+            candidate_counts[ic],
+            candidate_totals.get(ic, candidate_counts[ic]),
+            candidate_demand.get(ic, 0.0),
             is_blocked_output=False,
         )
-        for ic, cnt in sorted(
-            missing_counts.items(),
-            key=lambda kv: (-kv[1], -missing_demand.get(kv[0], 0.0), kv[0]),
+        for ic in sorted(
+            leaf_missing_keys,
+            key=lambda k: (-candidate_counts[k], -candidate_demand.get(k, 0.0), k),
         )[:4]
     ]
 
@@ -945,6 +1346,23 @@ async def get_world_map(
             if d.code == "FLUID_MANIFOLD_SLOSHING" and d.factory_id and d.fluid_item_class
         }
 
+        station_bay_fill_by_key: dict[tuple[str, int], float] = {}
+        if trains_res is not None:
+            for st in getattr(trains_res, "stations", []) or []:
+                st_keys = {
+                    str(getattr(st, "station_id", "") or ""),
+                    str(getattr(st, "actor_id", "") or ""),
+                    short_class_name(str(getattr(st, "actor_id", "") or "")),
+                }
+                for plat in getattr(st, "platforms", []) or []:
+                    bidx = getattr(plat, "bay_index", None)
+                    bfill = getattr(plat, "fill_pct", None)
+                    if bidx is None or bfill is None:
+                        continue
+                    for sk in st_keys:
+                        if sk:
+                            station_bay_fill_by_key[(sk, int(bidx))] = float(bfill)
+
         for summary in getattr(factories_res, "summaries", []) or []:
             if hide_legacy and summary.is_legacy:
                 continue
@@ -991,6 +1409,8 @@ async def get_world_map(
                     sloshing_pairs,
                     rt.catalog,
                     summary=summary,
+                    factories_result=all_factories_res,
+                    station_bay_fill_by_key=station_bay_fill_by_key,
                 )
             )
             map_factories.append(

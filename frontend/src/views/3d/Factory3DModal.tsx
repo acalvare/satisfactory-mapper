@@ -1384,6 +1384,12 @@ export function Factory3DModal() {
   const setShowFlowAnimation = useAppStore((s) => s.setShowFlowAnimation);
   const showFloorSlabs3D = useAppStore((s) => s.showFloorSlabs3D);
   const setShowFloorSlabs3D = useAppStore((s) => s.setShowFloorSlabs3D);
+  const showStageLabels3D = useAppStore((s) => s.showStageLabels3D);
+  const setShowStageLabels3D = useAppStore((s) => s.setShowStageLabels3D);
+  const showStationLabels3D = useAppStore((s) => s.showStationLabels3D);
+  const setShowStationLabels3D = useAppStore((s) => s.setShowStationLabels3D);
+  const showSplitterTags3D = useAppStore((s) => s.showSplitterTags3D);
+  const setShowSplitterTags3D = useAppStore((s) => s.setShowSplitterTags3D);
   const cameraPreset3D = useAppStore((s) => s.cameraPreset3D);
   const cameraPresetNonce = useAppStore((s) => s.cameraPresetNonce);
   const triggerCameraPreset3D = useAppStore((s) => s.triggerCameraPreset3D);
@@ -2050,6 +2056,37 @@ export function Factory3DModal() {
                 </button>
               </div>
 
+              {/* Quick 1-click Labels Mode toggle (Compact / Problems / Off) */}
+              <button
+                type="button"
+                onClick={() => {
+                  const next =
+                    labelMode3D === 'stations_rows'
+                      ? 'problems_only'
+                      : labelMode3D === 'problems_only'
+                        ? 'off'
+                        : 'stations_rows';
+                  setLabelMode3D(next);
+                }}
+                className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+                  labelMode3D === 'off'
+                    ? 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:border-slate-500 hover:text-slate-200'
+                    : labelMode3D === 'problems_only'
+                      ? 'border-rose-500/45 bg-rose-500/15 text-rose-200 hover:border-rose-400/70'
+                      : 'border-sky-500/40 bg-sky-500/12 text-sky-200 hover:border-sky-400/70'
+                }`}
+                title="Cycle 3D labels: Compact -> Problems -> Off"
+              >
+                <Tag className="h-3 w-3" />
+                <span>
+                  {labelMode3D === 'stations_rows'
+                    ? 'Labels: Compact'
+                    : labelMode3D === 'problems_only'
+                      ? 'Labels: Problems'
+                      : 'Labels: Off'}
+                </span>
+              </button>
+
               {/* Consolidated Display Popover */}
               <div ref={displayMenuRef} className="relative">
                 <button
@@ -2088,9 +2125,9 @@ export function Factory3DModal() {
                               ? 'bg-sky-500/20 text-sky-200'
                               : 'text-slate-400 hover:text-slate-200'
                           }`}
-                          title="Show station signboards and recipe row labels"
+                          title="Show compact 1-line stage pills (hover to expand) and station signboards"
                         >
-                          Stations
+                          Compact
                         </button>
                         <button
                           type="button"
@@ -2189,6 +2226,57 @@ export function Factory3DModal() {
                         Scene Layers
                       </div>
                       <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowStageLabels3D(!showStageLabels3D)}
+                          className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+                            showStageLabels3D
+                              ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                              : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+                          }`}
+                          title="Show or hide compact recipe stage pills"
+                        >
+                          {showStageLabels3D ? (
+                            <Eye className="h-3 w-3" />
+                          ) : (
+                            <EyeOff className="h-3 w-3" />
+                          )}
+                          Stages
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowStationLabels3D(!showStationLabels3D)}
+                          className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+                            showStationLabels3D
+                              ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                              : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+                          }`}
+                          title="Show or hide station signboards and boundary port labels"
+                        >
+                          {showStationLabels3D ? (
+                            <Eye className="h-3 w-3" />
+                          ) : (
+                            <EyeOff className="h-3 w-3" />
+                          )}
+                          Stations
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowSplitterTags3D(!showSplitterTags3D)}
+                          className={`flex items-center gap-1.5 rounded border px-2.5 py-1 font-mono text-[11px] transition ${
+                            showSplitterTags3D
+                              ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                              : 'border-[#1e2a3d] bg-[#0e141f] text-slate-400 hover:text-slate-200'
+                          }`}
+                          title="Show all Smart/Programmable Splitter filter tags (off by default; hover or click any splitter to inspect)"
+                        >
+                          {showSplitterTags3D ? (
+                            <Eye className="h-3 w-3" />
+                          ) : (
+                            <EyeOff className="h-3 w-3" />
+                          )}
+                          Splitters
+                        </button>
                         <button
                           type="button"
                           onClick={() => setShowFlowAnimation(!showFlowAnimation)}
@@ -2398,6 +2486,9 @@ export function Factory3DModal() {
                       elevationBounds={elevationBounds}
                       showFlowAnimation={showFlowAnimation}
                       showFloorSlabs={showFloorSlabs3D}
+                      showStageLabels={showStageLabels3D}
+                      showStationLabels={showStationLabels3D}
+                      showSplitterTags={showSplitterTags3D}
                       highlightSets={highlightSets}
                       selectedEntity={selectedEntity3D}
                       onSelectEntity={(entity) => {

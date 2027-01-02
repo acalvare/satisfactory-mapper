@@ -395,3 +395,216 @@ def test_multi_output_byproduct_backup_is_strictly_preserved() -> None:
     assert len(bp_alerts) == 1
     assert bp_alerts[0].related_factory_id == "fac-synth-plastic"
     assert bp_alerts[0].highlight_item_class == "Desc_HeavyOilResidue_C"
+
+
+def test_root_cause_hover_badges_and_hmf_screw_belt_bottleneck(
+    hover_env: HoverBottleneckEnv,
+) -> None:
+    """Hover missing_inputs must collapse intermediate symptoms into leaf root causes
+    with supply-source badges, and detect internal belt bottlenecks (backed-up outputs
+    while downstream starves) while ignoring dead unrelated legacy stages."""
+    from dataclasses import dataclass as _dc
+    from dataclasses import field as _field
+
+    from app.api.routes_world import _compute_factory_hover_bottlenecks
+    from app.infra.catalog import GameCatalog
+    from app.schemas import FactoryDetail, InventoryEntry, ItemRate, MachineDetail, Vec3M
+
+    # 1. Real-save spot-checks for root-cause badges
+    wm = WorldMapResponse.model_validate(
+        hover_env.client.get("/api/world/map?hide_legacy=false").json()
+    )
+    by_id = {f.factory_id: f for f in wm.factories}
+
+    mf = by_id["fac-modular-frame"]
+    assert any(
+        i.item_class == "Desc_IronPlate_C"
+        and i.source_kind == "train"
+        and i.source_badge
+        and i.source_badge.startswith("TRAIN:")
+        for i in mf.missing_inputs
+    ), f"Expected Modular Frame leaf root cause Iron Plate (train), got {mf.missing_inputs}"
+
+    sp2 = next(f for f in wm.factories if f.name == "Steel Pipe #2")
+    assert any(
+        i.item_class == "Desc_SteelIngot_C"
+        and i.source_kind == "onsite_underbuilt"
+        and i.source_badge
+        and "ON-SITE UNDERBUILT" in i.source_badge
+        for i in sp2.missing_inputs
+    ), f"Expected Steel Pipe #2 on-site underbuilt Steel Ingot, got {sp2.missing_inputs}"
+
+    rp = by_id["fac-rubber-plastic"]
+    assert any(
+        i.item_class == "Desc_LiquidOil_C"
+        and i.source_kind == "pipe_sloshing"
+        and i.source_badge == "PIPE SLOSHING"
+        for i in rp.missing_inputs
+    )
+
+    # 2. Synthetic live-HMF scenario:
+    # 7 HMF Manufacturers (4 healthy, 3 starving for Screws; MF/SP/EIB all 100% full),
+    # 6 Steel Screw Constructors (Steel Beam 100% full, Screws output backed up at 85%),
+    # 6 dead legacy Coke Steel Foundries (0%, missing Petroleum Coke).
+    catalog = GameCatalog.load()
+
+    @_dc
+    class _FakeInv:
+        item_short_class: str
+        quantity: float
+
+    @_dc
+    class _FakeBldg:
+        actor_id: str
+        recipe_class: str
+        is_producing: bool
+        input_inventory: list[_FakeInv] = _field(default_factory=list)
+        output_inventory: list[_FakeInv] = _field(default_factory=list)
+        category: str = "production"
+        short_class: str = "Build_ManufacturerMk1_C"
+        current_potential: float = 1.0
+        is_production_paused: bool = False
+
+    def _ie(ic: str, name: str, qty: float, fill: float) -> InventoryEntry:
+        return InventoryEntry(
+            item_class=ic, display_name=name, quantity=qty, unit="items", fill_pct=fill
+        )
+
+    machines: list[MachineDetail] = []
+    bldgs_by_id: dict[str, _FakeBldg] = {}
+
+    for i in range(7):
+        starved = i >= 4
+        aid = f"hmf_{i}"
+        screws_qty = 10.0 if starved else 500.0
+        screws_fill = 2.0 if starved else 100.0
+        machines.append(
+            MachineDetail(
+                actor_id=aid,
+                building_class="Build_ManufacturerMk1_C",
+                building_name="Manufacturer",
+                recipe_class="Recipe_ModularFrameHeavy_C",
+                recipe_name="Heavy Modular Frame",
+                pos_m=Vec3M(x=0.0, y=0.0, z=0.0),
+                clock_pct=100.0,
+                somersloop_count=0,
+                production_boost_pct=100.0,
+                is_producing=not starved,
+                efficiency_5m=52.0 if starved else 100.0,
+                power_mw=55.0,
+                health_status="starving" if starved else "healthy",
+                input_inventory=[
+                    _ie("Desc_ModularFrame_C", "Modular Frame", 50.0, 100.0),
+                    _ie("Desc_SteelPipe_C", "Steel Pipe", 200.0, 100.0),
+                    _ie("Desc_SteelPlateReinforced_C", "Encased Industrial Beam", 100.0, 100.0),
+                    _ie("Desc_IronScrew_C", "Screws", screws_qty, screws_fill),
+                ],
+                output_inventory=[],
+            )
+        )
+        bldgs_by_id[aid] = _FakeBldg(
+            actor_id=aid,
+            recipe_class="Recipe_ModularFrameHeavy_C",
+            is_producing=not starved,
+            input_inventory=[
+                _FakeInv("Desc_ModularFrame_C", 50.0),
+                _FakeInv("Desc_SteelPipe_C", 200.0),
+                _FakeInv("Desc_SteelPlateReinforced_C", 100.0),
+                _FakeInv("Desc_IronScrew_C", screws_qty),
+            ],
+        )
+
+    for i in range(6):
+        aid = f"screw_{i}"
+        machines.append(
+            MachineDetail(
+                actor_id=aid,
+                building_class="Build_ConstructorMk1_C",
+                building_name="Constructor",
+                recipe_class="Recipe_Alternate_Screw_2_C",
+                recipe_name="Alternate: Steel Screw",
+                pos_m=Vec3M(x=0.0, y=0.0, z=0.0),
+                clock_pct=100.0,
+                somersloop_count=0,
+                production_boost_pct=100.0,
+                is_producing=True,
+                efficiency_5m=86.0,
+                power_mw=4.0,
+                health_status="back_pressured",
+                input_inventory=[_ie("Desc_SteelPlate_C", "Steel Beam", 200.0, 100.0)],
+                output_inventory=[_ie("Desc_IronScrew_C", "Screws", 425.0, 85.0)],
+            )
+        )
+        bldgs_by_id[aid] = _FakeBldg(
+            actor_id=aid,
+            recipe_class="Recipe_Alternate_Screw_2_C",
+            is_producing=True,
+            short_class="Build_ConstructorMk1_C",
+            input_inventory=[_FakeInv("Desc_SteelPlate_C", 200.0)],
+            output_inventory=[_FakeInv("Desc_IronScrew_C", 425.0)],
+        )
+
+    for i in range(6):
+        aid = f"coke_{i}"
+        machines.append(
+            MachineDetail(
+                actor_id=aid,
+                building_class="Build_FoundryMk1_C",
+                building_name="Foundry",
+                recipe_class="Recipe_Alternate_CokeSteelIngot_C",
+                recipe_name="Alternate: Coke Steel Ingot",
+                pos_m=Vec3M(x=0.0, y=0.0, z=0.0),
+                clock_pct=100.0,
+                somersloop_count=0,
+                production_boost_pct=100.0,
+                is_producing=False,
+                efficiency_5m=0.0,
+                power_mw=0.0,
+                health_status="starving",
+                input_inventory=[_ie("Desc_OreIron_C", "Iron Ore", 100.0, 100.0)],
+                output_inventory=[],
+            )
+        )
+        bldgs_by_id[aid] = _FakeBldg(
+            actor_id=aid,
+            recipe_class="Recipe_Alternate_CokeSteelIngot_C",
+            is_producing=False,
+            short_class="Build_FoundryMk1_C",
+            input_inventory=[_FakeInv("Desc_OreIron_C", 100.0)],
+        )
+
+    hmf_detail = FactoryDetail(
+        factory_id="fac-synth-hmf",
+        name="Heavy Modular Frame (HMF)",
+        centroid_m=Vec3M(x=0.0, y=0.0, z=0.0),
+        machine_count=len(machines),
+        active_machines=10,
+        avg_efficiency=79.4,
+        health_status="warning",
+        power_mw=409.0,
+        outputs=[
+            ItemRate(
+                item_class="Desc_ModularFrameHeavy_C",
+                display_name="Heavy Modular Frame",
+                rate_per_min=11.1,
+                max_rate_per_min=14.0,
+            )
+        ],
+        machines=machines,
+    )
+
+    missing, _blocked, _unp, _paused = _compute_factory_hover_bottlenecks(
+        "fac-synth-hmf",
+        hmf_detail,
+        bldgs_by_id,
+        set(),
+        set(),
+        catalog,
+        summary=hmf_detail,
+    )
+    classes = [m.item_class for m in missing]
+    assert classes == ["Desc_IronScrew_C"], f"Expected ONLY Screws root cause, got {missing}"
+    screw_rc = missing[0]
+    assert screw_rc.source_kind == "onsite_belt_bottleneck"
+    assert screw_rc.source_badge and "BELT BOTTLENECK" in screw_rc.source_badge
+    assert screw_rc.causal_chain and "+120/m underbuilt" in screw_rc.causal_chain

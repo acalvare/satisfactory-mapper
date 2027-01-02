@@ -214,6 +214,9 @@ export interface FactoryScene3DProps {
   elevationBounds?: FloorElevationBounds | null;
   showFlowAnimation: boolean;
   showFloorSlabs: boolean;
+  showStageLabels?: boolean;
+  showStationLabels?: boolean;
+  showSplitterTags?: boolean;
   highlightSets: ItemPathHighlightSets | null;
   selectedEntity: Selected3DEntity | null;
   onSelectEntity: (entity: Selected3DEntity | null) => void;
@@ -1718,6 +1721,12 @@ function StationsOverlayLayer({
   );
 }
 
+function compactRecipeTitle(recipeName: string | null | undefined, buildingName: string): string {
+  const raw = (recipeName || buildingName || '').trim();
+  const stripped = raw.replace(/^Alternate:\s*/i, '').trim();
+  return stripped || raw || buildingName;
+}
+
 function RecipeBanksLayer({
   banks,
   floors,
@@ -1729,6 +1738,9 @@ function RecipeBanksLayer({
   floorRange: [number, number] | null;
   labelScale: LabelScale3D;
 }) {
+  const [hoveredBankId, setHoveredBankId] = useState<string | null>(null);
+  const [pinnedBankId, setPinnedBankId] = useState<string | null>(null);
+
   const floorZByIndex = useMemo(() => {
     const map = new Map<number, number>();
     for (const fl of floors) {
@@ -1738,66 +1750,117 @@ function RecipeBanksLayer({
   }, [floors]);
 
   const visibleBanks = useMemo(() => {
-    if (!floorRange) return banks;
-    return banks.filter(
-      (b) => b.floor_index >= floorRange[0] && b.floor_index <= floorRange[1],
-    );
+    const filtered = !floorRange
+      ? banks
+      : banks.filter(
+          (b) => b.floor_index >= floorRange[0] && b.floor_index <= floorRange[1],
+        );
+    // Group per floor and stagger heights gently so adjacent banks on the same floor
+    // separate cleanly instead of overlapping into a wall of boxes.
+    const floorSeen = new Map<number, number>();
+    return filtered.map((bank) => {
+      const idxOnFloor = floorSeen.get(bank.floor_index) ?? 0;
+      floorSeen.set(bank.floor_index, idxOnFloor + 1);
+      return { bank, idxOnFloor };
+    });
   }, [banks, floorRange]);
 
   if (visibleBanks.length === 0) return null;
 
   return (
     <group>
-      {visibleBanks.map((bank) => {
+      {visibleBanks.map(({ bank, idxOnFloor }) => {
         const floorZ = floorZByIndex.get(bank.floor_index);
-        const yLift =
-          floorZ !== undefined && bank.pos_m[1] - floorZ < 4.5 ? 10.5 : 4.2;
+        const baseLift =
+          floorZ !== undefined && bank.pos_m[1] - floorZ < 4.5 ? 9.5 : 5.0;
+        const staggerLift = (idxOnFloor % 3) * 3.4;
+        const yLift = baseLift + staggerLift;
         const eff = Math.round(bank.avg_efficiency ?? 0);
         const healthHex = getHealth3DHex(bank.health_status);
+        const isExpanded =
+          hoveredBankId === bank.bank_id || pinnedBankId === bank.bank_id;
+        const hasAnyExpanded = hoveredBankId !== null || pinnedBankId !== null;
+        const shortTitle = compactRecipeTitle(bank.recipe_name, bank.building_name);
         const ioLine =
           bank.input_summary && bank.output_summary
             ? `${bank.input_summary} -> ${bank.output_summary}`
             : bank.output_summary || bank.input_summary || null;
+        const pinHeight = Math.max(1.2, yLift - 1.4);
+        const pinCenterY = bank.pos_m[1] + 1.4 + pinHeight / 2;
 
         return (
-          <Html
-            key={bank.bank_id}
-            position={[bank.pos_m[0], bank.pos_m[1] + yLift, bank.pos_m[2]]}
-            center
-            zIndexRange={[20, 0]}
-            style={{ pointerEvents: 'none' }}
-          >
-            <div
-              style={getLabelScaleStyle(labelScale)}
-              className="whitespace-nowrap rounded border border-[#243652] bg-[#080d16]/92 px-2.5 py-1.5 font-mono text-xs shadow-lg backdrop-blur-sm"
+          <group key={bank.bank_id}>
+            {/* Subtle vertical leader pin connecting bank machines to compact pill */}
+            <mesh position={[bank.pos_m[0], pinCenterY, bank.pos_m[2]]}>
+              <cylinderGeometry args={[0.05, 0.05, pinHeight, 6]} />
+              <meshBasicMaterial
+                color={isExpanded ? '#38bdf8' : healthHex}
+                transparent
+                opacity={isExpanded ? 0.85 : 0.35}
+              />
+            </mesh>
+            <Html
+              position={[bank.pos_m[0], bank.pos_m[1] + yLift, bank.pos_m[2]]}
+              center
+              zIndexRange={isExpanded ? [70, 50] : [16, 0]}
+              style={{ pointerEvents: 'auto' }}
             >
-              <div className="flex items-center gap-2">
-                <span
-                  className="inline-block h-2.5 w-2.5 shrink-0 rounded-sm"
-                  style={{
-                    backgroundColor: bank.output_item_color || healthHex,
-                  }}
-                />
-                <span className="text-[13px] font-semibold text-slate-100">
-                  {bank.machine_count}x {bank.building_name}: {bank.recipe_name}
-                </span>
-                <span
-                  className="ml-1 rounded px-1.5 py-0.5 text-[11px] font-semibold"
-                  style={{
-                    color: healthHex,
-                    backgroundColor: `${healthHex}22`,
-                  }}
-                >
-                  {eff}%
-                </span>
-              </div>
-              {ioLine && (
-                <div className="mt-0.5 text-[11px] text-slate-300">
-                  {ioLine}
+              <div
+                style={getLabelScaleStyle(labelScale)}
+                onMouseEnter={() => setHoveredBankId(bank.bank_id)}
+                onMouseLeave={() =>
+                  setHoveredBankId((cur) => (cur === bank.bank_id ? null : cur))
+                }
+                onClick={(evt) => {
+                  evt.stopPropagation();
+                  setPinnedBankId((cur) =>
+                    cur === bank.bank_id ? null : bank.bank_id,
+                  );
+                }}
+                className={`cursor-pointer select-none rounded-md border font-mono shadow-lg backdrop-blur-md transition-all ${
+                  isExpanded
+                    ? 'border-sky-400/80 bg-[#071120]/96 px-2.5 py-1.5 opacity-100'
+                    : hasAnyExpanded
+                      ? 'border-[#243652]/70 bg-[#080d16]/75 px-2 py-0.5 opacity-55 hover:opacity-100'
+                      : 'border-[#243652]/85 bg-[#080d16]/88 px-2 py-0.5 opacity-92 hover:border-sky-400/70'
+                }`}
+                title="Hover or click to inspect recipe stage I/O rates"
+              >
+                <div className="flex items-center gap-1.5 whitespace-nowrap">
+                  <span
+                    className="inline-block h-2 w-2 shrink-0 rounded-full"
+                    style={{
+                      backgroundColor: bank.output_item_color || healthHex,
+                    }}
+                  />
+                  <span className="text-[11px] font-semibold text-slate-100">
+                    {bank.machine_count}x {shortTitle}
+                  </span>
+                  <span
+                    className="rounded px-1 py-0.5 text-[10px] font-semibold leading-none"
+                    style={{
+                      color: healthHex,
+                      backgroundColor: `${healthHex}24`,
+                    }}
+                  >
+                    {eff}%
+                  </span>
                 </div>
-              )}
-            </div>
-          </Html>
+                {isExpanded && (
+                  <div className="mt-1 space-y-0.5 border-t border-[#1e2d44] pt-1 text-[10px] text-slate-300">
+                    <div className="text-slate-400">
+                      {bank.building_name}: {bank.recipe_name}
+                    </div>
+                    {ioLine && (
+                      <div className="max-w-[340px] whitespace-normal leading-snug text-slate-200">
+                        {ioLine}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </Html>
+          </group>
         );
       })}
     </group>
@@ -1847,52 +1910,103 @@ function ProblemBadgesLayer({
   buildings: BuildingInstance3DWithOverlays[];
   labelScale: LabelScale3D;
 }) {
-  const problemBuildings = useMemo(() => {
+  // Group problem machines by (recipe/building, tag, detail) so a row of 6 starving
+  // machines renders ONE crisp grouped badge instead of 6 overlapping pills.
+  const problemGroups = useMemo(() => {
     const priority: Record<string, number> = {
       starving: 0,
-      back_pressured: 1,
-      unpowered: 2,
+      unpowered: 1,
+      back_pressured: 2,
     };
-    return buildings
-      .filter(
-        (b) =>
-          b.health_status === 'starving' ||
-          b.health_status === 'back_pressured' ||
-          b.health_status === 'unpowered',
-      )
+    const grouped = new Map<
+      string,
+      {
+        key: string;
+        tag: string;
+        detail: string;
+        recipeLabel: string;
+        toneClass: string;
+        healthStatus: string;
+        count: number;
+        sumX: number;
+        sumY: number;
+        sumZ: number;
+        maxSy: number;
+      }
+    >();
+
+    for (const b of buildings) {
+      if (
+        b.health_status !== 'starving' &&
+        b.health_status !== 'back_pressured' &&
+        b.health_status !== 'unpowered'
+      ) {
+        continue;
+      }
+      const info = describeMachineProblem(b);
+      const recipeLabel = compactRecipeTitle(b.recipe_name, b.building_name);
+      const key = `${b.health_status}|${recipeLabel}|${info.detail}`;
+      const sy = Math.max(1.0, b.size_m[1] || 4);
+      const existing = grouped.get(key);
+      if (existing) {
+        existing.count += 1;
+        existing.sumX += b.pos_m[0];
+        existing.sumY += b.pos_m[1];
+        existing.sumZ += b.pos_m[2];
+        existing.maxSy = Math.max(existing.maxSy, sy);
+      } else {
+        grouped.set(key, {
+          key,
+          tag: info.tag,
+          detail: info.detail,
+          recipeLabel,
+          toneClass: info.toneClass,
+          healthStatus: b.health_status,
+          count: 1,
+          sumX: b.pos_m[0],
+          sumY: b.pos_m[1],
+          sumZ: b.pos_m[2],
+          maxSy: sy,
+        });
+      }
+    }
+
+    return Array.from(grouped.values())
       .sort((a, b) => {
         const pDiff =
-          (priority[a.health_status] ?? 9) - (priority[b.health_status] ?? 9);
+          (priority[a.healthStatus] ?? 9) - (priority[b.healthStatus] ?? 9);
         if (pDiff !== 0) return pDiff;
-        const effDiff = (a.efficiency_5m ?? 0) - (b.efficiency_5m ?? 0);
-        if (effDiff !== 0) return effDiff;
-        return a.actor_id.localeCompare(b.actor_id);
+        return b.count - a.count;
       })
-      .slice(0, 24);
+      .slice(0, 12);
   }, [buildings]);
 
-  if (problemBuildings.length === 0) return null;
+  if (problemGroups.length === 0) return null;
 
   return (
     <group>
-      {problemBuildings.map((b) => {
-        const sy = Math.max(1.0, b.size_m[1] || 4);
-        const info = describeMachineProblem(b);
+      {problemGroups.map((grp, idx) => {
+        const cx = grp.sumX / grp.count;
+        const cy = grp.sumY / grp.count;
+        const cz = grp.sumZ / grp.count;
+        const lift = grp.maxSy + 2.6 + (idx % 3) * 2.6;
         return (
           <Html
-            key={`prob-${b.actor_id}`}
-            position={[b.pos_m[0], b.pos_m[1] + sy + 1.8, b.pos_m[2]]}
+            key={`prob-grp-${grp.key}`}
+            position={[cx, cy + lift, cz]}
             center
-            zIndexRange={[20, 0]}
+            zIndexRange={[24, 0]}
             style={{ pointerEvents: 'none' }}
           >
             <div
               style={getLabelScaleStyle(labelScale)}
-              className={`whitespace-nowrap rounded border px-2 py-0.5 font-mono text-[11px] shadow-lg backdrop-blur-sm ${info.toneClass}`}
+              className={`whitespace-nowrap rounded border px-2 py-0.5 font-mono text-[11px] shadow-lg backdrop-blur-sm ${grp.toneClass}`}
             >
-              <span className="font-bold">{info.tag}</span>
-              <span className="mx-1 opacity-70">:</span>
-              <span>{info.detail}</span>
+              <span className="font-bold">
+                {grp.count}x {grp.tag}
+              </span>
+              <span className="mx-1 opacity-70">·</span>
+              <span>{grp.detail}</span>
             </div>
           </Html>
         );
@@ -2041,11 +2155,15 @@ function SmartSplitterTagsLayer({
   labelScale,
   highlightSets,
   selectedBuildingActorId,
+  hoveredBuildingActorId,
+  showAllTags,
 }: {
   buildings: BuildingInstance3DWithOverlays[];
   labelScale: LabelScale3D;
   highlightSets: ItemPathHighlightSets | null;
   selectedBuildingActorId: string | null;
+  hoveredBuildingActorId: string | null;
+  showAllTags: boolean;
 }) {
   const smartEntries = useMemo(() => {
     const out: Array<{
@@ -2058,6 +2176,13 @@ function SmartSplitterTagsLayer({
 
     for (const b of buildings) {
       if (!isSmartSplitterBuilding(b)) continue;
+      if (!showAllTags) {
+        const isFocused =
+          selectedBuildingActorId === b.actor_id ||
+          hoveredBuildingActorId === b.actor_id ||
+          (highlightSets !== null && highlightSets.buildingIds.has(b.actor_id));
+        if (!isFocused) continue;
+      }
       const rules = b.sort_rules ?? [];
       if (rules.length === 0) continue;
 
@@ -2090,7 +2215,13 @@ function SmartSplitterTagsLayer({
     }
 
     return out;
-  }, [buildings]);
+  }, [
+    buildings,
+    showAllTags,
+    selectedBuildingActorId,
+    hoveredBuildingActorId,
+    highlightSets,
+  ]);
 
   if (smartEntries.length === 0) return null;
 
@@ -2487,6 +2618,9 @@ function SceneContents({
   elevationBounds = null,
   showFlowAnimation,
   showFloorSlabs,
+  showStageLabels = true,
+  showStationLabels = true,
+  showSplitterTags = false,
   highlightSets,
   selectedEntity,
   onSelectEntity,
@@ -2786,7 +2920,7 @@ function SceneContents({
       {(extLayout.stations_3d?.length ?? 0) > 0 && (
         <StationsOverlayLayer
           stations={extLayout.stations_3d ?? []}
-          labelMode={effectiveLabelMode}
+          labelMode={showStationLabels ? effectiveLabelMode : 'off'}
           labelScale={labelScale}
           elevationBounds={elevationBounds}
           hoveredTrainId={isDiagnosticFocus ? null : hoveredTrainId}
@@ -2804,7 +2938,7 @@ function SceneContents({
       {(extLayout.boundary_caps?.length ?? 0) > 0 && (
         <BoundaryCapsLayer
           caps={extLayout.boundary_caps ?? []}
-          labelMode={effectiveLabelMode}
+          labelMode={showStationLabels ? effectiveLabelMode : 'off'}
           labelScale={labelScale}
           elevationBounds={elevationBounds}
           selectedBoundaryCapId={selectedBoundaryCapId}
@@ -2812,26 +2946,30 @@ function SceneContents({
         />
       )}
 
-      {/* Compact screen-space filter tags above Smart / Programmable Splitters */}
-      {!isDiagnosticFocus && effectiveLabelMode !== 'off' && (
+      {/* Compact screen-space filter tags above Smart / Programmable Splitters (hover/select or toggled) */}
+      {!isDiagnosticFocus && (
         <SmartSplitterTagsLayer
           buildings={extVisibleBuildings}
           labelScale={labelScale}
           highlightSets={highlightSets}
           selectedBuildingActorId={selectedBuildingActorId}
+          hoveredBuildingActorId={hoveredBuildingActorId}
+          showAllTags={showSplitterTags && effectiveLabelMode !== 'off'}
         />
       )}
 
-      {/* Progressive-disclosure 3D labels: recipe bank banners OR unhealthy machine badges */}
-      {effectiveLabelMode === 'stations_rows' && (extLayout.recipe_banks?.length ?? 0) > 0 && (
-        <RecipeBanksLayer
-          banks={extLayout.recipe_banks ?? []}
-          floors={visibleFloors}
-          floorRange={floorRange}
-          labelScale={labelScale}
-        />
-      )}
-      {effectiveLabelMode === 'problems_only' && (
+      {/* Progressive-disclosure 3D labels: compact 1-line stage pills OR grouped problem badges */}
+      {showStageLabels &&
+        effectiveLabelMode === 'stations_rows' &&
+        (extLayout.recipe_banks?.length ?? 0) > 0 && (
+          <RecipeBanksLayer
+            banks={extLayout.recipe_banks ?? []}
+            floors={visibleFloors}
+            floorRange={floorRange}
+            labelScale={labelScale}
+          />
+        )}
+      {showStageLabels && effectiveLabelMode === 'problems_only' && (
         <ProblemBadgesLayer
           buildings={extVisibleBuildings}
           labelScale={labelScale}

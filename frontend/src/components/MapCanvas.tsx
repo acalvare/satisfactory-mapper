@@ -79,9 +79,25 @@ interface FactoryHoverBottleneckItem {
   demand_per_min?: number | null;
   unit?: 'items/min' | 'm3/min' | (string & {}) | null;
   reason?: string | null;
+  live_rate_per_min?: number | null;
+  required_rate_per_min?: number | null;
+  source_kind?:
+    | 'train'
+    | 'belt_pipe'
+    | 'extractor'
+    | 'unconnected'
+    | 'onsite_belt_bottleneck'
+    | 'onsite_underbuilt'
+    | 'onsite_standby'
+    | 'onsite_unpowered'
+    | 'hybrid'
+    | 'pipe_sloshing'
+    | null;
+  source_badge?: string | null;
+  causal_chain?: string | null;
 }
 
-type HoverFactoryFootprint = MapFactoryFootprint & {
+type HoverFactoryFootprint = Omit<MapFactoryFootprint, 'missing_inputs' | 'blocked_outputs'> & {
   missing_inputs?: FactoryHoverBottleneckItem[];
   blocked_outputs?: FactoryHoverBottleneckItem[];
   unpowered_machines?: number | null;
@@ -3791,7 +3807,14 @@ export function MapCanvas() {
           hovered.entity.kind === 'factory' ||
           hovered.entity.kind === 'flow_arc' ||
           hovered.entity.kind === 'missing_switch';
-        const estWidth = hovered.entity.kind === 'missing_switch' ? 304 : isWideTooltip ? 284 : 256;
+        const estWidth =
+          hovered.entity.kind === 'missing_switch'
+            ? 304
+            : hovered.entity.kind === 'factory'
+              ? 308
+              : isWideTooltip
+                ? 284
+                : 256;
         let estHeight = 190;
         if (hovered.entity.kind === 'factory') {
           const fac: HoverFactoryFootprint = hovered.entity.data;
@@ -3803,7 +3826,7 @@ export function MapCanvas() {
           estHeight =
             140 +
             (outputCount > 0 ? 22 + outputCount * 18 : 0) +
-            (missingCount > 0 ? 32 + missingCount * 36 : 0) +
+            (missingCount > 0 ? 34 + missingCount * 54 : 0) +
             (blockedCount > 0 ? 30 + blockedCount * 22 : 0) +
             (hasPowerPill ? 30 : 0);
         } else if (hovered.entity.kind === 'flow_arc') {
@@ -4090,8 +4113,10 @@ export function MapCanvas() {
                 fac.health_status,
                 fac.is_legacy,
               );
-              const missingInputs = fac.missing_inputs ?? [];
-              const blockedOutputs = fac.blocked_outputs ?? [];
+              const missingInputs: FactoryHoverBottleneckItem[] =
+                (fac.missing_inputs as FactoryHoverBottleneckItem[] | undefined) ?? [];
+              const blockedOutputs: FactoryHoverBottleneckItem[] =
+                (fac.blocked_outputs as FactoryHoverBottleneckItem[] | undefined) ?? [];
               const unpoweredMachines = fac.unpowered_machines ?? 0;
               const pausedMachines = fac.paused_machines ?? 0;
               const hasPowerOrStandby = unpoweredMachines > 0 || pausedMachines > 0;
@@ -4144,11 +4169,13 @@ export function MapCanvas() {
                   </div>
 
                   {missingInputs.length > 0 && (
-                    <div className="space-y-1 rounded border border-rose-500/30 bg-rose-950/20 px-2 py-1.5">
+                    <div className="space-y-1.5 rounded border border-rose-500/30 bg-rose-950/20 px-2 py-1.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="inline-flex items-center gap-1 font-mono text-[10px] font-semibold uppercase tracking-wider text-rose-300">
                           <AlertTriangle className="h-3 w-3 shrink-0 text-rose-400" />
-                          Missing Inputs
+                          {missingInputs.some((i) => Boolean(i.source_badge))
+                            ? 'Root Cause'
+                            : 'Missing Inputs'}
                         </span>
                         {missingInputs.length > 3 && (
                           <span className="font-mono text-[9px] text-rose-300/75">
@@ -4156,18 +4183,35 @@ export function MapCanvas() {
                           </span>
                         )}
                       </div>
-                      <div className="space-y-1">
+                      <div className="space-y-1.5">
                         {missingInputs.slice(0, 3).map((item, idx) => {
-                          const demandLabel = formatBottleneckDemand(
-                            item.demand_per_min,
-                            item.unit,
-                          );
+                          const unitSuffix = item.unit === 'm3/min' ? 'm3/m' : '/m';
+                          const hasLivePair =
+                            item.live_rate_per_min !== null &&
+                            item.live_rate_per_min !== undefined &&
+                            item.required_rate_per_min !== null &&
+                            item.required_rate_per_min !== undefined &&
+                            item.required_rate_per_min > 0;
+                          const rateLabel = hasLivePair
+                            ? `${Math.round(item.live_rate_per_min as number)}/${Math.round(item.required_rate_per_min as number)}${unitSuffix}`
+                            : formatBottleneckDemand(item.demand_per_min, item.unit);
                           const isSloshing = Boolean(item.reason && /slosh/i.test(item.reason));
                           const iconCached =
                             cachedIconClasses.has(item.item_class) ||
                             Boolean(itemIconCacheRef.current.get(item.item_class)?.ready);
+                          const badgeToneClass =
+                            item.source_kind === 'unconnected' ||
+                            item.source_kind === 'onsite_unpowered'
+                              ? 'border-rose-500/45 bg-rose-500/15 text-rose-200'
+                              : item.source_kind === 'onsite_underbuilt' ||
+                                  item.source_kind === 'onsite_standby'
+                                ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                                : 'border-amber-500/45 bg-amber-500/15 text-amber-200';
                           return (
-                            <div key={`missing-${item.item_class}-${idx}`} className="space-y-0.5">
+                            <div
+                              key={`missing-${item.item_class}-${idx}`}
+                              className={`space-y-1 ${idx > 0 ? 'border-t border-rose-500/20 pt-1.5' : ''}`}
+                            >
                               <div className="flex items-center justify-between gap-1.5 font-mono text-[11px]">
                                 <span className="flex min-w-0 items-center gap-1.5 text-slate-100">
                                   <TooltipItemIcon
@@ -4176,24 +4220,39 @@ export function MapCanvas() {
                                     color={item.color}
                                     isCached={iconCached}
                                   />
-                                  <span className="truncate">{item.item_name}</span>
+                                  <span className="truncate font-medium">{item.item_name}</span>
                                 </span>
-                                {demandLabel && (
+                                {rateLabel && (
                                   <span className="cad-num shrink-0 text-[10px] text-rose-200/90">
-                                    {demandLabel}
+                                    {rateLabel}
                                   </span>
                                 )}
                               </div>
                               <div className="flex flex-wrap items-center gap-1 pl-5">
-                                <span className="rounded border border-rose-500/35 bg-rose-500/15 px-1 py-0.5 font-mono text-[9px] leading-none text-rose-200">
-                                  {item.affected_machines}/{item.total_recipe_machines} starved
-                                </span>
-                                {isSloshing && (
-                                  <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1 py-0.5 font-mono text-[9px] font-medium leading-none text-amber-300">
-                                    pipe sloshing
+                                {item.source_badge ? (
+                                  <span
+                                    className={`rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold leading-none ${badgeToneClass}`}
+                                  >
+                                    {item.source_badge}
                                   </span>
+                                ) : (
+                                  <>
+                                    <span className="rounded border border-rose-500/35 bg-rose-500/15 px-1 py-0.5 font-mono text-[9px] leading-none text-rose-200">
+                                      {item.affected_machines}/{item.total_recipe_machines} starved
+                                    </span>
+                                    {isSloshing && (
+                                      <span className="rounded border border-amber-500/45 bg-amber-500/15 px-1 py-0.5 font-mono text-[9px] font-medium leading-none text-amber-300">
+                                        pipe sloshing
+                                      </span>
+                                    )}
+                                  </>
                                 )}
                               </div>
+                              {item.causal_chain && (
+                                <div className="pl-5 text-[10px] leading-snug text-slate-300/90">
+                                  {item.causal_chain}
+                                </div>
+                              )}
                             </div>
                           );
                         })}
