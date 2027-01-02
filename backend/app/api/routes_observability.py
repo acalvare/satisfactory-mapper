@@ -20,6 +20,7 @@ from app.analysis.balance import (
     get_item_locations as resolve_item_locations,
 )
 from app.analysis.diff import (
+    annotate_alert_stability,
     compute_history_diff,
     compute_recent_fixes,
     get_history_trends,
@@ -124,8 +125,8 @@ def _compute_alerts(
     rt, *, hide_legacy: bool, include_muted: bool, plan_only: bool
 ) -> AlertListResponse:
     if not plan_only:
-        return rt.get_alerts(hide_legacy=hide_legacy, include_muted=include_muted)
-    if rt.world is None:
+        resp = rt.get_alerts(hide_legacy=hide_legacy, include_muted=include_muted)
+    elif rt.world is None:
         return AlertListResponse(
             snapshot_id=rt.active_snapshot_id or 0,
             save_hash=rt.active_save_hash,
@@ -137,20 +138,30 @@ def _compute_alerts(
             info_count=0,
             alerts=[],
         )
-    scope = _resolve_plan_scope(rt)
-    return analyze_alerts(
-        snapshot_id=rt.active_snapshot_id or 0,
-        save_hash=rt.active_save_hash,
-        hide_legacy=hide_legacy,
-        include_muted=include_muted,
-        plan_only=True,
-        plan_scope=scope,
-        power_result=rt.get_power(),
-        factories_result=rt.get_factories(hide_legacy=False),
-        trains_result=rt.get_trains(),
-        rail_diagnostics=rt.get_rail_diagnostics(),
-        db=rt.db,
-    )
+    else:
+        scope = _resolve_plan_scope(rt)
+        resp = analyze_alerts(
+            snapshot_id=rt.active_snapshot_id or 0,
+            save_hash=rt.active_save_hash,
+            hide_legacy=hide_legacy,
+            include_muted=include_muted,
+            plan_only=True,
+            plan_scope=scope,
+            power_result=rt.get_power(),
+            factories_result=rt.get_factories(hide_legacy=False),
+            trains_result=rt.get_trains(),
+            rail_diagnostics=rt.get_rail_diagnostics(),
+            db=rt.db,
+        )
+
+    if resp.alerts and getattr(rt, "db", None) is not None:
+        annotated = annotate_alert_stability(
+            rt.db,
+            resp.alerts,
+            current_snapshot_id=getattr(rt, "active_snapshot_id", None),
+        )
+        return resp.model_copy(update={"alerts": annotated})
+    return resp
 
 
 @router.get("/balance", response_model=BalanceSheetResponse)

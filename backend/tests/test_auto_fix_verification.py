@@ -78,7 +78,8 @@ def test_migration_4_fresh_database(tmp_path: Path) -> None:
             ).fetchall()
         }
 
-    assert versions == [1, 2, 3, 4]
+    assert [1, 2, 3, 4] == versions[:4]
+    assert versions == [v for v, _ in MIGRATIONS]
     assert "snapshot_alerts" in tables
     assert "snapshot_factory_topology" in tables
     # Idempotent re-run
@@ -1065,6 +1066,34 @@ def test_factory_recovery_dedup_and_active_machines_metric(tmp_path: Path) -> No
     )
     db.save_snapshot_alerts(s3, [])
 
+    # S4: sustained 2nd consecutive clean save so recovery meets 2-save hysteresis gate
+    s4 = _insert_snap(db, 4)
+    db.save_factory_metrics(
+        s4,
+        [
+            {
+                "factory_key": "fac-steel-beam",
+                "name": "Steel Beam",
+                "machine_count": 10,
+                "active_machines": 10,
+                "avg_efficiency": 99.0,
+                "health_status": "healthy",
+                "power_mw": 26.0,
+                "outputs": [
+                    {
+                        "item_class": "Desc_SteelPlate_C",
+                        "display_name": "Steel Beam",
+                        "rate_per_min": 198.0,
+                        "max_rate_per_min": 200.0,
+                        "unit": "items/min",
+                    }
+                ],
+                "inputs": [],
+            }
+        ],
+    )
+    db.save_snapshot_alerts(s4, [])
+
     resp = compute_recent_fixes(db, window_snapshots=12, limit=25)
     assert len(resp.resolved_fixes) == 1
     fix = resp.resolved_fixes[0]
@@ -1183,45 +1212,48 @@ def test_generator_starved_flicker_suppression_and_dedup(tmp_path: Path) -> None
     resp_s2 = compute_recent_fixes(db, window_snapshots=12, limit=25)
     assert resp_s2.resolved_fixes == []
 
-    # S3: ALL fuel gens on fac-fuel-plant clear, coal gens clear, EXCEPT FUEL_SUPPLY_DEFICIT stays active
-    # (coal gens with related_factory_id=None stay suppressed while FUEL_SUPPLY_DEFICIT is active,
-    # whereas fac-fuel-plant gens with explicit factory id cleared completely -> 1 deduplicated card).
+    # S3 & S4: ALL fuel gens on fac-fuel-plant clear for 2 consecutive saves, coal gens clear,
+    # while FUEL_SUPPLY_DEFICIT stays active (coal gens with related_factory_id=None stay
+    # suppressed while FUEL_SUPPLY_DEFICIT is active, whereas fac-fuel-plant gens with explicit
+    # factory id cleared completely -> 1 deduplicated card).
     s3 = _insert_snap(db, 3, cap_mw=35250.0)
-    db.save_snapshot_alerts(
-        s3,
-        [
-            {
-                "fingerprint": "power:fuel_supply_deficit:c1",
-                "code": "FUEL_SUPPLY_DEFICIT",
-                "category": "power",
-                "severity": "warning",
-                "title": "Circuit #1 Coal supply shortfall",
-                "entity_type": "power_circuit",
-                "entity_id": "1",
-                "related_factory_id": None,
-                "metrics": {},
-            }
-        ],
-    )
+    fuel_deficit_row = {
+        "fingerprint": "power:fuel_supply_deficit:c1",
+        "code": "FUEL_SUPPLY_DEFICIT",
+        "category": "power",
+        "severity": "warning",
+        "title": "Circuit #1 Coal supply shortfall",
+        "entity_type": "power_circuit",
+        "entity_id": "1",
+        "related_factory_id": None,
+        "metrics": {},
+    }
+    db.save_snapshot_alerts(s3, [fuel_deficit_row])
 
-    resp_s3 = compute_recent_fixes(db, window_snapshots=12, limit=25)
-    assert len(resp_s3.resolved_fixes) == 1
-    fuel_fix = resp_s3.resolved_fixes[0]
+    s4 = _insert_snap(db, 4, cap_mw=35250.0)
+    db.save_snapshot_alerts(s4, [fuel_deficit_row])
+
+    resp_s4 = compute_recent_fixes(db, window_snapshots=12, limit=25)
+    assert len(resp_s4.resolved_fixes) == 1
+    fuel_fix = resp_s4.resolved_fixes[0]
     assert fuel_fix.code == "GENERATOR_STARVED"
     assert fuel_fix.related_factory_id == "fac-fuel-plant"
     assert fuel_fix.title == "Fuel-Powered Generators recovered (3 gens)"
 
-    # S4: FUEL_SUPPLY_DEFICIT also clears -> coal gens emit ONE deduplicated card + FUEL_SUPPLY_DEFICIT card
-    s4 = _insert_snap(db, 4, cap_mw=35400.0)
-    db.save_snapshot_alerts(s4, [])
+    # S5 & S6: FUEL_SUPPLY_DEFICIT clears for 2 consecutive saves -> coal gens emit ONE
+    # deduplicated card + FUEL_SUPPLY_DEFICIT card
+    s5 = _insert_snap(db, 5, cap_mw=35400.0)
+    db.save_snapshot_alerts(s5, [])
+    s6 = _insert_snap(db, 6, cap_mw=35400.0)
+    db.save_snapshot_alerts(s6, [])
 
-    resp_s4 = compute_recent_fixes(db, window_snapshots=12, limit=25)
-    gen_fixes = [f for f in resp_s4.resolved_fixes if f.code == "GENERATOR_STARVED"]
+    resp_s6 = compute_recent_fixes(db, window_snapshots=12, limit=25)
+    gen_fixes = [f for f in resp_s6.resolved_fixes if f.code == "GENERATOR_STARVED"]
     assert len(gen_fixes) == 2
     titles = {f.title for f in gen_fixes}
     assert "Fuel-Powered Generators recovered (3 gens)" in titles
     assert "Coal-Powered Generators recovered (2 gens)" in titles
-    assert any(f.code == "FUEL_SUPPLY_DEFICIT" for f in resp_s4.resolved_fixes)
+    assert any(f.code == "FUEL_SUPPLY_DEFICIT" for f in resp_s6.resolved_fixes)
 
 
 def test_true_root_cause_fixes_preserved(tmp_path: Path) -> None:

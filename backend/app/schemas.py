@@ -1869,6 +1869,11 @@ class FactoryHistoryResponse(BaseModel):
     rolling_deltas: list[FactoryRollingDelta] = Field(default_factory=list)
     last_edit_event: TopologyEditEvent | None = None
     recent_fixes: list[ResolvedFixProof] = Field(default_factory=list)
+    efficiency_min: float | None = None
+    efficiency_max: float | None = None
+    stability_label: Literal[
+        "steady", "oscillating", "batch_wave", "recovering", "degrading"
+    ] = "steady"
 
 
 class ResourceNodeDetail(BaseModel):
@@ -1937,6 +1942,11 @@ class AlertItem(BaseModel):
     fix_overlay_id: str | None = None
     manifold_heat_strip: list[ManifoldHeatStripItem] | None = None
     fuel_budget_summary: GeneratorSiteFuelBudget | None = None
+    stability_state: Literal["steady", "oscillating", "batch_wave"] = "steady"
+    active_snapshots_count: int | None = None
+    window_snapshots_count: int | None = None
+    efficiency_range_min: float | None = None
+    efficiency_range_max: float | None = None
 
 
 class AlertListResponse(BaseModel):

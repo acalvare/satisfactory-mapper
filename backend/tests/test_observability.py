@@ -387,9 +387,12 @@ def test_alerts_engine_mutes_and_legacy(
         factories_result=fake_facs,
         db=db,
     )
-    assert alerts_hidden.critical_count >= 2  # power deficit circuit 3 + fac-active-1
+    assert alerts_hidden.critical_count >= 1  # fac-active-1 (0.5 MW circuit 3 demoted to info)
     assert not any(a.entity_id == "fac-legacy-1" for a in alerts_hidden.alerts)
-    assert any(a.code == "POWER_DEFICIT_INFERRED" and a.inferred for a in alerts_hidden.alerts)
+    assert any(
+        a.code == "POWER_DEFICIT_INFERRED" and a.inferred and a.severity == "info"
+        for a in alerts_hidden.alerts
+    )
 
     # Deterministic fingerprint check
     alerts_repeat = analyze_alerts(

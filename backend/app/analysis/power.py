@@ -228,10 +228,20 @@ def analyze_power(
     # Optional factory mapping from analysis/factories.py
     machine_to_factory: dict[str, str] = {}
     factory_names: dict[str, str] = {}
+    factory_is_legacy: dict[str, bool] = {}
+    factory_in_plan: dict[str, bool] = {}
     if factories_result is not None:
         machine_to_factory = dict(getattr(factories_result, "machine_to_factory", {}) or {})
-        for f in getattr(factories_result, "summaries", []) or []:
+        fac_list = (
+            getattr(factories_result, "all_factories", None)
+            or getattr(factories_result, "factories", None)
+            or getattr(factories_result, "summaries", None)
+            or []
+        )
+        for f in fac_list:
             factory_names[f.factory_id] = f.name
+            factory_is_legacy[f.factory_id] = bool(getattr(f, "is_legacy", False))
+            factory_in_plan[f.factory_id] = bool(getattr(f, "in_plan", False))
 
     # Pre-calculate per-building power draw (saved target vs formula fallback)
     machine_power_mw: dict[str, tuple[float, str]] = {}
@@ -453,6 +463,7 @@ def analyze_power(
                     )
                     and (gen_live_cap <= 0.0 or not b.has_fuel_cached)
                 ):
+                    gen_fid = machine_to_factory.get(b.actor_id)
                     starved_generators.append(
                         {
                             "actor_id": b.actor_id,
@@ -461,6 +472,10 @@ def analyze_power(
                             "circuit_id": cid,
                             "pos_m": unreal_cm_to_m(b.pos_cm),
                             "reason": "no_fuel" if not b.has_fuel_cached else "zero_output",
+                            "factory_id": gen_fid,
+                            "factory_name": factory_names.get(gen_fid) if gen_fid else None,
+                            "is_legacy": factory_is_legacy.get(gen_fid, False) if gen_fid else False,
+                            "in_plan": factory_in_plan.get(gen_fid, False) if gen_fid else False,
                         }
                     )
 
@@ -725,6 +740,7 @@ def analyze_power(
             b_name = catalog.buildings.get(b.short_class, {}).get(
                 "display_name", b.short_class
             )
+            gen_fid = machine_to_factory.get(b.actor_id)
             starved_generators.append(
                 {
                     "actor_id": b.actor_id,
@@ -733,6 +749,10 @@ def analyze_power(
                     "circuit_id": None,
                     "pos_m": unreal_cm_to_m(b.pos_cm),
                     "reason": "disconnected",
+                    "factory_id": gen_fid,
+                    "factory_name": factory_names.get(gen_fid) if gen_fid else None,
+                    "is_legacy": factory_is_legacy.get(gen_fid, False) if gen_fid else False,
+                    "in_plan": factory_in_plan.get(gen_fid, False) if gen_fid else False,
                 }
             )
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertOctagon,
   AlertTriangle,
   ArrowRight,
@@ -95,7 +96,40 @@ type ActionableAlertItem = AlertItem & {
   fix_overlay_id?: string | null;
   manifold_heat_strip?: ManifoldHeatHop[] | null;
   fuel_budget_summary?: FuelBudgetSummary | null;
+  stability_state?: 'steady' | 'oscillating' | 'batch_wave' | null;
+  active_snapshots_count?: number | null;
+  window_snapshots_count?: number | null;
+  efficiency_range_min?: number | null;
+  efficiency_range_max?: number | null;
 };
+
+type TriageResponseWithOverbuild = TriageResponse & {
+  expected_overbuild?: TriageIncident[];
+  summary: TriageResponse['summary'] & {
+    expected_overbuild_count?: number;
+  };
+};
+
+function formatStabilityRange(
+  min?: number | null,
+  max?: number | null,
+): { min: number; max: number; text: string } | null {
+  if (
+    typeof min !== 'number' ||
+    !Number.isFinite(min) ||
+    typeof max !== 'number' ||
+    !Number.isFinite(max)
+  ) {
+    return null;
+  }
+  const minRounded = Math.round(min);
+  const maxRounded = Math.round(max);
+  return {
+    min: minRounded,
+    max: maxRounded,
+    text: `${minRounded} to ${maxRounded}%`,
+  };
+}
 
 function getHeatStripPillClass(effPct: number): string {
   if (effPct >= 95) {
@@ -549,7 +583,7 @@ export function AlertCenter() {
 
   const [viewMode, setViewMode] = useState<AlertViewMode>('triage');
   const [data, setData] = useState<AlertListResponse | null>(null);
-  const [triage, setTriage] = useState<TriageResponse | null>(null);
+  const [triage, setTriage] = useState<TriageResponseWithOverbuild | null>(null);
   const [triageError, setTriageError] = useState<string | null>(null);
   const [stationsById, setStationsById] = useState<Map<string, StationDetail>>(
     () => new Map(),
@@ -562,6 +596,7 @@ export function AlertCenter() {
   const [expandedFingerprints, setExpandedFingerprints] = useState<Record<string, boolean>>({});
   const [expandedDownstream, setExpandedDownstream] = useState<Record<string, boolean>>({});
   const [expectedDrawerOpen, setExpectedDrawerOpen] = useState(false);
+  const [overbuildDrawerOpen, setOverbuildDrawerOpen] = useState(false);
   const [advisoryDrawerOpen, setAdvisoryDrawerOpen] = useState(false);
   const [recentFixes, setRecentFixes] = useState<RecentFixesResponse | null>(null);
   const [recentFixesOpen, setRecentFixesOpen] = useState(true);
@@ -711,6 +746,11 @@ export function AlertCenter() {
   const filteredExpectedBackpressure = useMemo(
     () => (triage?.expected_backpressure ?? []).filter(matchesIncidentFilters),
     [triage?.expected_backpressure, matchesIncidentFilters],
+  );
+
+  const filteredExpectedOverbuild = useMemo(
+    () => (triage?.expected_overbuild ?? []).filter(matchesIncidentFilters),
+    [triage?.expected_overbuild, matchesIncidentFilters],
   );
 
   const filteredAdvisory = useMemo(
@@ -997,16 +1037,67 @@ export function AlertCenter() {
     const downstreamCount = options?.downstreamCount ?? 0;
     const isDeadBurn = isDeadCircuitBurningAlert(alert);
     const typeLabel = humanizeAlertCode(alert.code, alert.category);
+    const stabilityState = alert.stability_state ?? 'steady';
+    const stabilityRange = formatStabilityRange(
+      alert.efficiency_range_min,
+      alert.efficiency_range_max,
+    );
+    const hasSaveCounts =
+      typeof alert.active_snapshots_count === 'number' &&
+      Number.isFinite(alert.active_snapshots_count) &&
+      typeof alert.window_snapshots_count === 'number' &&
+      Number.isFinite(alert.window_snapshots_count) &&
+      alert.window_snapshots_count > 0;
+    const isNonSteady = stabilityState === 'batch_wave' || stabilityState === 'oscillating';
     const tooltipParts = [
       `${alert.category.toUpperCase()} · ${alert.code}`,
       options?.scoreTooltip,
+      downstreamCount > 0 && isNonSteady
+        ? `+${downstreamCount} downstream ${downstreamCount === 1 ? 'alert' : 'alerts'}`
+        : null,
       alert.inferred ? 'Estimated from save' : null,
     ].filter(Boolean);
     const typeTooltip = tooltipParts.join(' | ');
     const sharedPipes = alert.fuel_budget_summary?.shared_pipe_network_ids ?? [];
 
     let thirdBadge: JSX.Element | null = null;
-    if (downstreamCount > 0) {
+    if (alert.muted) {
+      thirdBadge = (
+        <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+          <BellOff className="h-2.5 w-2.5" />
+          Muted
+        </span>
+      );
+    } else if (stabilityState === 'batch_wave') {
+      const waveLabel = stabilityRange
+        ? `Batch Wave (${stabilityRange.text})`
+        : 'Batch Wave';
+      thirdBadge = (
+        <span
+          title="Factory swings sharply between train/batch deliveries rather than staying steadily starved."
+          className="cad-num inline-flex cursor-help items-center gap-1 rounded border border-violet-400/50 bg-gradient-to-r from-amber-500/20 to-violet-500/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-100"
+        >
+          <Activity className="h-2.5 w-2.5 text-violet-300" />
+          {waveLabel}
+        </span>
+      );
+    } else if (stabilityState === 'oscillating') {
+      const oscLabel = hasSaveCounts
+        ? `Oscillating (${alert.active_snapshots_count}/${alert.window_snapshots_count} saves)`
+        : 'Oscillating';
+      const oscTooltip = stabilityRange
+        ? `Alert has flipped on and off across recent saves. Efficiency range: ${stabilityRange.text}.`
+        : 'Alert has flipped on and off across recent saves.';
+      thirdBadge = (
+        <span
+          title={oscTooltip}
+          className="cad-num inline-flex cursor-help items-center gap-1 rounded border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-200"
+        >
+          <Activity className="h-2.5 w-2.5 text-amber-300" />
+          {oscLabel}
+        </span>
+      );
+    } else if (downstreamCount > 0) {
       thirdBadge = (
         <span
           title={`Fixing this unlocks +${downstreamCount} downstream ${
@@ -1015,13 +1106,6 @@ export function AlertCenter() {
           className="cad-num inline-flex items-center gap-1 rounded border border-fuchsia-500/45 bg-fuchsia-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-fuchsia-200"
         >
           <GitBranch className="h-2.5 w-2.5" />+{downstreamCount} affected
-        </span>
-      );
-    } else if (alert.muted) {
-      thirdBadge = (
-        <span className="inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-          <BellOff className="h-2.5 w-2.5" />
-          Muted
         </span>
       );
     } else if (sharedPipes.length > 0) {
@@ -1701,7 +1785,7 @@ export function AlertCenter() {
 
   const renderSecondaryIncidentCard = (
     incident: TriageIncident,
-    accent: 'emerald' | 'sky',
+    accent: 'emerald' | 'sky' | 'slate',
   ) => {
     const alert = incident.alert as ActionableAlertItem;
     const isExpanded = Boolean(expandedFingerprints[alert.fingerprint]);
@@ -1714,7 +1798,11 @@ export function AlertCenter() {
         ? `Priority Score ${roundedScore}/100: ${scoreReasons.join(' | ')}`
         : `Priority Score ${roundedScore}/100`;
     const borderAccent =
-      accent === 'emerald' ? 'border-l-emerald-500/70' : 'border-l-sky-400/70';
+      accent === 'emerald'
+        ? 'border-l-emerald-500/70'
+        : accent === 'slate'
+          ? 'border-l-slate-400/60'
+          : 'border-l-sky-400/70';
     const summaryText = deduplicateDiagnosis(
       incident.root_cause_summary,
       alert.diagnosis,
@@ -2212,8 +2300,17 @@ export function AlertCenter() {
               </span>
               <span>
                 (+{triageSummary.collapsed_downstream_count} downstream ·{' '}
-                {triageSummary.expected_backpressure_count} full buffers ·{' '}
-                {triageSummary.advisory_count} advisory)
+                {triageSummary.expected_backpressure_count} full buffers
+                {(triageSummary.expected_overbuild_count ??
+                  triage?.expected_overbuild?.length ??
+                  0) > 0
+                  ? ` · ${
+                      triageSummary.expected_overbuild_count ??
+                      triage?.expected_overbuild?.length ??
+                      0
+                    } overbuild`
+                  : ''}{' '}
+                · {triageSummary.advisory_count} advisory)
               </span>
               {hasActiveFilter && (
                 <span className="text-sky-300">
@@ -2401,6 +2498,66 @@ export function AlertCenter() {
                         </div>
                       )}
                     </section>
+
+                    {/* Expected Overbuild (Plan-Meeting Surplus Capacity) Drawer */}
+                    {(triage.expected_overbuild?.length ?? 0) > 0 && (
+                      <section className="overflow-hidden rounded-md border border-slate-500/30 bg-[#0a1119]">
+                        <button
+                          type="button"
+                          onClick={() => setOverbuildDrawerOpen((prev) => !prev)}
+                          aria-expanded={overbuildDrawerOpen}
+                          className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition hover:bg-slate-500/10"
+                        >
+                          <div className="flex items-center gap-2">
+                            <CheckCircle2 className="h-4 w-4 shrink-0 text-slate-400" />
+                            <div>
+                              <div className="flex items-center gap-2 font-mono text-xs font-semibold text-slate-200">
+                                <span>
+                                  Expected Overbuild ({filteredExpectedOverbuild.length})
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-400">
+                                Plan-meeting factories with spare machine capacity running below
+                                100% by design
+                              </div>
+                            </div>
+                          </div>
+
+                          <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-slate-400">
+                            {overbuildDrawerOpen ? (
+                              <>
+                                <ChevronDown className="h-4 w-4 text-slate-300" />
+                                Collapse
+                              </>
+                            ) : (
+                              <>
+                                <ChevronRight className="h-4 w-4 text-slate-400" />
+                                Expand
+                              </>
+                            )}
+                          </span>
+                        </button>
+
+                        {overbuildDrawerOpen && (
+                          <div className="space-y-2 border-t border-slate-500/20 p-3">
+                            <p className="rounded border border-[#1e2a3d] bg-[#080d15] px-2.5 py-1.5 font-mono text-[10px] text-slate-400">
+                              These factories already meet or exceed their active plan output
+                              targets, so lower machine utilization is expected and kept out of
+                              Top Fixes.
+                            </p>
+                            {filteredExpectedOverbuild.length === 0 ? (
+                              <p className="py-2 text-center font-mono text-[11px] text-slate-500">
+                                No expected overbuild incidents match the current filter.
+                              </p>
+                            ) : (
+                              filteredExpectedOverbuild.map((incident) =>
+                                renderSecondaryIncidentCard(incident, 'slate'),
+                              )
+                            )}
+                          </div>
+                        )}
+                      </section>
+                    )}
 
                     {/* Advisory / Rail Hygiene Drawer */}
                     <section className="overflow-hidden rounded-md border border-sky-500/25 bg-[#0a1119]">

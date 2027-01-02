@@ -60,6 +60,147 @@ _EFFECTIVE_CRUISE_SPEED_M_S = 26.0
 
 _LOOP_SAVINGS_RE = re.compile(r"shortened by ([0-9]+(?:\.[0-9]+)?)\s*km\s*\(([0-9]+(?:\.[0-9]+)?)%\)")
 
+# Signal hygiene thresholds
+_BIOMASS_GENERATOR_CLASSES: frozenset[str] = frozenset(
+    {
+        "Build_GeneratorBiomass_Automated_C",
+        "Build_GeneratorIntegratedBiomass_C",
+    }
+)
+_BIOMASS_SUPPRESSION_GRID_MW: float = 1000.0
+_MINOR_ISOLATED_CIRCUIT_MAX_MW: float = 5.0
+_NEAR_100_HYSTERESIS_EFF_PCT: float = 97.5
+
+# Off-plan manual-feed personal processor classification (<= 3 machines)
+_PERSONAL_BATCH_ITEM_CLASSES: frozenset[str] = frozenset(
+    {
+        "Desc_AlienDNACapsule_C",
+        "Desc_AlienProtein_C",
+        "Desc_CrystalShard_C",
+        "Desc_GenericBiomass_C",
+        "Desc_Biofuel_C",
+        "Desc_LiquidBiofuel_C",
+        "Desc_PackagedBiofuel_C",
+        "Desc_SpikedRebar_C",
+        "Desc_Rebar_Explosive_C",
+        "Desc_Rebar_Spreadshot_C",
+        "Desc_Rebar_Stunshot_C",
+        "Desc_Parachute_C",
+        "Desc_Filter_C",
+        "Desc_HazmatFilter_C",
+        "Desc_GasMask_C",
+        "Desc_Medkit_C",
+    }
+)
+_PERSONAL_BATCH_CLASS_PREFIXES: tuple[str, ...] = (
+    "Desc_Nobelisk",
+    "Desc_Cartridge",
+    "Desc_Rebar_",
+    "Desc_AlienProtein",
+    "Desc_AlienDNA",
+    "Desc_CrystalShard",
+)
+_PERSONAL_BATCH_RECIPE_TOKENS: tuple[str, ...] = (
+    "aliendnacapsule",
+    "alienprotein",
+    "powercrystalshard",
+    "crystalshard",
+    "biomass",
+    "biofuel",
+    "spikedrebar",
+    "rebar_",
+    "nobelisk",
+    "cartridge",
+    "parachute",
+    "hazmatfilter",
+    "gasfilter",
+    "filter",
+)
+_PERSONAL_BATCH_NAME_TOKENS: tuple[str, ...] = (
+    "alien dna capsule",
+    "alien protein",
+    "power shard",
+    "solid biofuel",
+    "liquid biofuel",
+    "biomass",
+    "iron rebar",
+    "explosive rebar",
+    "shatter rebar",
+    "stun rebar",
+    "nobelisk",
+    "rifle ammo",
+    "homing rifle ammo",
+    "turbo rifle ammo",
+    "parachute",
+    "gas filter",
+    "iodine-infused filter",
+)
+
+_TRAIN_HYGIENE_CODES: frozenset[str] = frozenset(
+    {
+        "MISSING_NONE_FILTER",
+        "NOOP_STOP",
+        "BACKTRACKING_LOOP",
+    }
+)
+
+
+def _is_personal_batch_item(item_class: str | None, display_name: str | None = None) -> bool:
+    cls = str(item_class or "")
+    if cls in _PERSONAL_BATCH_ITEM_CLASSES:
+        return True
+    if any(cls.startswith(pref) for pref in _PERSONAL_BATCH_CLASS_PREFIXES):
+        return True
+    disp_l = str(display_name or "").lower()
+    if disp_l and any(tok in disp_l for tok in _PERSONAL_BATCH_NAME_TOKENS):
+        return True
+    return False
+
+
+def _is_personal_batch_recipe(recipe_class: str | None, recipe_name: str | None = None) -> bool:
+    rc_l = str(recipe_class or "").lower()
+    rn_l = str(recipe_name or "").lower()
+    if rc_l and any(tok in rc_l for tok in _PERSONAL_BATCH_RECIPE_TOKENS):
+        return True
+    if rn_l and any(tok in rn_l for tok in _PERSONAL_BATCH_NAME_TOKENS):
+        return True
+    return False
+
+
+def _is_manual_personal_processor(fac: Any) -> bool:
+    """Return True for tiny off-plan manual-feed personal builds (<= 3 machines)."""
+    if bool(getattr(fac, "in_plan", False)) or bool(getattr(fac, "linked_plan_id", None)):
+        return False
+    mcount = int(getattr(fac, "machine_count", 0) or 0)
+    if mcount <= 0 or mcount > 3:
+        return False
+
+    outputs = list(getattr(fac, "outputs", None) or [])
+    if outputs:
+        return all(
+            _is_personal_batch_item(
+                getattr(o, "item_class", None), getattr(o, "display_name", None)
+            )
+            for o in outputs
+        )
+
+    machines = list(getattr(fac, "machines", None) or [])
+    configured_recipes = [
+        (getattr(m, "recipe_class", None), getattr(m, "recipe_name", None))
+        for m in machines
+        if getattr(m, "recipe_class", None) or getattr(m, "recipe_name", None)
+    ]
+    if configured_recipes:
+        return all(_is_personal_batch_recipe(rc, rn) for rc, rn in configured_recipes)
+
+    fname_l = str(getattr(fac, "name", "") or "").lower()
+    return any(tok in fname_l for tok in _PERSONAL_BATCH_NAME_TOKENS)
+
+
+def _train_is_legacy_name(train_name: str) -> bool:
+    low = train_name.strip().lower()
+    return "obsolete" in low or "legacy" in low
+
 
 def make_alert_fingerprint(category: str, code: str, entity_id: str) -> str:
     """Build a stable deterministic fingerprint across saves for the same entity + issue."""
@@ -67,7 +208,10 @@ def make_alert_fingerprint(category: str, code: str, entity_id: str) -> str:
     return f"{category}:{code.lower()}:{digest}"
 
 
-def _build_power_alerts(power_result: Any) -> list[AlertItem]:
+def _build_power_alerts(
+    power_result: Any,
+    factories_result: Any | None = None,
+) -> list[AlertItem]:
     alerts: list[AlertItem] = []
     if power_result is None:
         return alerts
@@ -75,7 +219,48 @@ def _build_power_alerts(power_result: Any) -> list[AlertItem]:
     response = getattr(power_result, "response", None)
     centroids: dict[int, tuple[float, float]] = getattr(power_result, "circuit_centroids", {}) or {}
     drain_etas: dict[int, float | None] = getattr(power_result, "battery_drain_eta_min", {}) or {}
-    starved_gens: list[dict[str, Any]] = list(getattr(power_result, "starved_generators", []) or [])
+    raw_starved_gens: list[dict[str, Any]] = list(
+        getattr(power_result, "starved_generators", []) or []
+    )
+
+    circuits_list = list(getattr(response, "circuits", None) or []) if response is not None else []
+    primary_grid_capacity_mw = max(
+        (float(c.capacity_mw) for c in circuits_list),
+        default=0.0,
+    )
+
+    # Resolve factory metadata fallback when power_result was computed before factories_result
+    m2f: dict[str, str] = {}
+    fac_meta: dict[str, tuple[str, bool, bool]] = {}
+    if factories_result is not None:
+        m2f = dict(getattr(factories_result, "machine_to_factory", None) or {})
+        all_facs = (
+            getattr(factories_result, "all_factories", None)
+            or getattr(factories_result, "factories", None)
+            or getattr(factories_result, "summaries", None)
+            or []
+        )
+        for fac in all_facs:
+            fid_val = getattr(fac, "factory_id", None)
+            if fid_val:
+                fac_meta[str(fid_val)] = (
+                    str(getattr(fac, "name", fid_val)),
+                    bool(getattr(fac, "is_legacy", False)),
+                    bool(getattr(fac, "in_plan", False)),
+                )
+
+    # Suppress Biomass Burner GENERATOR_STARVED alerts on >= 1000 MW primary grids
+    starved_gens: list[dict[str, Any]] = []
+    for g in raw_starved_gens:
+        b_cls = str(g.get("building_class", ""))
+        reason = str(g.get("reason", "no_fuel"))
+        if (
+            reason != "disconnected"
+            and primary_grid_capacity_mw >= _BIOMASS_SUPPRESSION_GRID_MW
+            and b_cls in _BIOMASS_GENERATOR_CLASSES
+        ):
+            continue
+        starved_gens.append(g)
 
     starved_by_circuit: Counter[int] = Counter()
     for g in starved_gens:
@@ -85,7 +270,7 @@ def _build_power_alerts(power_result: Any) -> list[AlertItem]:
 
     circuits_by_id: dict[int, Any] = {}
     if response is not None:
-        for circuit in response.circuits:
+        for circuit in circuits_list:
             circuits_by_id[circuit.circuit_id] = circuit
             cx, cy = centroids.get(circuit.circuit_id, (0.0, 0.0))
             pos = Vec3M(x=cx, y=cy, z=0.0) if (cx != 0.0 or cy != 0.0) else None
@@ -162,15 +347,26 @@ def _build_power_alerts(power_result: Any) -> list[AlertItem]:
                             "and verify no overclocked Somersloop machines spiked demand unexpectedly."
                         )
 
+                is_minor_isolated = (
+                    float(circuit.consumption_mw) <= _MINOR_ISOLATED_CIRCUIT_MAX_MW
+                    and float(circuit.capacity_mw) <= 0.0
+                )
+                deficit_sev: AlertSeverity = "info" if is_minor_isolated else "critical"
+                deficit_title = (
+                    f"Minor isolated Circuit #{circuit.circuit_id} ({circuit.consumption_mw:.1f} MW)"
+                    if is_minor_isolated
+                    else f"Power Circuit #{circuit.circuit_id} deficit inferred"
+                )
+
                 alerts.append(
                     AlertItem(
                         fingerprint=make_alert_fingerprint(
                             "power", "POWER_DEFICIT_INFERRED", f"circuit:{circuit.circuit_id}"
                         ),
-                        severity="critical",
+                        severity=deficit_sev,
                         category="power",
                         code="POWER_DEFICIT_INFERRED",
-                        title=f"Power Circuit #{circuit.circuit_id} deficit inferred",
+                        title=deficit_title,
                         detail=(
                             f"Consumption {circuit.consumption_mw:.1f} MW exceeds capacity "
                             f"{circuit.capacity_mw:.1f} MW.{eta_note}"
@@ -250,88 +446,157 @@ def _build_power_alerts(power_result: Any) -> list[AlertItem]:
                         )
                     )
 
+    # Group GENERATOR_STARVED by (factory_id or f"circuit:{circuit_id}", building_class)
+    starved_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    disconnected_gens: list[dict[str, Any]] = []
+
     for gen in starved_gens:
         actor_id = str(gen.get("actor_id", ""))
-        b_name = str(gen.get("building_name", "Generator"))
-        b_cls = str(gen.get("building_class", ""))
         reason = str(gen.get("reason", "no_fuel"))
+        b_cls = str(gen.get("building_class", ""))
         cid = gen.get("circuit_id")
         cid_int = int(cid) if cid is not None else None
+
+        fid = gen.get("factory_id") or m2f.get(actor_id)
+        if fid and str(fid) in fac_meta:
+            fname, fac_legacy, fac_in_plan = fac_meta[str(fid)]
+        else:
+            fname = gen.get("factory_name")
+            fac_legacy = bool(gen.get("is_legacy", False))
+            fac_in_plan = bool(gen.get("in_plan", False))
+
+        enriched = {
+            **gen,
+            "factory_id": str(fid) if fid else None,
+            "factory_name": str(fname) if fname else None,
+            "is_legacy": fac_legacy,
+            "in_plan": fac_in_plan,
+        }
+
+        if reason == "disconnected":
+            disconnected_gens.append(enriched)
+        else:
+            site_key = str(fid) if fid else f"circuit:{cid_int if cid_int is not None else 'none'}"
+            starved_groups.setdefault((site_key, b_cls), []).append(enriched)
+
+    for (site_key, b_cls), group in sorted(starved_groups.items()):
+        count = len(group)
+        b_name = str(group[0].get("building_name", "Generator"))
+        fid = group[0].get("factory_id")
+        fname = group[0].get("factory_name")
+        fac_legacy = bool(group[0].get("is_legacy", False))
+        cids = [int(g["circuit_id"]) for g in group if g.get("circuit_id") is not None]
+        cid_int = Counter(cids).most_common(1)[0][0] if cids else None
+
+        pts = [g.get("pos_m") for g in group if g.get("pos_m")]
+        if pts:
+            pos = Vec3M(
+                x=round(sum(p[0] for p in pts) / len(pts), 2),
+                y=round(sum(p[1] for p in pts) / len(pts), 2),
+                z=round(sum(p[2] for p in pts) / len(pts), 2),
+            )
+        else:
+            pos = None
+
+        no_fuel_cnt = sum(1 for g in group if str(g.get("reason", "")) == "no_fuel")
+        zero_out_cnt = count - no_fuel_cnt
+        site_label = fname or (f"Circuit #{cid_int}" if cid_int is not None else "Power Site")
+        title = f"{site_label}: {count} {b_name}(s) inactive or out of fuel"
+        circ_label = f"Circuit #{cid_int}" if cid_int is not None else "unassigned circuit"
+        detail = (
+            f"{count} {b_name}(s) at {site_label} ({circ_label}) have zero dynamic production "
+            f"or no cached fuel ({no_fuel_cnt} no fuel, {zero_out_cnt} zero output)."
+        )
+
+        circ = circuits_by_id.get(cid_int) if cid_int is not None else None
+        circ_ctx = (
+            f" Circuit #{cid_int} currently has {circ.headroom_mw:.1f} MW headroom "
+            f"({circ.consumption_mw:.1f} MW load / {circ.capacity_mw:.1f} MW capacity)."
+            if circ is not None
+            else ""
+        )
+        needs_fluid = any(tok in b_cls for tok in ("Fuel", "Coal", "Nuclear"))
+        diagnosis = (
+            f"{count} {b_name}(s) at {site_label} on {circ_label} are starved or offline "
+            f"({no_fuel_cnt} without cached fuel, {zero_out_cnt} reporting 0.0 MW output)."
+            f"{circ_ctx}"
+        )
+        actions = [
+            f"Inspect the fuel input lines at {site_label} for empty belts/pipes, missing splitters, or unprimed manifolds.",
+        ]
+        if needs_fluid:
+            actions.append(
+                "Check fluid pipe headlift (add or reposition Pipeline Pumps) and verify the feeding pipe "
+                "is not exceeding Mk.1 (300 m3/min) or Mk.2 (600 m3/min) flow limits."
+            )
+        actions.append(
+            "Verify the upstream fuel refinery or extractor is powered and not back-pressured on a byproduct "
+            "(such as Polymer Resin or Heavy Oil Residue)."
+        )
+
+        first_actor = str(group[0].get("actor_id", ""))
+        alerts.append(
+            AlertItem(
+                fingerprint=f"power:generator_starved:{site_key}:{b_cls}",
+                severity="warning",
+                category="power",
+                code="GENERATOR_STARVED",
+                title=title,
+                detail=detail,
+                inferred=False,
+                is_legacy=fac_legacy,
+                entity_type="generator",
+                entity_id=f"{site_key}:{b_cls}",
+                pos_m=pos,
+                deep_link=f"/factories/{fid}/3d" if fid else f"/map?actor={first_actor}",
+                diagnosis=diagnosis,
+                recommended_actions=actions,
+                related_factory_id=fid,
+                related_circuit_id=cid_int,
+            )
+        )
+
+    for gen in disconnected_gens:
+        actor_id = str(gen.get("actor_id", ""))
+        b_name = str(gen.get("building_name", "Generator"))
+        fid = gen.get("factory_id")
+        fname = gen.get("factory_name")
+        fac_legacy = bool(gen.get("is_legacy", False))
         pos_tuple = gen.get("pos_m")
         pos = (
             Vec3M(x=round(pos_tuple[0], 2), y=round(pos_tuple[1], 2), z=round(pos_tuple[2], 2))
             if pos_tuple
             else None
         )
-        code = "GENERATOR_DISCONNECTED" if reason == "disconnected" else "GENERATOR_STARVED"
-        title = (
-            f"{b_name} disconnected from grid"
-            if reason == "disconnected"
-            else f"{b_name} inactive or out of fuel"
+        prefix = f"{fname}: " if fname else ""
+        title = f"{prefix}{b_name} disconnected from grid"
+        detail = f"{b_name} ({actor_id.rsplit('.', 1)[-1]}) is not connected to a power circuit."
+        diagnosis = (
+            f"{b_name} ({actor_id.rsplit('.', 1)[-1]}) has no wire connecting it to any power circuit, "
+            "so its generation capacity is stranded off-grid."
         )
-        detail = (
-            f"{b_name} ({actor_id.rsplit('.', 1)[-1]}) is not connected to a power circuit."
-            if reason == "disconnected"
-            else f"{b_name} on Circuit #{cid} has zero dynamic production or no cached fuel."
-        )
-
-        if reason == "disconnected":
-            diagnosis = (
-                f"{b_name} ({actor_id.rsplit('.', 1)[-1]}) has no wire connecting it to any power circuit, "
-                "so its generation capacity is stranded off-grid."
-            )
-            actions = [
-                f"Wire {b_name} to the nearest Power Pole or Power Tower on your main grid.",
-                "Verify fuel and water feeds are primed before tying the generator into a loaded circuit.",
-            ]
-        else:
-            circ = circuits_by_id.get(cid_int) if cid_int is not None else None
-            circ_ctx = (
-                f" Circuit #{cid_int} currently has {circ.headroom_mw:.1f} MW headroom "
-                f"({circ.consumption_mw:.1f} MW load / {circ.capacity_mw:.1f} MW capacity)."
-                if circ is not None
-                else ""
-            )
-            reason_phrase = (
-                "has no cached fuel in its internal buffer"
-                if reason == "no_fuel"
-                else "reports 0.0 MW live dynamic production"
-            )
-            needs_fluid = any(tok in b_cls for tok in ("Fuel", "Coal", "Nuclear"))
-            diagnosis = (
-                f"{b_name} on Circuit #{cid_int} {reason_phrase} "
-                f"({starved_by_circuit.get(cid_int or -1, 1)} starved/offline generator(s) on this circuit).{circ_ctx}"
-            )
-            actions = [
-                f"Inspect the fuel input line at {b_name} for empty belts/pipes, missing splitters, or unprimed manifolds.",
-            ]
-            if needs_fluid:
-                actions.append(
-                    "Check fluid pipe headlift (add or reposition Pipeline Pumps) and verify the feeding pipe "
-                    "is not exceeding Mk.1 (300 m3/min) or Mk.2 (600 m3/min) flow limits."
-                )
-            actions.append(
-                "Verify the upstream fuel refinery or extractor is powered and not back-pressured on a byproduct "
-                "(such as Polymer Resin or Heavy Oil Residue)."
-            )
-
+        actions = [
+            f"Wire {b_name} to the nearest Power Pole or Power Tower on your main grid.",
+            "Verify fuel and water feeds are primed before tying the generator into a loaded circuit.",
+        ]
         alerts.append(
             AlertItem(
-                fingerprint=make_alert_fingerprint("power", code, actor_id),
+                fingerprint=make_alert_fingerprint("power", "GENERATOR_DISCONNECTED", actor_id),
                 severity="warning",
                 category="power",
-                code=code,
+                code="GENERATOR_DISCONNECTED",
                 title=title,
                 detail=detail,
                 inferred=False,
-                is_legacy=False,
+                is_legacy=fac_legacy,
                 entity_type="generator",
                 entity_id=actor_id,
                 pos_m=pos,
-                deep_link=f"/map?actor={actor_id}",
+                deep_link=f"/factories/{fid}/3d" if fid else f"/map?actor={actor_id}",
                 diagnosis=diagnosis,
                 recommended_actions=actions,
-                related_circuit_id=cid_int,
+                related_factory_id=fid,
+                related_circuit_id=None,
             )
         )
 
@@ -534,6 +799,7 @@ def _build_factory_alerts(
         starving_count = len(starving_machines)
         back_pressured_count = len(bp_machines)
         unpowered_count = len(unpowered_machines)
+        is_personal_manual = _is_manual_personal_processor(fac)
 
         # 1. Unpowered Factory
         if health == "unpowered" or unpowered_count > 0 or "unpowered" in inferred_flags:
@@ -608,8 +874,8 @@ def _build_factory_alerts(
                 )
             )
 
-        # 2. Starving Factory
-        if starving_count > 0:
+        # 2. Starving Factory (near-100% hysteresis floor suppresses >= 97.5% cycle-boundary blips)
+        if starving_count > 0 and float(getattr(fac, "avg_efficiency", 0.0)) < _NEAR_100_HYSTERESIS_EFF_PCT:
             # Tally low-fill input items across starving machines
             low_item_counts: Counter[str] = Counter()
             item_fill_sums: dict[str, list[float]] = {}
@@ -769,10 +1035,15 @@ def _build_factory_alerts(
                     f"Open {fname} in 3D view and inspect starving machines' input belts and upstream suppliers."
                 )
 
+            starv_sev: AlertSeverity = (
+                "info"
+                if is_personal_manual
+                else ("warning" if starving_count < max(1, fac.machine_count // 2) else "critical")
+            )
             alerts.append(
                 AlertItem(
                     fingerprint=make_alert_fingerprint("factory", "FACTORY_STARVING", fid),
-                    severity="warning" if starving_count < max(1, fac.machine_count // 2) else "critical",
+                    severity=starv_sev,
                     category="factory",
                     code="FACTORY_STARVING",
                     title=f"{fname}: {starving_count} machine(s) starving for inputs",
@@ -914,7 +1185,11 @@ def _build_factory_alerts(
             and back_pressured_count == 0
             and unpowered_count == 0
         ):
-            sev: AlertSeverity = "critical" if health == "critical" else "warning"
+            sev: AlertSeverity = (
+                "info"
+                if is_personal_manual
+                else ("critical" if health == "critical" else "warning")
+            )
             low_machines = sorted(
                 [m for m in machines if getattr(m, "health_status", "") not in ("standby", "no_recipe")],
                 key=lambda m: float(getattr(m, "efficiency_5m", 100.0)),
@@ -1292,6 +1567,7 @@ def _build_train_alerts(
         tid = tr.train_id
         tname = tr.name
         pos = getattr(tr, "pos_m", None)
+        tr_is_legacy = _train_is_legacy_name(str(tname or ""))
         for diag in getattr(tr, "diagnostics", []) or []:
             # Skip informational DOCKED_AT_SAVE unless warning/critical
             if diag.code == "DOCKED_AT_SAVE" and diag.severity == "info":
@@ -1311,7 +1587,7 @@ def _build_train_alerts(
                     title=f"{tname}: {diag.code.replace('_', ' ').title()}",
                     detail=diag.message,
                     inferred=bool(diag.inferred),
-                    is_legacy=False,
+                    is_legacy=tr_is_legacy,
                     entity_type="train",
                     entity_id=tid,
                     pos_m=pos,
@@ -1617,7 +1893,7 @@ def analyze_alerts(
 ) -> AlertListResponse:
     """Aggregate, deduplicate, mute-filter, and sort alerts across all analysis engines."""
     raw_alerts: list[AlertItem] = []
-    raw_alerts.extend(_build_power_alerts(power_result))
+    raw_alerts.extend(_build_power_alerts(power_result, factories_result=factories_result))
     raw_alerts.extend(
         _build_fluid_and_isolated_power_alerts(factories_result, power_result)
     )
@@ -1662,19 +1938,60 @@ def analyze_alerts(
             power_result=power_result,
         )
 
+    trains_by_id: dict[str, Any] = {}
+    stations_by_key: dict[str, Any] = {}
+    if plan_only and trains_result is not None:
+        for tr in getattr(trains_result, "trains", []) or []:
+            tid_k = getattr(tr, "train_id", None)
+            if tid_k:
+                trains_by_id[str(tid_k)] = tr
+        for st in getattr(trains_result, "stations", []) or []:
+            for k_attr in ("station_id", "actor_id", "identifier_path"):
+                val = getattr(st, k_attr, None)
+                if val:
+                    stations_by_key[str(val)] = st
+
+    def _train_serves_plan_factory(tid: str) -> bool:
+        assert scope is not None
+        tr = trains_by_id.get(tid)
+        if tr is None:
+            return tid in scope.train_ids
+        if _train_is_legacy_name(str(getattr(tr, "name", "") or "")):
+            return False
+        stops = list(getattr(tr, "stops", None) or [])
+        if not stops or not scope.station_keys:
+            return tid in scope.train_ids
+        for stop in stops:
+            sid = str(getattr(stop, "station_id", "") or "")
+            ipath = str(getattr(stop, "station_identifier_path", "") or "")
+            if (sid and sid in scope.station_keys) or (ipath and ipath in scope.station_keys):
+                return True
+            st = stations_by_key.get(sid) or stations_by_key.get(ipath)
+            if st is not None:
+                pfid = getattr(st, "parent_factory_id", None)
+                if pfid and str(pfid) in scope.factory_ids:
+                    return True
+        return False
+
     def _alert_in_plan_scope(alert: AlertItem) -> bool:
         assert scope is not None
         if not scope.factory_ids:
+            return False
+        if alert.is_legacy:
             return False
         if alert.category == "factory":
             fid = alert.related_factory_id or alert.entity_id
             return bool(fid and fid in scope.factory_ids)
         if alert.category == "train":
             tid = alert.related_train_id or alert.entity_id
-            return bool(tid and tid in scope.train_ids)
+            if not (tid and tid in scope.train_ids):
+                return False
+            if alert.code in _TRAIN_HYGIENE_CODES:
+                return _train_serves_plan_factory(str(tid))
+            return True
         if alert.category == "power":
-            if alert.related_factory_id and alert.related_factory_id in scope.factory_ids:
-                return True
+            if alert.related_factory_id:
+                return alert.related_factory_id in scope.factory_ids
             cid = alert.related_circuit_id
             if (
                 cid is None

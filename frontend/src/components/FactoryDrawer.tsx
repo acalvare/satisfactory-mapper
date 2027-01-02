@@ -207,6 +207,21 @@ interface FactoryRollingDelta {
   output_deltas: FixProofMetric[];
 }
 
+type FactoryStabilityLabel =
+  | 'steady'
+  | 'oscillating'
+  | 'batch_wave'
+  | 'recovering'
+  | 'degrading';
+
+const VALID_FACTORY_STABILITY_LABELS: ReadonlySet<string> = new Set([
+  'steady',
+  'oscillating',
+  'batch_wave',
+  'recovering',
+  'degrading',
+]);
+
 interface FactoryHistoryResponse {
   factory_id: string;
   factory_name: string;
@@ -215,6 +230,9 @@ interface FactoryHistoryResponse {
   rolling_deltas: FactoryRollingDelta[];
   last_edit_event?: TopologyEditEvent | null;
   recent_fixes: ResolvedFixProof[];
+  efficiency_min?: number | null;
+  efficiency_max?: number | null;
+  stability_label?: FactoryStabilityLabel | null;
 }
 
 function formatElapsedPlaytime(deltaSec: number): string {
@@ -248,6 +266,11 @@ async function fetchFactoryHistory(
     );
     if (!res.ok) return null;
     const payload = (await res.json()) as Partial<FactoryHistoryResponse>;
+    const rawStability =
+      typeof payload.stability_label === 'string' &&
+      VALID_FACTORY_STABILITY_LABELS.has(payload.stability_label)
+        ? (payload.stability_label as FactoryStabilityLabel)
+        : null;
     return {
       factory_id: payload.factory_id ?? factoryId,
       factory_name: payload.factory_name ?? factoryId,
@@ -256,6 +279,15 @@ async function fetchFactoryHistory(
       rolling_deltas: Array.isArray(payload.rolling_deltas) ? payload.rolling_deltas : [],
       last_edit_event: payload.last_edit_event ?? null,
       recent_fixes: Array.isArray(payload.recent_fixes) ? payload.recent_fixes : [],
+      efficiency_min:
+        typeof payload.efficiency_min === 'number' && Number.isFinite(payload.efficiency_min)
+          ? payload.efficiency_min
+          : null,
+      efficiency_max:
+        typeof payload.efficiency_max === 'number' && Number.isFinite(payload.efficiency_max)
+          ? payload.efficiency_max
+          : null,
+      stability_label: rawStability,
     };
   } catch {
     return null;
@@ -929,6 +961,121 @@ export function FactoryDrawer() {
     Boolean(factoryHistory?.last_edit_event) ||
     (factoryHistory?.recent_fixes ?? []).length > 0;
 
+  const activeHistory =
+    activeDetail && factoryHistory?.factory_id === activeDetail.factory_id
+      ? factoryHistory
+      : null;
+  const stabilityLabel: FactoryStabilityLabel | null =
+    activeHistory && historySeries.points.length >= 3
+      ? activeHistory.stability_label ?? null
+      : null;
+  const stabilityRange = (() => {
+    if (!activeHistory || historySeries.points.length < 3) return null;
+    const minVal =
+      typeof activeHistory.efficiency_min === 'number' &&
+      Number.isFinite(activeHistory.efficiency_min)
+        ? activeHistory.efficiency_min
+        : historySeries.efficiencyValues.length > 0
+          ? Math.min(...historySeries.efficiencyValues)
+          : null;
+    const maxVal =
+      typeof activeHistory.efficiency_max === 'number' &&
+      Number.isFinite(activeHistory.efficiency_max)
+        ? activeHistory.efficiency_max
+        : historySeries.efficiencyValues.length > 0
+          ? Math.max(...historySeries.efficiencyValues)
+          : null;
+    if (minVal === null || maxVal === null) return null;
+    return {
+      min: Math.round(minVal),
+      max: Math.round(maxVal),
+    };
+  })();
+
+  const recoveryDeltaPct = (() => {
+    if (historySeries.efficiencyValues.length < 2) return null;
+    const first = historySeries.efficiencyValues[0];
+    const last = historySeries.efficiencyValues[historySeries.efficiencyValues.length - 1];
+    const diff = Math.round(last - first);
+    return diff > 0 ? diff : null;
+  })();
+
+  const headerRangeHint =
+    stabilityRange &&
+    (stabilityLabel === 'batch_wave' || stabilityLabel === 'oscillating')
+      ? {
+          min: stabilityRange.min,
+          max: stabilityRange.max,
+          isBatchWave: stabilityLabel === 'batch_wave',
+          tooltip:
+            stabilityLabel === 'batch_wave'
+              ? `Batch Wave: efficiency swings between ${stabilityRange.min}% and ${stabilityRange.max}% across recent saves due to train or batch delivery cycles.`
+              : `Oscillating: efficiency fluctuated between ${stabilityRange.min}% and ${stabilityRange.max}% across recent saves.`,
+        }
+      : null;
+
+  const trendStabilityBadge = (() => {
+    if (!stabilityLabel || stabilityLabel === 'steady') return null;
+    if (stabilityLabel === 'batch_wave') {
+      const label = stabilityRange
+        ? `Batch Wave · ${stabilityRange.min} to ${stabilityRange.max}%`
+        : 'Batch Wave';
+      const tooltip = stabilityRange
+        ? `Train or batch surge cycle: factory swings sharply between ${stabilityRange.min}% and ${stabilityRange.max}% across recent saves.`
+        : 'Train or batch surge cycle: factory swings sharply between deliveries rather than staying steadily starved.';
+      return (
+        <span
+          title={tooltip}
+          className="cad-num inline-flex cursor-help items-center rounded border border-violet-400/50 bg-gradient-to-r from-amber-500/20 to-violet-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-100"
+        >
+          {label}
+        </span>
+      );
+    }
+    if (stabilityLabel === 'oscillating') {
+      const label = stabilityRange
+        ? `Oscillating · ${stabilityRange.min} to ${stabilityRange.max}%`
+        : 'Oscillating';
+      const tooltip = stabilityRange
+        ? `Factory efficiency fluctuated between ${stabilityRange.min}% and ${stabilityRange.max}% across recent saves.`
+        : 'Factory efficiency and health status fluctuated across recent saves.';
+      return (
+        <span
+          title={tooltip}
+          className="cad-num inline-flex cursor-help items-center rounded border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-200"
+        >
+          {label}
+        </span>
+      );
+    }
+    if (stabilityLabel === 'recovering') {
+      const label =
+        recoveryDeltaPct !== null ? `Recovering · +${recoveryDeltaPct}%` : 'Recovering';
+      const tooltip = stabilityRange
+        ? `Factory efficiency climbed steadily across recent saves (${stabilityRange.min}% to ${stabilityRange.max}%).`
+        : 'Factory efficiency has improved steadily across recent saves.';
+      return (
+        <span
+          title={tooltip}
+          className="cad-num inline-flex cursor-help items-center rounded border border-emerald-400/50 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-emerald-200"
+        >
+          {label}
+        </span>
+      );
+    }
+    const tooltip = stabilityRange
+      ? `Factory efficiency declined across recent saves (${stabilityRange.min}% to ${stabilityRange.max}%).`
+      : 'Factory efficiency has declined across recent saves.';
+    return (
+      <span
+        title={tooltip}
+        className="inline-flex cursor-help items-center rounded border border-rose-400/50 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-rose-200"
+      >
+        Degrading
+      </span>
+    );
+  })();
+
   const isPhone = viewportW < 640;
   const clampedDrawerWidth = Math.min(
     factoryDrawerWidth,
@@ -1050,6 +1197,16 @@ export function FactoryDrawer() {
                     style={{ backgroundColor: effBandStyle.hex }}
                   />
                   {formatNumber(activeDetail.avg_efficiency, 1)}%
+                </span>
+              )}
+              {headerRangeHint && (
+                <span
+                  className={`cad-num inline-flex cursor-help items-center font-mono text-[10px] ${
+                    headerRangeHint.isBatchWave ? 'text-amber-300/85' : 'text-amber-200/75'
+                  }`}
+                  title={headerRangeHint.tooltip}
+                >
+                  range {headerRangeHint.min}-{headerRangeHint.max}%
                 </span>
               )}
               {activeDetail?.in_plan && (
@@ -1319,10 +1476,13 @@ export function FactoryDrawer() {
             {/* Over-Time Trend & Fix Impact (shown only when history points or fix events exist) */}
             {hasTrendContent && (
             <div className="space-y-2.5 rounded-md border border-[#1e2a3d] bg-[#0b1019] p-3">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
-                  <Activity className="h-3.5 w-3.5 text-emerald-400" />
-                  Over-Time Trend &amp; Fix Impact
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                    <Activity className="h-3.5 w-3.5 text-emerald-400" />
+                    Over-Time Trend &amp; Fix Impact
+                  </div>
+                  {trendStabilityBadge}
                 </div>
                 {historySeries.points.length >= 2 && (
                   <span className="cad-num font-mono text-[10px] text-slate-400">

@@ -7,10 +7,13 @@ between any two ingested snapshots.
 
 from __future__ import annotations
 
+from typing import Literal
+
 from app.analysis.alerts import SEVERITY_RANK, make_alert_fingerprint
 from app.infra.catalog import GameCatalog
 from app.infra.db import Database
 from app.schemas import (
+    AlertItem,
     FactoryAlertRef,
     FactoryDelta,
     FactoryHistoryOutputPoint,
@@ -749,6 +752,11 @@ def compute_recent_fixes(
             now_has_fuel_supply_deficit = True
 
     last_seen: dict[str, tuple[int, int, dict]] = {}
+    fps_by_snap: dict[int, set[str]] = {
+        sid: {str(a["fingerprint"]) for a in alerts_by_snap.get(sid, [])}
+        for sid in snap_ids
+    }
+    has_play_clock = any(int(s.get("play_duration_sec", 0)) > 0 for s in snaps_asc)
 
     for idx, snap in enumerate(snaps_asc[:-1]):
         sid = int(snap["id"])
@@ -765,11 +773,50 @@ def compute_recent_fixes(
     factory_health_by_fid: dict[str, list[ResolvedFixProof]] = {}
     gen_starved_groups: dict[tuple[str, str], list[tuple[ResolvedFixProof, str]]] = {}
 
-    for idx, last_sid, alert_row in last_seen.values():
+    for fp, (idx, last_sid, alert_row) in last_seen.items():
         s_last = snap_by_id[last_sid]
         s_resolved = snaps_asc[idx + 1]
         code = str(alert_row.get("code") or "")
         rel_fid = _alert_factory_id(alert_row)
+
+        # 2-snapshot sustained recovery & flapper suppression when >= 3 snapshots exist
+        if compared_snapshots >= 3:
+            presence = [1 if fp in fps_by_snap.get(sid, set()) else 0 for sid in snap_ids]
+            active_episodes = sum(
+                1
+                for k in range(len(presence))
+                if presence[k] == 1 and (k == 0 or presence[k - 1] == 0)
+            )
+            # An alert that cleared and later re-appeared (episodes >= 2 / transitions >= 3)
+            # is actively flapping rather than fixed.
+            if active_episodes >= 2:
+                continue
+
+            absent_consecutive = (compared_snapshots - 1) - idx
+            if absent_consecutive >= 2:
+                if has_play_clock:
+                    prev_clean_play = int(snaps_asc[-2].get("play_duration_sec", 0))
+                    now_play = int(s_now.get("play_duration_sec", 0))
+                    last_play = int(s_last.get("play_duration_sec", 0))
+                    sustained_clean = now_play > prev_clean_play and now_play > last_play
+                else:
+                    sustained_clean = True
+            else:
+                sustained_clean = False
+
+            has_topo_edit = False
+            if rel_fid:
+                prev_t = topo_by_snap.get(last_sid, {}).get(rel_fid)
+                if prev_t is not None:
+                    prev_hash = str(prev_t["topology_hash"])
+                    for k in range(idx + 1, compared_snapshots):
+                        curr_t = topo_by_snap.get(snap_ids[k], {}).get(rel_fid)
+                        if curr_t is not None and str(curr_t["topology_hash"]) != prev_hash:
+                            has_topo_edit = True
+                            break
+
+            if not (sustained_clean or has_topo_edit):
+                continue
 
         fac_before = fac_metrics_by_snap.get(last_sid, {}).get(rel_fid) if rel_fid else None
         fac_after = fac_metrics_by_snap.get(now_id, {}).get(rel_fid) if rel_fid else None
@@ -1149,6 +1196,38 @@ def compute_factory_history(
         else (fallback_factory_name or factory_id)
     )
 
+    eff_min_out: float | None = None
+    eff_max_out: float | None = None
+    stability_label: Literal[
+        "steady", "oscillating", "batch_wave", "recovering", "degrading"
+    ] = "steady"
+
+    if points:
+        effs = [float(p.avg_efficiency) for p in points]
+        eff_min_val = min(effs)
+        eff_max_val = max(effs)
+        eff_min_out = round(eff_min_val, 1)
+        eff_max_out = round(eff_max_val, 1)
+        if len(points) >= 3:
+            span = eff_max_val - eff_min_val
+            health_transitions = sum(
+                1
+                for k in range(1, len(points))
+                if points[k].health_status != points[k - 1].health_status
+            )
+            is_mono_up = all(effs[k] >= effs[k - 1] - 1.5 for k in range(1, len(effs)))
+            is_mono_down = all(effs[k] <= effs[k - 1] + 1.5 for k in range(1, len(effs)))
+            if is_mono_up and effs[-1] >= effs[0] + 8.0:
+                stability_label = "recovering"
+            elif is_mono_down and effs[-1] <= effs[0] - 8.0:
+                stability_label = "degrading"
+            elif span >= 25.0 and eff_max_val >= 70.0:
+                stability_label = "batch_wave"
+            elif health_transitions >= 2 or (not is_mono_up and not is_mono_down and span >= 5.0):
+                stability_label = "oscillating"
+            else:
+                stability_label = "steady"
+
     return FactoryHistoryResponse(
         factory_id=factory_id,
         factory_name=factory_name,
@@ -1157,4 +1236,96 @@ def compute_factory_history(
         rolling_deltas=rolling_deltas,
         last_edit_event=last_edit_event,
         recent_fixes=recent.resolved_fixes,
+        efficiency_min=eff_min_out,
+        efficiency_max=eff_max_out,
+        stability_label=stability_label,
     )
+
+
+def annotate_alert_stability(
+    db: Database | None,
+    alerts: list[AlertItem],
+    *,
+    window_snapshots: int = 10,
+    current_snapshot_id: int | None = None,
+) -> list[AlertItem]:
+    """Annotate alerts with oscillation and batch-wave stability metadata over recent snapshots."""
+    if db is None or not alerts:
+        return list(alerts)
+
+    snaps_desc = db.list_snapshots(limit=max(window_snapshots, 1) * 2 if current_snapshot_id is not None else max(window_snapshots, 1))
+    if not snaps_desc:
+        return list(alerts)
+
+    snaps_asc = list(reversed(snaps_desc))
+    if current_snapshot_id is not None:
+        for idx, s in enumerate(snaps_asc):
+            if int(s["id"]) == int(current_snapshot_id):
+                snaps_asc = snaps_asc[: idx + 1]
+                break
+    snaps_asc = snaps_asc[-max(window_snapshots, 1) :]
+
+    snap_ids = [int(s["id"]) for s in snaps_asc]
+    if len(snap_ids) < 3:
+        return list(alerts)
+
+    alerts_by_snap = db.get_alerts_for_snapshots(snap_ids)
+    fac_metrics_by_snap = db.get_factory_metrics_for_snapshots(snap_ids)
+    fps_by_snap: dict[int, set[str]] = {
+        sid: {str(r["fingerprint"]) for r in alerts_by_snap.get(sid, [])}
+        for sid in snap_ids
+    }
+
+    annotated: list[AlertItem] = []
+    win_len = len(snap_ids)
+    for alert in alerts:
+        fp = alert.fingerprint
+        presence = [1 if fp in fps_by_snap.get(sid, set()) else 0 for sid in snap_ids]
+        active_count = sum(presence)
+        transitions = sum(
+            1 for k in range(1, len(presence)) if presence[k] != presence[k - 1]
+        )
+
+        rel_fid = alert.related_factory_id or (
+            alert.entity_id if alert.entity_type == "factory" else None
+        )
+        effs: list[float] = []
+        if rel_fid:
+            for sid in snap_ids:
+                row = fac_metrics_by_snap.get(sid, {}).get(rel_fid)
+                if row is not None:
+                    effs.append(float(row.get("avg_efficiency", 0.0)))
+
+        eff_range_min: float | None = None
+        eff_range_max: float | None = None
+        span = 0.0
+        eff_max = 0.0
+        if len(effs) >= 3:
+            eff_min = min(effs)
+            eff_max = max(effs)
+            span = eff_max - eff_min
+            if span >= 2.0:
+                eff_range_min = round(eff_min, 1)
+                eff_range_max = round(eff_max, 1)
+
+        stability_state: Literal["steady", "oscillating", "batch_wave"]
+        if len(effs) >= 3 and span >= 25.0 and eff_max >= 70.0:
+            stability_state = "batch_wave"
+        elif transitions >= 2:
+            stability_state = "oscillating"
+        else:
+            stability_state = "steady"
+
+        annotated.append(
+            alert.model_copy(
+                update={
+                    "stability_state": stability_state,
+                    "active_snapshots_count": active_count,
+                    "window_snapshots_count": win_len,
+                    "efficiency_range_min": eff_range_min,
+                    "efficiency_range_max": eff_range_max,
+                }
+            )
+        )
+
+    return annotated

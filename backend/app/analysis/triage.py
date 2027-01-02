@@ -610,9 +610,14 @@ def _classify_alert(
             return "action_required", ""
         return "advisory", ""
 
-    # 4. Info-severity alerts -> advisory (unless critical power/train code)
+    # 4. Info-severity alerts -> advisory (unless critical power/train code;
+    # minor <=5 MW POWER_DEFICIT_INFERRED with severity="info" routes to advisory)
     if alert.severity == "info":
-        if alert.category in ("power", "train") and alert.code in _CRITICAL_POWER_TRAIN_CODES:
+        if (
+            alert.category in ("power", "train")
+            and alert.code in _CRITICAL_POWER_TRAIN_CODES
+            and alert.code != "POWER_DEFICIT_INFERRED"
+        ):
             return "action_required", ""
         return "advisory", ""
 
@@ -1604,6 +1609,30 @@ def _format_simulation_clock_line(triage: TriageResponse) -> str:
     )
 
 
+def _format_stability_tag(alert: AlertItem) -> str:
+    if alert.stability_state == "batch_wave":
+        if (
+            alert.efficiency_range_min is not None
+            and alert.efficiency_range_max is not None
+        ):
+            return (
+                f" [Batch Wave {int(round(alert.efficiency_range_min))}-"
+                f"{int(round(alert.efficiency_range_max))}%]"
+            )
+        return " [Batch Wave]"
+    if alert.stability_state == "oscillating":
+        if (
+            alert.active_snapshots_count is not None
+            and alert.window_snapshots_count is not None
+        ):
+            return (
+                f" [Oscillating {alert.active_snapshots_count}/"
+                f"{alert.window_snapshots_count}]"
+            )
+        return " [Oscillating]"
+    return ""
+
+
 def render_triage_markdown(triage: TriageResponse) -> str:
     """Render a compact, LLM-ready Markdown triage brief with zero em-dashes."""
     s = triage.summary
@@ -1639,9 +1668,10 @@ def render_triage_markdown(triage: TriageResponse) -> str:
         for inc in top_slice:
             a = inc.alert
             reasons_txt = ", ".join(inc.score_reasons) if inc.score_reasons else "None"
+            stab_tag = _format_stability_tag(a)
             lines.append(
                 f"### #{inc.rank}. [{inc.priority_score}/100 | {a.severity.upper()} | {a.category}] "
-                f"{_sanitize_text(a.title)}"
+                f"{_sanitize_text(a.title)}{stab_tag}"
             )
             lines.append(f"- **Code:** `{a.code}` | **Score Reasons:** {_sanitize_text(reasons_txt)}")
             if inc.root_cause_summary:

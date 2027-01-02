@@ -1675,6 +1675,12 @@ def _rollup_factory_health(
         active_count == 0 and avg_eff < 1.0 and status_counts["starving"] == 0 and status_counts["back_pressured"] == 0
     ):
         health = "idle"
+    elif (
+        avg_eff >= 97.5
+        and status_counts["unpowered"] == 0
+        and status_counts["back_pressured"] < max(1, (n + 1) // 2)
+    ):
+        health = "healthy"
     elif avg_eff >= 95.0 and status_counts["starving"] == 0 and status_counts["unpowered"] == 0:
         health = "healthy"
     elif avg_eff < 50.0 or (status_counts["starving"] + status_counts["unpowered"]) > n * 0.5:
@@ -3320,7 +3326,7 @@ def analyze_factories(
                     inferred=True,
                 )
             )
-        if by_status["starving"]:
+        if by_status["starving"] and avg_eff < 97.5:
             alerts.append(
                 FactoryAlertRef(
                     fingerprint=f"fac:{fkey}:starving",

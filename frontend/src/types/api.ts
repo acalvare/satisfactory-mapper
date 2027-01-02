@@ -970,6 +970,20 @@ export interface components {
             /** Manifold Heat Strip */
             manifold_heat_strip?: components["schemas"]["ManifoldHeatStripItem"][] | null;
             fuel_budget_summary?: components["schemas"]["GeneratorSiteFuelBudget"] | null;
+            /**
+             * Stability State
+             * @default steady
+             * @enum {string}
+             */
+            stability_state: "steady" | "oscillating" | "batch_wave";
+            /** Active Snapshots Count */
+            active_snapshots_count?: number | null;
+            /** Window Snapshots Count */
+            window_snapshots_count?: number | null;
+            /** Efficiency Range Min */
+            efficiency_range_min?: number | null;
+            /** Efficiency Range Max */
+            efficiency_range_max?: number | null;
         };
         /** AlertListResponse */
         AlertListResponse: {
@@ -1786,6 +1800,16 @@ export interface components {
             last_edit_event?: components["schemas"]["TopologyEditEvent"] | null;
             /** Recent Fixes */
             recent_fixes?: components["schemas"]["ResolvedFixProof"][];
+            /** Efficiency Min */
+            efficiency_min?: number | null;
+            /** Efficiency Max */
+            efficiency_max?: number | null;
+            /**
+             * Stability Label
+             * @default steady
+             * @enum {string}
+             */
+            stability_label: "steady" | "oscillating" | "batch_wave" | "recovering" | "degrading";
         };
         /** FactoryHoverBottleneckItem */
         FactoryHoverBottleneckItem: {
