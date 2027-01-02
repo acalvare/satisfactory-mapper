@@ -42,6 +42,100 @@ function isCircuitWastingFuel(circuit: PowerCircuitDetail): boolean {
     ((circuit.wasting_fuel_gens ?? 0) > 0 || circuit.capacity_mw > 0)
   );
 }
+
+const FLUID_FUEL_CLASSES = new Set([
+  'Desc_LiquidFuel_C',
+  'Desc_LiquidBiofuel_C',
+  'Desc_LiquidTurboFuel_C',
+  'Desc_RocketFuel_C',
+  'Desc_IonizedFuel_C',
+  'Desc_LiquidOil_C',
+  'Desc_HeavyOilResidue_C',
+]);
+
+function isFluidFuelItem(
+  fuelClass?: string | null,
+  fuelName?: string | null,
+  buildingClass?: string | null,
+  supplyUnit?: string | null,
+): boolean {
+  if (supplyUnit === 'm3/min') return true;
+  if (supplyUnit === 'items/min') return false;
+  if (fuelClass && FLUID_FUEL_CLASSES.has(fuelClass)) return true;
+  if (fuelClass && fuelClass.toLowerCase().includes('liquid')) return true;
+  if (buildingClass && buildingClass.toLowerCase().includes('generatorfuel')) return true;
+  const lower = (fuelName ?? '').toLowerCase();
+  return (
+    lower.includes('liquid') ||
+    lower === 'fuel' ||
+    lower.includes('turbofuel') ||
+    lower.includes('rocket fuel') ||
+    lower.includes('ionized fuel')
+  );
+}
+
+interface DeadCircuitFuelBreakdown {
+  fuelName: string;
+  unit: 'items/min' | 'm3/min';
+  ratePerMin: number;
+}
+
+function getDeadCircuitFuelBreakdown(circuit: PowerCircuitDetail): DeadCircuitFuelBreakdown {
+  const ratePerMin = circuit.wasted_fuel_per_min ?? 0;
+  const gens = circuit.generators ?? [];
+  const primaryGen =
+    gens.find((g) => g.active_count > 0 && g.fuel_item_name) ??
+    gens.find((g) => g.fuel_item_name) ??
+    gens[0];
+  const nonWaterSupplies = (circuit.fuel_supplies ?? []).filter(
+    (fs) => fs.fuel_item_class !== 'Desc_Water_C',
+  );
+  const matchedSupply =
+    (primaryGen?.fuel_item_class
+      ? nonWaterSupplies.find((fs) => fs.fuel_item_class === primaryGen.fuel_item_class)
+      : undefined) ?? nonWaterSupplies[0];
+  const fuelClass = primaryGen?.fuel_item_class ?? matchedSupply?.fuel_item_class ?? null;
+  const fuelName = primaryGen?.fuel_item_name ?? matchedSupply?.fuel_item_name ?? 'Fuel';
+  const fluid = isFluidFuelItem(
+    fuelClass,
+    fuelName,
+    primaryGen?.building_class,
+    matchedSupply?.unit,
+  );
+  return {
+    fuelName,
+    unit: fluid ? 'm3/min' : 'items/min',
+    ratePerMin,
+  };
+}
+
+function formatDeadFuelBreakdown(item: DeadCircuitFuelBreakdown, digits = 1): string {
+  const num = formatNumber(item.ratePerMin, digits);
+  return item.unit === 'm3/min'
+    ? `${num} m3/min ${item.fuelName}`
+    : `${num}/min ${item.fuelName}`;
+}
+
+function summarizeWastedFuelByUnit(
+  circuits: PowerCircuitDetail[],
+  digits = 1,
+): string {
+  const grouped = new Map<string, DeadCircuitFuelBreakdown>();
+  for (const c of circuits) {
+    const info = getDeadCircuitFuelBreakdown(c);
+    if (info.ratePerMin <= 0) continue;
+    const key = `${info.fuelName}::${info.unit}`;
+    const existing = grouped.get(key);
+    if (existing) {
+      existing.ratePerMin += info.ratePerMin;
+    } else {
+      grouped.set(key, { ...info });
+    }
+  }
+  const entries = Array.from(grouped.values()).sort((a, b) => b.ratePerMin - a.ratePerMin);
+  if (entries.length === 0) return '0';
+  return entries.map((e) => formatDeadFuelBreakdown(e, digits)).join(' + ');
+}
 import { useAppStore } from '../../store';
 import { formatMw, formatNumber, formatRate } from '../../components/telemetry';
 
@@ -122,6 +216,9 @@ function fuelStatusClass(status: 'healthy' | 'tight' | 'deficit'): string {
 
 export function PowerGridView() {
   const dataVersion = useAppStore((s) => s.dataVersion);
+  const hideLegacy = useAppStore((s) => s.hideLegacy);
+  const planOnly = useAppStore((s) => s.planOnly);
+  const includeMutedAlerts = useAppStore((s) => s.includeMutedAlerts);
   const selectedCircuitId = useAppStore((s) => s.selectedPowerCircuitId);
   const setSelectedCircuitId = useAppStore((s) => s.setSelectedPowerCircuitId);
   const focusMapOn = useAppStore((s) => s.focusMapOn);
@@ -142,7 +239,12 @@ export function PowerGridView() {
       const [powerRes, factoriesRes, alertsRes] = await Promise.all([
         api.getPowerGrid(signal),
         api.listFactories({ hide_legacy: false }, signal).catch(() => null),
-        api.getAlerts({ hide_legacy: false, include_muted: true }, signal).catch(() => null),
+        api
+          .getAlerts(
+            { hide_legacy: hideLegacy, plan_only: planOnly, include_muted: includeMutedAlerts },
+            signal,
+          )
+          .catch(() => null),
       ]);
       setData(powerRes);
 
@@ -154,6 +256,8 @@ export function PowerGridView() {
       const unpoweredFactories: FactorySummary[] = [];
       for (const fac of factories) {
         coordMap[fac.factory_id] = { x: fac.centroid_m.x, y: fac.centroid_m.y };
+        if (hideLegacy && fac.is_legacy) continue;
+        if (planOnly && !(fac.in_plan ?? Boolean(fac.linked_plan_id))) continue;
         if (
           fac.health_status === 'unpowered' ||
           (fac.inferred_flags ?? []).some((flag) => flag.toLowerCase().includes('unpowered'))
@@ -233,7 +337,7 @@ export function PowerGridView() {
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, []);
+  }, [hideLegacy, planOnly, includeMutedAlerts]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -261,9 +365,8 @@ export function PowerGridView() {
     [deadCircuits],
   );
 
-  const totalWastedFuelPerMin = useMemo(
-    () =>
-      wastingDeadCircuits.reduce((sum, c) => sum + (c.wasted_fuel_per_min ?? 0), 0),
+  const wastedFuelSummaryText = useMemo(
+    () => summarizeWastedFuelByUnit(wastingDeadCircuits, 1),
     [wastingDeadCircuits],
   );
 
@@ -521,7 +624,7 @@ export function PowerGridView() {
                 <span className="cad-num font-medium">
                   {wastingDeadCircuits.length} dead{' '}
                   {wastingDeadCircuits.length === 1 ? 'circuit' : 'circuits'} wasting ~
-                  {formatNumber(totalWastedFuelPerMin, 0)} Fuel/min
+                  {wastedFuelSummaryText}
                 </span>
                 <span className="text-amber-400/70">·</span>
                 <span className="font-semibold text-amber-100 underline decoration-amber-400/60 underline-offset-2">
@@ -590,7 +693,7 @@ export function PowerGridView() {
                   </div>
                   {wastingDeadCircuits.length > 0 && (
                     <span className="cad-num font-mono text-[11px] text-amber-200">
-                      Total waste: ~{formatNumber(totalWastedFuelPerMin, 1)} Fuel/min ·{' '}
+                      Total waste: ~{wastedFuelSummaryText} ·{' '}
                       {formatMw(totalWastedCapacityMw)} into 0 MW load
                     </span>
                   )}
@@ -610,7 +713,7 @@ export function PowerGridView() {
                       {deadCircuits.map((circuit) => {
                         const isSelected = activeCircuit.circuit_id === circuit.circuit_id;
                         const isWasting = isCircuitWastingFuel(circuit);
-                        const wastedFuel = circuit.wasted_fuel_per_min ?? 0;
+                        const deadFuelInfo = getDeadCircuitFuelBreakdown(circuit);
                         const wastedMw =
                           circuit.wasted_capacity_mw !== undefined &&
                           circuit.wasted_capacity_mw > 0
@@ -645,7 +748,7 @@ export function PowerGridView() {
                             </td>
                             <td className="cad-num px-3 py-2 text-right font-mono text-amber-200">
                               {isWasting
-                                ? `~${formatNumber(wastedFuel, 1)} Fuel/min`
+                                ? `~${formatDeadFuelBreakdown(deadFuelInfo, 1)}`
                                 : '0'}
                             </td>
                             <td className="cad-num px-4 py-2 text-right font-mono text-slate-200">
@@ -673,7 +776,7 @@ export function PowerGridView() {
                       </span>
                     </div>
                     <p className="mt-1 font-mono text-[11px] text-amber-200/95">
-                      Wasting ~{formatNumber(activeCircuit.wasted_fuel_per_min ?? 0, 1)} Fuel/min ·{' '}
+                      Wasting ~{formatDeadFuelBreakdown(getDeadCircuitFuelBreakdown(activeCircuit), 1)} ·{' '}
                       {formatMw(
                         activeCircuit.wasted_capacity_mw !== undefined &&
                           activeCircuit.wasted_capacity_mw > 0
@@ -715,7 +818,7 @@ export function PowerGridView() {
                     <div className="flex items-center gap-2 text-xs font-semibold text-rose-200">
                       <span>Power Deficit on Circuit #{activeCircuit.circuit_id}</span>
                       <span
-                        title="Estimated from saved circuit production vs consumption balance."
+                        title="Estimated from saved circuit capacity vs consumption balance."
                         className="inline-flex cursor-help items-center gap-1 font-mono text-[10px] font-normal text-rose-300/75"
                       >
                         <Info className="h-3 w-3" />
@@ -724,9 +827,9 @@ export function PowerGridView() {
                     </div>
                     <p className="mt-0.5 font-mono text-[11px] text-rose-300/80">
                       Live consumption ({formatMw(activeCircuit.consumption_mw)}) exceeds
-                      production ({formatMw(activeCircuit.production_mw)}) by{' '}
+                      capacity ({formatMw(activeCircuit.capacity_mw)}) by{' '}
                       {formatMw(
-                        Math.max(0, activeCircuit.consumption_mw - activeCircuit.production_mw),
+                        Math.max(0, activeCircuit.consumption_mw - activeCircuit.capacity_mw),
                       )}
                       .
                     </p>

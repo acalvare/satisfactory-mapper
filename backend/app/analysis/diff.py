@@ -7,6 +7,7 @@ between any two ingested snapshots.
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from app.analysis.alerts import SEVERITY_RANK, make_alert_fingerprint
@@ -67,19 +68,27 @@ def _alert_factory_id(alert_row: dict) -> str | None:
 
 
 def _extract_generator_class_name(alert_row: dict) -> str:
-    """Extract the generator display class prefix from a GENERATOR_STARVED title."""
+    """Extract the clean generator display class from a GENERATOR_STARVED title."""
     title = str(alert_row.get("title") or "").strip()
     lower = title.lower()
+    prefix = title
     for sep in (" inactive", " out of fuel", " disconnected", " starved"):
         idx = lower.find(sep)
         if idx > 0:
-            return title[:idx].strip()
-    return title or "Generator"
+            prefix = title[:idx].strip()
+            break
+    if ":" in prefix:
+        prefix = prefix.rsplit(":", 1)[-1].strip()
+    # Strip leading count (e.g. "12 Fuel Generator(s)" -> "Fuel Generator(s)")
+    prefix = re.sub(r"^\d+\s+", "", prefix).strip()
+    # Strip "(s)" plural marker so pluralization never emits "Generator(s)s"
+    prefix = re.sub(r"\(s\)$", "", prefix, flags=re.IGNORECASE).strip()
+    return prefix or "Generator"
 
 
 def _format_recovered_generators_title(base_name: str, count: int) -> str:
     """Format a deduplicated recovery title for multiple generators of the same class."""
-    cleaned = base_name.strip() or "Generator"
+    cleaned = re.sub(r"\(s\)$", "", base_name.strip(), flags=re.IGNORECASE).strip() or "Generator"
     lower = cleaned.lower()
     if lower.endswith("generators"):
         plural = cleaned
@@ -90,6 +99,19 @@ def _format_recovered_generators_title(base_name: str, count: int) -> str:
     else:
         plural = f"{cleaned}s"
     return f"{plural} recovered ({count} gens)"
+
+
+def _format_play_delta_label(delta_sec: int) -> str:
+    """Format a human-readable rolling baseline label from actual play_duration_delta_sec."""
+    if delta_sec <= 0:
+        return "vs earlier save"
+    mins = max(1, round(delta_sec / 60.0))
+    if mins < 60:
+        return f"vs ~{mins}m ago"
+    hours = delta_sec / 3600.0
+    if abs(hours - round(hours)) < 0.15:
+        return f"vs ~{int(round(hours))}h ago"
+    return f"vs ~{hours:.1f}h ago"
 
 
 def _dict_to_snapshot_summary(
@@ -163,8 +185,8 @@ def compute_history_diff(
         to_summary.total_power_consumption_mw - from_summary.total_power_consumption_mw, 2
     )
 
-    new_alerts: list[FactoryAlertRef] = []
-    resolved_alerts: list[FactoryAlertRef] = []
+    synthetic_new_alerts: list[FactoryAlertRef] = []
+    synthetic_resolved_alerts: list[FactoryAlertRef] = []
 
     # 1. Factory deltas
     from_facs = {r["factory_key"]: r for r in db.get_factory_metrics(from_id)}
@@ -188,7 +210,7 @@ def compute_history_diff(
                 )
             )
             if b["health_status"] in BAD_HEALTH_STATES:
-                new_alerts.append(
+                synthetic_new_alerts.append(
                     FactoryAlertRef(
                         fingerprint=make_alert_fingerprint(
                             "factory", f"FACTORY_{b['health_status'].upper()}", fkey
@@ -231,7 +253,7 @@ def compute_history_diff(
                     )
                 )
             if a["health_status"] not in BAD_HEALTH_STATES and b["health_status"] in BAD_HEALTH_STATES:
-                new_alerts.append(
+                synthetic_new_alerts.append(
                     FactoryAlertRef(
                         fingerprint=make_alert_fingerprint(
                             "factory", f"FACTORY_{b['health_status'].upper()}", fkey
@@ -243,7 +265,7 @@ def compute_history_diff(
                     )
                 )
             elif a["health_status"] in BAD_HEALTH_STATES and b["health_status"] not in BAD_HEALTH_STATES:
-                resolved_alerts.append(
+                synthetic_resolved_alerts.append(
                     FactoryAlertRef(
                         fingerprint=make_alert_fingerprint(
                             "factory", f"FACTORY_{a['health_status'].upper()}", fkey
@@ -307,7 +329,7 @@ def compute_history_diff(
                     train_id=tid,
                     train_name=b["train_name"],
                     status="added",
-                    stop_count_delta=0,
+                    stop_count_delta=int(b.get("stop_count", 0) or 0),
                     issue_count_delta=int(b["issue_count"]),
                     loop_distance_delta_m=round(float(b["loop_distance_m"]), 2),
                 )
@@ -318,30 +340,31 @@ def compute_history_diff(
                     train_id=tid,
                     train_name=a["train_name"],
                     status="removed",
-                    stop_count_delta=0,
+                    stop_count_delta=-int(a.get("stop_count", 0) or 0),
                     issue_count_delta=-int(a["issue_count"]),
                     loop_distance_delta_m=round(-float(a["loop_distance_m"]), 2),
                 )
             )
         elif a is not None and b is not None:
+            stop_delta = int(b.get("stop_count", 0) or 0) - int(a.get("stop_count", 0) or 0)
             issue_delta = int(b["issue_count"]) - int(a["issue_count"])
             dist_delta = round(
                 float(b["loop_distance_m"]) - float(a["loop_distance_m"]), 2
             )
             name_changed = a["train_name"] != b["train_name"]
-            if issue_delta != 0 or abs(dist_delta) >= 1.0 or name_changed:
+            if issue_delta != 0 or stop_delta != 0 or abs(dist_delta) >= 1.0 or name_changed:
                 train_deltas.append(
                     TrainDelta(
                         train_id=tid,
                         train_name=b["train_name"],
                         status="changed",
-                        stop_count_delta=0,
+                        stop_count_delta=stop_delta,
                         issue_count_delta=issue_delta,
                         loop_distance_delta_m=dist_delta,
                     )
                 )
             if issue_delta > 0:
-                new_alerts.append(
+                synthetic_new_alerts.append(
                     FactoryAlertRef(
                         fingerprint=make_alert_fingerprint("train", "TRAIN_REGRESSION", tid),
                         severity="warning",
@@ -351,7 +374,7 @@ def compute_history_diff(
                     )
                 )
             elif issue_delta < 0:
-                resolved_alerts.append(
+                synthetic_resolved_alerts.append(
                     FactoryAlertRef(
                         fingerprint=make_alert_fingerprint("train", "TRAIN_REGRESSION", tid),
                         severity="info",
@@ -362,6 +385,38 @@ def compute_history_diff(
                 )
 
     train_deltas.sort(key=lambda d: (-abs(d.issue_count_delta), -abs(d.loop_distance_delta_m), d.train_name))
+
+    # 4. Alert deltas: prefer real persisted snapshot_alerts; fallback to synthetic when empty
+    from_snap_alerts = db.get_snapshot_alerts(from_id)
+    to_snap_alerts = db.get_snapshot_alerts(to_id)
+    if from_snap_alerts or to_snap_alerts:
+        from_by_fp = {str(r["fingerprint"]): r for r in from_snap_alerts}
+        to_by_fp = {str(r["fingerprint"]): r for r in to_snap_alerts}
+
+        def _row_to_alert_ref(row: dict) -> FactoryAlertRef:
+            sev = str(row.get("severity") or "warning")
+            if sev not in ("critical", "warning", "info"):
+                sev = "warning"
+            metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+            return FactoryAlertRef(
+                fingerprint=str(row["fingerprint"]),
+                severity=sev,  # type: ignore[arg-type]
+                code=str(row.get("code") or ""),
+                title=str(row.get("title") or ""),
+                inferred=bool(metrics.get("inferred", False)),
+            )
+
+        new_alerts = [
+            _row_to_alert_ref(row) for fp, row in to_by_fp.items() if fp not in from_by_fp
+        ]
+        resolved_alerts = [
+            _row_to_alert_ref(row) for fp, row in from_by_fp.items() if fp not in to_by_fp
+        ]
+        new_alerts.sort(key=lambda a: (SEVERITY_RANK.get(a.severity, 9), a.code, a.title))
+        resolved_alerts.sort(key=lambda a: (SEVERITY_RANK.get(a.severity, 9), a.code, a.title))
+    else:
+        new_alerts = synthetic_new_alerts
+        resolved_alerts = synthetic_resolved_alerts
 
     return HistoryDiffResponse(
         from_snapshot=from_summary,
@@ -688,6 +743,10 @@ def compute_recent_fixes(
     limit: int = 25,
     factory_id: str | None = None,
     current_snapshot_id: int | None = None,
+    hide_legacy: bool = False,
+    plan_only: bool = False,
+    plan_factory_ids: set[str] | None = None,
+    include_muted: bool = True,
 ) -> RecentFixesResponse:
     """Automatically detect resolved alerts and factory topology edits across recent snapshots."""
     snaps_desc = db.list_snapshots(limit=window_snapshots)
@@ -724,6 +783,38 @@ def compute_recent_fixes(
     alerts_by_snap = db.get_alerts_for_snapshots(snap_ids)
     topo_by_snap = db.get_topology_for_snapshots(snap_ids)
     fac_metrics_by_snap = db.get_factory_metrics_for_snapshots(snap_ids)
+
+    legacy_fids: set[str] = set()
+    if hide_legacy:
+        for sid_metrics in fac_metrics_by_snap.values():
+            for fkey, frow in sid_metrics.items():
+                if frow.get("is_legacy"):
+                    legacy_fids.add(str(fkey))
+        for fkey, ov in (db.list_factory_overrides() or {}).items():
+            if ov.get("is_legacy"):
+                legacy_fids.add(str(fkey))
+            else:
+                legacy_fids.discard(str(fkey))
+
+    active_muted_fps: set[str] = (
+        set(db.list_active_alert_mutes().keys()) if not include_muted else set()
+    )
+
+    def _alert_is_excluded(alert_row: dict, rel_fid: str | None) -> bool:
+        fp = str(alert_row.get("fingerprint") or "")
+        if not include_muted and fp in active_muted_fps:
+            return True
+        if hide_legacy:
+            if rel_fid and rel_fid in legacy_fids:
+                return True
+            low_title = str(alert_row.get("title") or "").lower()
+            if "obsolete" in low_title or "(legacy)" in low_title:
+                return True
+        if plan_only:
+            allowed = plan_factory_ids if plan_factory_ids is not None else set()
+            if not rel_fid or rel_fid not in allowed:
+                return True
+        return False
 
     # 1. Resolved fixes: present in an earlier snapshot inside the window, absent in S_now
     now_alerts = alerts_by_snap.get(now_id, [])
@@ -766,6 +857,8 @@ def compute_recent_fixes(
                 continue
             rel_fid = _alert_factory_id(alert_row)
             if factory_id is not None and rel_fid != factory_id:
+                continue
+            if _alert_is_excluded(alert_row, rel_fid):
                 continue
             last_seen[fp] = (idx, sid, alert_row)
 
@@ -961,6 +1054,10 @@ def compute_recent_fixes(
         )
         for fkey in candidate_keys:
             if fkey is None:
+                continue
+            if hide_legacy and fkey in legacy_fids:
+                continue
+            if plan_only and (plan_factory_ids is None or fkey not in plan_factory_ids):
                 continue
             t_prev = prev_topos.get(fkey)
             t_curr = curr_topos.get(fkey)
@@ -1176,10 +1273,16 @@ def compute_factory_history(
             ]
             if in_band:
                 mid_pt = min(in_band, key=lambda p: abs(p.play_duration_sec - target_sec))
+                mid_label = "vs ~30m ago"
             else:
                 mid_pt = points[0]
+                mid_label = _format_play_delta_label(
+                    latest_pt.play_duration_sec - mid_pt.play_duration_sec
+                )
             if mid_pt.snapshot_id != prev_pt.snapshot_id:
-                rolling_deltas.append(_build_rolling_delta("vs ~30m ago", mid_pt, latest_pt))
+                rolling_deltas.append(
+                    _build_rolling_delta(mid_label, mid_pt, latest_pt)
+                )
 
         # Automatic pre-edit baseline when an edit event was detected
         if last_edit_event is not None:

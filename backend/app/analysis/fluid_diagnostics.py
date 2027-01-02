@@ -1474,19 +1474,19 @@ def analyze_isolated_generators(
             f"{fname}: {len(same_cls_burning)} {b_name}(s) burning {fuel_name} on dead circuit(s) {dead_cids_str}"
         )
         summary = (
-            f"Wasting {wasted_fuel:.1f} {fuel_name}{fuel_unit} ({wasted_mw:.0f} MW capacity) into 0 MW load. "
+            f"Wasting {wasted_fuel:.1f} {fuel_name} {fuel_unit} ({wasted_mw:.0f} MW capacity) into 0 MW load. "
             f"Fuel budget: {total_built_gens} built vs {max_supported_gens} supported "
             f"({excess_gens} excess). {action_phrase}"
         )
         detail = (
             f"{len(same_cls_burning)}/{isolated_count} isolated generator(s) on dead circuit(s) {dead_cids_str} "
-            f"burn {wasted_fuel:.1f} {fuel_name}{fuel_unit} ({wasted_mw:.0f} MW) into 0 MW load. {action_phrase}"
+            f"burn {wasted_fuel:.1f} {fuel_name} {fuel_unit} ({wasted_mw:.0f} MW) into 0 MW load. {action_phrase}"
         )
         diagnosis = (
             f"{len(same_cls_burning)} {b_name}(s) in {fname} are actively burning "
-            f"{wasted_fuel:.1f} {fuel_name}{fuel_unit} ({wasted_mw:.0f} MW rated capacity) on dead/isolated "
+            f"{wasted_fuel:.1f} {fuel_name} {fuel_unit} ({wasted_mw:.0f} MW rated capacity) on dead/isolated "
             f"circuit(s) {dead_cids_str} with 0 MW connected load.{theft_clause} "
-            f"Feedstock-capped site fuel budget is {max_fuel_per_min:.0f} {fuel_name}{fuel_unit} "
+            f"Feedstock-capped site fuel budget is {max_fuel_per_min:.0f} {fuel_name} {fuel_unit} "
             f"(supports {max_supported_gens} generators vs {total_built_gens} built, {excess_gens} excess)."
         )
 

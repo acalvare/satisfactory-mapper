@@ -190,6 +190,8 @@ export function Layout({ children }: { children: ReactNode }) {
   }, []);
   const [snapshots, setSnapshots] = useState<SnapshotSummary[]>([]);
   const [rescanning, setRescanning] = useState(false);
+  const [activatingSnapshot, setActivatingSnapshot] = useState(false);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [apiKeyRequired, setApiKeyRequired] = useState(false);
   const [apiKeyOpen, setApiKeyOpen] = useState(false);
   const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
@@ -363,10 +365,10 @@ export function Layout({ children }: { children: ReactNode }) {
     const ctrl = new AbortController();
     setSearchLoading(true);
     Promise.all([
-      api.listFactories({ hide_legacy: false }, ctrl.signal).catch(() => null),
-      api.getBalanceSheet({ hide_legacy: false }, ctrl.signal).catch(() => null),
-      api.listStations(ctrl.signal).catch(() => null),
-      api.listTrains(ctrl.signal).catch(() => null),
+      api.listFactories({ hide_legacy: hideLegacy, plan_only: planOnly }, ctrl.signal).catch(() => null),
+      api.getBalanceSheet({ hide_legacy: hideLegacy, plan_only: planOnly }, ctrl.signal).catch(() => null),
+      api.listStations({ hide_legacy: hideLegacy, plan_only: planOnly }, ctrl.signal).catch(() => null),
+      api.listTrains({ hide_legacy: hideLegacy, plan_only: planOnly }, ctrl.signal).catch(() => null),
     ])
       .then(([facs, bal, sts, trs]) => {
         setSearchIndex({
@@ -380,7 +382,7 @@ export function Layout({ children }: { children: ReactNode }) {
         if (!ctrl.signal.aborted) setSearchLoading(false);
       });
     return () => ctrl.abort();
-  }, [searchOpen, dataVersion]);
+  }, [searchOpen, dataVersion, hideLegacy, planOnly]);
 
   const searchHits = useMemo<SearchHit[]>(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -540,6 +542,34 @@ export function Layout({ children }: { children: ReactNode }) {
     }
   };
 
+  const handleActivateSnapshot = async (snapshotId: number) => {
+    const found = snapshots.find((s) => s.id === snapshotId);
+    if (!found || found.id === activeSnapshot?.id || activatingSnapshot) return;
+    setActivatingSnapshot(true);
+    setSnapshotError(null);
+    try {
+      const res = await api.activateSnapshot(found.id);
+      const nextId = res?.active_snapshot_id ?? res?.snapshot_id ?? found.id;
+      const nextHash = res?.save_hash ?? found.save_hash;
+      setActiveSnapshot(nextId, nextHash);
+      bumpDataVersion();
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : `Failed to activate snapshot #${found.id}`;
+      setSnapshotError(message);
+    } finally {
+      setActivatingSnapshot(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!snapshotError) return;
+    const timer = window.setTimeout(() => setSnapshotError(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [snapshotError]);
+
   const handleSaveApiKey = (e: React.FormEvent) => {
     e.preventDefault();
     setStoredApiKey(apiKeyDraft);
@@ -637,15 +667,14 @@ export function Layout({ children }: { children: ReactNode }) {
               aria-label="Active snapshot selector"
               title={snapshotTooltip}
               value={activeSnapshot?.id ?? ''}
+              disabled={activatingSnapshot || snapshots.length === 0}
               onChange={(e) => {
                 const id = Number(e.target.value);
-                const found = snapshots.find((s) => s.id === id);
-                if (found) {
-                  setActiveSnapshot(found.id, found.save_hash);
-                  bumpDataVersion();
+                if (Number.isFinite(id) && id > 0) {
+                  void handleActivateSnapshot(id);
                 }
               }}
-              className="min-w-[125px] max-w-[155px] truncate rounded border border-[#243349] bg-[#0e141f] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-400 focus:outline-none sm:max-w-[175px] xl:max-w-[215px]"
+              className="min-w-[125px] max-w-[155px] truncate rounded border border-[#243349] bg-[#0e141f] px-2 py-1 font-mono text-[11px] text-slate-200 focus:border-amber-400 focus:outline-none disabled:opacity-60 sm:max-w-[175px] xl:max-w-[215px]"
             >
               {snapshots.length === 0 ? (
                 <option value="">No snapshots ingested</option>
@@ -983,6 +1012,23 @@ export function Layout({ children }: { children: ReactNode }) {
           )}
         </div>
       </header>
+
+      {snapshotError && (
+        <div
+          role="alert"
+          className="z-30 flex shrink-0 items-center justify-between gap-3 border-b border-rose-500/45 bg-rose-500/15 px-3 py-1.5 font-mono text-[11px] text-rose-200"
+        >
+          <span className="truncate">Snapshot activation failed: {snapshotError}</span>
+          <button
+            type="button"
+            onClick={() => setSnapshotError(null)}
+            className="shrink-0 rounded border border-rose-500/40 px-1.5 py-0.5 text-[10px] text-rose-200 hover:bg-rose-500/20"
+            aria-label="Dismiss snapshot activation error"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Main Workspace Area: Docked Desktop Rail + Mobile Slide-Over Drawer + Active View */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">

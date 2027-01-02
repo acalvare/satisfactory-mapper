@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+import re
 from typing import Any
 
 from app.infra.catalog import GameCatalog
@@ -27,6 +28,7 @@ from app.parser.domain_extract import (
     extract_power_circuits,
     extract_power_info,
     extract_power_storage,
+    prop_bool,
     prop_float,
     prop_obj_ref_path,
     short_class_name,
@@ -74,6 +76,62 @@ _FALLBACK_GEN_BASE_MW: dict[str, float] = {
 ALIEN_AUGMENTER_BASE_MW: float = 500.0
 ALIEN_AUGMENTER_UNFUELED_BOOST_PCT: float = 10.0
 ALIEN_AUGMENTER_FUELED_BOOST_PCT: float = 30.0
+
+_PURITY_MULTIPLIERS: dict[str, float] = {
+    "impure": 0.5,
+    "normal": 1.0,
+    "pure": 2.0,
+}
+
+# Friendly display names for non-catalog powered world actors in top_consumers
+_NON_CATALOG_BUILDING_NAMES: dict[str, str] = {
+    "Build_PipeHyperStart_C": "Hypertube Entrance",
+    "Build_PipeHyper_C": "Hypertube",
+    "BP_Locomotive_C": "Electric Locomotive",
+    "Build_TrainStation_C": "Train Station",
+    "Build_TrainDockingStation_C": "Freight Platform",
+    "Build_TrainDockingStationLiquid_C": "Fluid Freight Platform",
+    "BP_DropPod_C": "Crash Site Drop Pod",
+    "Build_JumpPadAdjustable_C": "Jump Pad",
+    "Build_JumpPad_C": "Jump Pad",
+    "Build_Elevator_C": "Personnel Elevator",
+    "Build_LandingPad_C": "U-Jelly Landing Pad",
+    "Equip_HoverPack_C": "Hoverpack",
+    "Build_RadarTower_C": "Radar Tower",
+    "Build_DroneStation_C": "Drone Port",
+    "Build_Portal_C": "Main Portal",
+    "Build_PortalSatellite_C": "Satellite Portal",
+    "Build_LightsControlPanel_C": "Lights Control Panel",
+    "Build_StreetLight_C": "Street Light",
+    "Build_FloodlightWall_C": "Wall Mounted Flood Light",
+    "Build_FloodlightPole_C": "Flood Light Tower",
+    "Build_CeilingLight_C": "Ceiling Light",
+    "Build_PipelinePump_C": "Pipeline Pump Mk.1",
+    "Build_PipelinePumpMK2_C": "Pipeline Pump Mk.2",
+    "Build_PipelinePumpMk2_C": "Pipeline Pump Mk.2",
+}
+
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def _humanize_building_class(cls_short: str, catalog: GameCatalog) -> str:
+    """Resolve a human-readable display name for catalog or non-catalog powered actors."""
+    cat_name = catalog.buildings.get(cls_short, {}).get("display_name")
+    if cat_name:
+        return str(cat_name)
+    known = _NON_CATALOG_BUILDING_NAMES.get(cls_short)
+    if known:
+        return known
+    cleaned = cls_short
+    for prefix in ("Build_", "BP_", "Equip_"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    if cleaned.endswith("_C"):
+        cleaned = cleaned[:-2]
+    cleaned = cleaned.replace("_", " ").strip()
+    cleaned = _CAMEL_SPLIT_RE.sub(" ", cleaned)
+    return cleaned or cls_short
 
 
 @dataclass
@@ -225,11 +283,22 @@ def analyze_power(
     building_by_id: dict[str, FactoryBuildingData] = {b.actor_id: b for b in all_buildings}
     battery_by_id: dict[str, PowerStorageData] = {b.actor_id: b for b in batteries}
 
+    # Exclude opened/looted Crash Site Drop Pods (0 MW once opened in-game,
+    # though serialized mTargetConsumption retains original unlock wattage).
+    opened_drop_pod_ids: set[str] = set()
+    if hasattr(world, "decode_class"):
+        for dec in world.decode_class("BP_DropPod_C"):
+            if prop_bool(dec.properties, "mHasBeenOpened", False) or prop_bool(
+                dec.properties, "mHasBeenLooted", False
+            ):
+                opened_drop_pod_ids.add(dec.instance_name)
+
     # Optional factory mapping from analysis/factories.py
     machine_to_factory: dict[str, str] = {}
     factory_names: dict[str, str] = {}
     factory_is_legacy: dict[str, bool] = {}
     factory_in_plan: dict[str, bool] = {}
+    extractor_traced_info: dict[str, tuple[str | None, str]] = {}
     if factories_result is not None:
         machine_to_factory = dict(getattr(factories_result, "machine_to_factory", {}) or {})
         fac_list = (
@@ -242,6 +311,17 @@ def analyze_power(
             factory_names[f.factory_id] = f.name
             factory_is_legacy[f.factory_id] = bool(getattr(f, "is_legacy", False))
             factory_in_plan[f.factory_id] = bool(getattr(f, "in_plan", False))
+        for ext_list in (getattr(factories_result, "factory_extractors", None) or {}).values():
+            for fe in ext_list or []:
+                eaid = getattr(fe, "actor_id", None)
+                if not eaid:
+                    continue
+                rc = getattr(fe, "resource_class", None)
+                pur = str(getattr(fe, "purity", "") or "").strip().lower()
+                prev = extractor_traced_info.get(str(eaid))
+                resolved_rc = short_class_name(str(rc)) if rc else (prev[0] if prev else None)
+                resolved_pur = pur if pur in _PURITY_MULTIPLIERS else (prev[1] if prev else "")
+                extractor_traced_info[str(eaid)] = (resolved_rc, resolved_pur)
 
     # Pre-calculate per-building power draw (saved target vs formula fallback)
     machine_power_mw: dict[str, tuple[float, str]] = {}
@@ -275,18 +355,37 @@ def analyze_power(
                     item_supply_per_min[prod["item_class"]] += (
                         float(prod.get("per_min", 0.0)) * clock * boost * eff
                     )
-        elif b.category == "extractor" and b.is_producing and not b.is_production_paused:
+        elif b.category == "extractor" and not b.is_production_paused:
+            if b.last_prod_dur > 0.0:
+                eff = max(0.0, min(1.0, b.last_prod_produce_dur / b.last_prod_dur))
+            elif b.current_prod_dur > 0.0:
+                eff = max(0.0, min(1.0, b.current_prod_produce_dur / b.current_prod_dur))
+            else:
+                eff = 1.0 if b.is_producing else 0.0
+            if eff <= 0.0:
+                continue
             b_meta = catalog.buildings.get(b.short_class, {})
-            base_rate = float(b_meta.get("base_rate_per_min", 0.0))
+            base_rate = float(b_meta.get("base_rate_per_min", 0.0) or 0.0)
             clock = max(0.0, b.current_potential)
+            traced_rc, traced_purity = extractor_traced_info.get(b.actor_id, (None, ""))
+            purity_mult = _PURITY_MULTIPLIERS.get(traced_purity, 1.0)
+            res_cls: str | None = None
             if b.short_class == "Build_WaterPump_C":
-                item_supply_per_min["Desc_Water_C"] += (base_rate / 1000.0) * clock
+                res_cls = "Desc_Water_C"
             elif b.short_class == "Build_OilPump_C":
-                item_supply_per_min["Desc_LiquidOil_C"] += (base_rate / 1000.0) * clock
+                res_cls = "Desc_LiquidOil_C"
             elif b.output_inventory:
-                first_item = b.output_inventory[0].item_short_class
-                rate = (base_rate / 1000.0) if catalog.is_fluid(first_item) else base_rate
-                item_supply_per_min[first_item] += rate * clock
+                res_cls = b.output_inventory[0].item_short_class
+            elif traced_rc:
+                res_cls = traced_rc
+            if res_cls and base_rate > 0.0:
+                is_fluid_ext = catalog.is_fluid(res_cls) or b.short_class in (
+                    "Build_WaterPump_C",
+                    "Build_OilPump_C",
+                    "Build_FrackingExtractor_C",
+                )
+                rate = (base_rate / 1000.0 if base_rate > 1000.0 else base_rate) if is_fluid_ext else base_rate
+                item_supply_per_min[res_cls] += rate * purity_mult * clock * eff
 
     actor_to_circuit: dict[str, int] = {}
     circuit_details: list[PowerCircuitDetail] = []
@@ -324,6 +423,7 @@ def analyze_power(
         # Fuel demand & buffer tracking
         fuel_demand: dict[str, float] = defaultdict(float)
         fuel_buffer: dict[str, float] = defaultdict(float)
+        fuel_buffer_capacity: dict[str, float] = defaultdict(float)
         # Consumer breakdown by factory or building class
         consumer_buckets: dict[str, dict[str, Any]] = {}
 
@@ -485,19 +585,37 @@ def analyze_power(
                     fuel_demand[fuel_short] += _estimate_generator_fuel_demand_per_min(
                         b, catalog, fuel_short, eff_mw
                     )
+                    if catalog.is_fluid(fuel_short):
+                        fuel_buffer_capacity[fuel_short] += 50.0
                     for inv_item in b.input_inventory:
                         if inv_item.item_short_class == fuel_short:
                             fuel_buffer[fuel_short] += inv_item.quantity
                     if b.fluid_box_m3 is not None and catalog.is_fluid(fuel_short):
                         fuel_buffer[fuel_short] += max(0.0, b.fluid_box_m3)
-                    elif b.current_fuel_amount > 0.0 and not catalog.is_fluid(fuel_short):
-                        fuel_buffer[fuel_short] += b.current_fuel_amount
+                    if b.current_fuel_amount > 0.0:
+                        item_meta = catalog.items.get(fuel_short)
+                        energy_mj = float(item_meta.get("energy_value", 0.0)) if item_meta else 0.0
+                        if energy_mj > 0.0:
+                            if catalog.is_fluid(fuel_short):
+                                fuel_buffer[fuel_short] += b.current_fuel_amount / (
+                                    energy_mj * 1000.0
+                                )
+                            else:
+                                fuel_buffer[fuel_short] += b.current_fuel_amount / energy_mj
 
                 # Supplemental water for Coal / Nuclear generators
                 water_rate = GENERATOR_SUPPLEMENTAL_WATER_M3_MIN.get(b.short_class, 0.0)
                 if water_rate > 0.0 and not b.is_production_paused:
                     fuel_demand["Desc_Water_C"] += water_rate * max(0.0, b.current_potential)
-                    if b.fluid_box_m3 is not None:
+                    fuel_buffer_capacity["Desc_Water_C"] += 50.0
+                    inv_water_m3 = sum(
+                        inv_item.quantity
+                        for inv_item in b.input_inventory
+                        if inv_item.item_short_class == "Desc_Water_C"
+                    )
+                    if inv_water_m3 > 0.0:
+                        fuel_buffer["Desc_Water_C"] += inv_water_m3
+                    elif b.fluid_box_m3 is not None:
                         fuel_buffer["Desc_Water_C"] += max(0.0, b.fluid_box_m3)
                 continue
 
@@ -509,6 +627,8 @@ def analyze_power(
                 rated = compute_building_expected_power_mw(b, catalog)
                 actor_max_mw = max(actor_live_mw, rated)
             elif pi is not None:
+                if actor_id in opened_drop_pod_ids:
+                    continue
                 # Non-factory actors (train stations, hyper tubes, radar towers, drop pods, etc.)
                 base_prod_mw += pi.base_production
                 if pi.is_full_blast:
@@ -528,13 +648,11 @@ def analyze_power(
                     label = factory_names.get(fac_id, fac_id)
                 elif b is not None:
                     bucket_key = f"cls:{b.short_class}"
-                    label = catalog.buildings.get(b.short_class, {}).get(
-                        "display_name", b.short_class
-                    )
+                    label = _humanize_building_class(b.short_class, catalog)
                 else:
                     cls_short = span.short_class if span is not None else "Other"
                     bucket_key = f"cls:{cls_short}"
-                    label = catalog.buildings.get(cls_short, {}).get("display_name", cls_short)
+                    label = _humanize_building_class(cls_short, catalog)
 
                 bucket = consumer_buckets.get(bucket_key)
                 if bucket is None:
@@ -606,10 +724,18 @@ def analyze_power(
             f_unit = catalog.get_rate_unit(f_cls) if f_cls in catalog.items else "items/min"
             sup = item_supply_per_min.get(f_cls, 0.0)
             buf_units = fuel_buffer.get(f_cls, 0.0)
+            tank_cap = fuel_buffer_capacity.get(f_cls, 0.0)
             mins_buf = round(buf_units / dem, 2) if dem > 0.0 else None
+            # Fluid generators have a fixed 50 m3 internal tank (e.g. Coal water: max 1.11 min
+            # at 100% clock; Nuclear water: max 0.21 min), so treat >=50% internal fill as healthy.
+            tight_threshold_min = (
+                min(2.0, 0.5 * (tank_cap / dem))
+                if (tank_cap > 0.0 and dem > 0.0)
+                else 2.0
+            )
             if sup > 0.0 and sup < dem * 0.95:
                 f_status = "deficit"
-            elif mins_buf is not None and mins_buf < 2.0:
+            elif mins_buf is not None and mins_buf < tight_threshold_min:
                 f_status = "tight"
             else:
                 f_status = "healthy"
@@ -724,10 +850,22 @@ def analyze_power(
             continue
         if b.is_production_paused:
             continue
+        # Exclude passive zero-power extractors (e.g. Build_FrackingExtractor_C)
+        if b.short_class == "Build_FrackingExtractor_C":
+            continue
+        if b.category == "extractor":
+            b_meta = catalog.buildings.get(b.short_class)
+            if b_meta is not None and float(b_meta.get("power_consumption_mw", 0.0) or 0.0) <= 0.0:
+                continue
         if b.category == "production" and not b.recipe_class:
             continue
         cid = actor_to_circuit.get(b.actor_id)
-        if cid is None or cid in deficit_circuit_ids or cid not in powered_circuit_ids:
+        if cid is None:
+            # Disconnected non-producing non-paused machines are unpowered even when
+            # Satisfactory serializes 0.1 MW idle standby mTargetConsumption.
+            if not b.is_producing:
+                unpowered_actor_ids.add(b.actor_id)
+        elif cid in deficit_circuit_ids or cid not in powered_circuit_ids:
             unpowered_actor_ids.add(b.actor_id)
 
     # Also detect disconnected generators (not on any circuit)

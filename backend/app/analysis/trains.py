@@ -121,14 +121,25 @@ def _is_none_descriptor(path: str) -> bool:
     )
 
 
+def _is_wildcard_descriptor(path: str) -> bool:
+    short = short_class_name(path)
+    return (
+        path == "/Script/FactoryGame.FGWildCardDescriptor"
+        or path == "/Game/FactoryGame/Resource/FilteringRules/Desc_Wildcard.Desc_Wildcard_C"
+        or short in ("FGWildCardDescriptor", "Desc_Wildcard_C")
+    )
+
+
 def _classify_filter(descriptors: list[str]) -> tuple[Literal["all", "none", "explicit"], list[str]]:
     """Classify a Satisfactory Load/Unload filter array.
 
-    - Empty list `[]` means ALL items.
+    - Empty list `[]` or wildcard (`FGWildCardDescriptor` / `Desc_Wildcard_C`) means ALL items.
     - Contains `FGNoneDescriptor` (and no real items) means NONE.
     - Otherwise explicit list of short item class names.
     """
     if not descriptors:
+        return "all", []
+    if any(d and _is_wildcard_descriptor(d) for d in descriptors):
         return "all", []
     real_items = [short_class_name(d) for d in descriptors if d and not _is_none_descriptor(d)]
     if not real_items:
@@ -1166,33 +1177,69 @@ def detect_looping_without_docking(
     return False, None, 0.0
 
 
+def _resolve_aligned_bay(
+    slot_idx: int,
+    bay_by_idx: dict[int, PlatformBayDetail],
+    *,
+    n_veh: int,
+    is_push_pull: bool,
+) -> tuple[PlatformBayDetail | None, bool]:
+    """Return `(aligned_bay, used_reversed_docking)` for a vehicle at `slot_idx`.
+
+    For push-pull consists, when forward `slot_idx` has no active freight/fluid platform,
+    falls back to reversed docking `rev_slot = n_veh - 1 - slot_idx` if that maps to an
+    active platform bay (`>= 1`).
+    """
+    bay = bay_by_idx.get(slot_idx)
+    if bay is not None and bay.platform_kind != "empty":
+        return bay, False
+    if is_push_pull and n_veh > 0:
+        rev_slot = n_veh - 1 - slot_idx
+        if rev_slot >= 1 and rev_slot != slot_idx:
+            rev_bay = bay_by_idx.get(rev_slot)
+            if rev_bay is not None and rev_bay.platform_kind != "empty":
+                return rev_bay, True
+    return bay, False
+
+
 def _infer_wagon_planned_item(
     slot_index: int,
     vehicle: TrainVehicleData,
     stops: list[TimetableStopDetail],
     station_by_id: dict[str, StationDetail],
+    *,
+    n_vehicles: int = 0,
+    is_push_pull: bool = False,
 ) -> tuple[str | None, Literal["empty", "solid", "fluid"]]:
     """Infer a freight wagon's cargo item and solid/fluid role from cargo or planned route."""
     if vehicle.inventory:
         top = max(vehicle.inventory, key=lambda x: x.quantity)
         return top.item_short_class, ("fluid" if top.is_fluid else "solid")
 
-    # Empty wagon: inspect aligned LOAD platforms along the route
+    candidate_slots = [slot_index]
+    if is_push_pull and n_vehicles > 0:
+        rev_slot = n_vehicles - 1 - slot_index
+        if rev_slot >= 1 and rev_slot != slot_index:
+            candidate_slots.append(rev_slot)
+
+    # Empty wagon: inspect aligned LOAD platforms along the route (forward first, then reversed for push-pull)
     for st in stops:
         station = station_by_id.get(st.station_id)
         if station is None:
             continue
-        bay = next((p for p in station.platforms if p.bay_index == slot_index), None)
-        if bay is None or bay.platform_kind == "empty":
-            continue
-        if bay.is_load_mode is True:
-            if bay.inventory:
-                cand = bay.inventory[0].item_class
-                if _filter_allows_item(st.docking_rule_set.load_filter_descriptors, cand):
-                    return cand, ("fluid" if bay.platform_kind == "fluid" else "solid")
-            l_kind, l_items = _classify_filter(st.docking_rule_set.load_filter_descriptors)
-            if l_kind == "explicit" and len(l_items) == 1:
-                return l_items[0], ("fluid" if bay.platform_kind == "fluid" else "solid")
+        bay_by_idx = {p.bay_index: p for p in station.platforms}
+        for cand_slot in candidate_slots:
+            bay = bay_by_idx.get(cand_slot)
+            if bay is None or bay.platform_kind == "empty":
+                continue
+            if bay.is_load_mode is True:
+                if bay.inventory:
+                    cand = bay.inventory[0].item_class
+                    if _filter_allows_item(st.docking_rule_set.load_filter_descriptors, cand):
+                        return cand, ("fluid" if bay.platform_kind == "fluid" else "solid")
+                l_kind, l_items = _classify_filter(st.docking_rule_set.load_filter_descriptors)
+                if l_kind == "explicit" and len(l_items) == 1:
+                    return l_items[0], ("fluid" if bay.platform_kind == "fluid" else "solid")
 
     return None, "empty"
 
@@ -1234,7 +1281,7 @@ def _estimate_train_item_station_demands(
     expected_plat_kind = "fluid" if cargo_role == "fluid" else "freight"
     aligned_slots = set(item_slots)
     if is_push_pull and n_vehicles > 0:
-        aligned_slots |= {n_vehicles - 1 - s for s in item_slots}
+        aligned_slots |= {n_vehicles - 1 - s for s in item_slots if (n_vehicles - 1 - s) >= 1}
 
     station_demands: dict[str, float] = {}
 
@@ -1341,11 +1388,17 @@ def _extract_train_car_plan_context(
     slots_per_item: dict[str, list[int]] = {}
     item_meta: dict[str, tuple[str | None, Literal["empty", "solid", "fluid"]]] = {}
 
+    n_vehicles = len(vehicles)
     for slot_idx, raw_veh in enumerate(vehicles):
         if raw_veh.vehicle_kind != "freight_wagon":
             continue
         item_cls, cargo_role = _infer_wagon_planned_item(
-            slot_idx, raw_veh, stop_details, station_detail_by_id
+            slot_idx,
+            raw_veh,
+            stop_details,
+            station_detail_by_id,
+            n_vehicles=n_vehicles,
+            is_push_pull=is_push_pull,
         )
         if item_cls is not None:
             is_fl = _safe_is_fluid(catalog, item_cls, fallback=(cargo_role == "fluid"))
@@ -1582,9 +1635,17 @@ def _build_stop_sim_profiles(
     stops: list[TimetableStopDetail],
     vehicles: list[TrainVehicleSlot],
     station_by_id: dict[str, StationDetail],
+    *,
+    is_push_pull: bool = False,
 ) -> list[_StopSimProfile]:
     """Build per-stop car-simulation profiles from vehicle-slot alignments and filters."""
     wagon_slots = [v.slot_index for v in vehicles if v.vehicle_kind == "freight_wagon"]
+    wagon_items: dict[int, set[str]] = {
+        v.slot_index: {inv.item_class for inv in v.inventory if inv.item_class}
+        for v in vehicles
+        if v.vehicle_kind == "freight_wagon"
+    }
+    n_veh = len(vehicles)
     profiles: list[_StopSimProfile] = []
 
     for st in stops:
@@ -1595,8 +1656,41 @@ def _build_stop_sim_profiles(
         l_kind, l_items = _classify_filter(st.docking_rule_set.load_filter_descriptors)
         u_kind, u_items = _classify_filter(st.docking_rule_set.unload_filter_descriptors)
 
+        # For push-pull trains, pick a single physical docking orientation (forward vs reversed)
+        # for this stop rather than double-mapping two wagons onto the same bay simultaneously.
+        use_reversed_docking = False
+        if is_push_pull and n_veh > 0 and bay_by_idx:
+            def _orientation_score(reversed_mode: bool) -> tuple[int, int]:
+                item_matches = 0
+                active_bays = 0
+                for s_idx in wagon_slots:
+                    b_idx = (n_veh - 1 - s_idx) if reversed_mode else s_idx
+                    if b_idx < 1:
+                        continue
+                    b = bay_by_idx.get(b_idx)
+                    if b is None or b.platform_kind == "empty" or b.is_load_mode is None:
+                        continue
+                    active_bays += 1
+                    w_items = wagon_items.get(s_idx, set())
+                    if not w_items:
+                        continue
+                    bay_it = b.inventory[0].item_class if b.inventory else None
+                    if bay_it and bay_it in w_items:
+                        item_matches += 2
+                    elif b.is_load_mode and l_kind == "explicit" and (set(l_items) & w_items):
+                        item_matches += 1
+                    elif (not b.is_load_mode) and u_kind == "explicit" and (set(u_items) & w_items):
+                        item_matches += 1
+                return (item_matches, active_bays)
+
+            fwd_score = _orientation_score(False)
+            rev_score = _orientation_score(True)
+            if rev_score > fwd_score:
+                use_reversed_docking = True
+
         for slot_idx in wagon_slots:
-            bay = bay_by_idx.get(slot_idx)
+            target_bay_idx = (n_veh - 1 - slot_idx) if use_reversed_docking else slot_idx
+            bay = bay_by_idx.get(target_bay_idx) if target_bay_idx >= 1 else None
             if bay is None or bay.platform_kind == "empty" or bay.is_load_mode is None:
                 continue
 
@@ -2222,27 +2316,40 @@ def analyze_trains(
                 )
 
             # Diagnostic: MISSING_NONE_FILTER
+            # Only emit when the station actually has at least one cargo platform in the
+            # opposite mode (a 100% LOAD station cannot unload and vice versa).
             if (l_kind == "explicit" and u_kind == "all") or (
                 u_kind == "explicit" and l_kind == "all"
             ):
                 missing_side = "Unload" if u_kind == "all" else "Load"
-                tr_diags.append(
-                    TrainDiagnostic(
-                        code="MISSING_NONE_FILTER",
-                        severity="warning",
-                        message=(
-                            f"Stop {st_detail_stop.stop_index} ({st_detail_stop.station_name}) "
-                            f"leaves {missing_side} filter empty (ALL) instead of FGNoneDescriptor."
-                        ),
-                        inferred=False,
-                        stop_index=st_detail_stop.stop_index,
-                        station_id=sid,
+                want_load_mode = missing_side == "Load"
+                has_opposite_platform = bool(
+                    station is not None
+                    and any(
+                        p.platform_kind in ("freight", "fluid")
+                        and p.is_load_mode is want_load_mode
+                        for p in station.platforms
                     )
                 )
+                if has_opposite_platform:
+                    tr_diags.append(
+                        TrainDiagnostic(
+                            code="MISSING_NONE_FILTER",
+                            severity="warning",
+                            message=(
+                                f"Stop {st_detail_stop.stop_index} ({st_detail_stop.station_name}) "
+                                f"leaves {missing_side} filter empty (ALL) instead of FGNoneDescriptor."
+                            ),
+                            inferred=False,
+                            stop_index=st_detail_stop.stop_index,
+                            station_id=sid,
+                        )
+                    )
 
             # Build vehicle-slot alignment matrix
             bay_by_idx = {p.bay_index: p for p in station.platforms} if station else {}
             slot_matches: list[SlotBayMatch] = []
+            counted_delta_bays: set[str] = set()
             n_veh = len(veh_slots)
 
             for v_slot in veh_slots:
@@ -2270,7 +2377,12 @@ def analyze_trains(
                     )
                     continue
 
-                bay = bay_by_idx.get(si)
+                bay, used_reversed = _resolve_aligned_bay(
+                    si,
+                    bay_by_idx,
+                    n_veh=n_veh,
+                    is_push_pull=tr.is_push_pull,
+                )
                 notes_parts: list[str] = []
                 if tr.is_push_pull:
                     rev_slot = n_veh - 1 - si
@@ -2304,8 +2416,13 @@ def analyze_trains(
                     else ("load" if bay.is_load_mode else "unload")
                 )
 
-                # Accumulate cross-save delta rates for aligned active cargo bays
-                if v_slot.vehicle_kind == "freight_wagon" and bay.delta_rate_per_min is not None:
+                # Accumulate cross-save delta rates for aligned active cargo bays (deduplicated per bay)
+                if (
+                    v_slot.vehicle_kind == "freight_wagon"
+                    and bay.delta_rate_per_min is not None
+                    and bay.actor_id not in counted_delta_bays
+                ):
+                    counted_delta_bays.add(bay.actor_id)
                     if p_mode == "load":
                         load_delta_sum += bay.delta_rate_per_min
                         has_load_delta = True
@@ -2766,7 +2883,9 @@ def optimize_train_loop(
     dist_matrix = _build_stop_distance_matrix(
         stops, rail_graph, allow_reverse_departure=target.is_push_pull
     )
-    profiles = _build_stop_sim_profiles(stops, target.vehicles, station_by_id)
+    profiles = _build_stop_sim_profiles(
+        stops, target.vehicles, station_by_id, is_push_pull=target.is_push_pull
+    )
     wagon_slots = [v.slot_index for v in target.vehicles if v.vehicle_kind == "freight_wagon"]
 
     current_leg_dists = [

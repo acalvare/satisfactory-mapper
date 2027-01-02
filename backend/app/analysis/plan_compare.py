@@ -205,10 +205,42 @@ def _compare_factories(
     *,
     catalog: GameCatalog | None = None,
     balance_result: Any | None = None,
+    trains_result: Any | None = None,
 ) -> tuple[list[PlanFactoryComparison], dict[str, int]]:
     live_factories: list[Any] = []
     detail_by_id: dict[str, Any] = {}
     net_item_flows: dict[str, dict[str, dict[str, float]]] = {}
+    station_names_by_key: dict[str, list[str]] = {}
+
+    def _register_station_name(key: str | None, name: str | None) -> None:
+        if not key or not name:
+            return
+        norm_name = _norm(str(name))
+        if not norm_name:
+            return
+        for k in (str(key), short_class_name(str(key))):
+            if not k:
+                continue
+            bucket = station_names_by_key.setdefault(k, [])
+            if norm_name not in bucket:
+                bucket.append(norm_name)
+
+    if trains_result is not None:
+        for st in getattr(trains_result, "stations", None) or []:
+            st_names = [
+                getattr(st, "raw_name", None),
+                getattr(st, "name", None),
+                getattr(st, "concise_label", None),
+            ]
+            st_keys = [
+                getattr(st, "station_id", None),
+                getattr(st, "actor_id", None),
+                getattr(st, "identifier_path", None),
+            ]
+            for sk in st_keys:
+                for sn in st_names:
+                    _register_station_name(sk, sn)
+
     if factories_result is not None:
         live_factories = list(
             getattr(factories_result, "summaries", None)
@@ -216,6 +248,11 @@ def _compare_factories(
             or []
         )
         net_item_flows = dict(getattr(factories_result, "net_item_flows", None) or {})
+        station_terminals = getattr(factories_result, "station_terminals", None) or {}
+        if isinstance(station_terminals, dict):
+            for st_key, term in station_terminals.items():
+                _register_station_name(st_key, getattr(term, "raw_name", None))
+                _register_station_name(st_key, getattr(term, "concise_label", None))
         for attr in ("all_factories", "factories"):
             det_list = getattr(factories_result, attr, None)
             if det_list:
@@ -226,6 +263,15 @@ def _compare_factories(
     for lf in live_factories:
         if lf.factory_id not in detail_by_id:
             detail_by_id[lf.factory_id] = lf
+        det = detail_by_id.get(lf.factory_id)
+        for src in (lf, det):
+            if src is None:
+                continue
+            for ast in getattr(src, "attached_stations", None) or []:
+                ast_id = getattr(ast, "station_id", None)
+                _register_station_name(ast_id, getattr(ast, "raw_name", None))
+                _register_station_name(ast_id, getattr(ast, "concise_label", None))
+                _register_station_name(ast_id, getattr(ast, "name", None))
 
     ov_map = overrides or {}
     # Index manual SQLite linked_plan_id -> factory_key
@@ -296,25 +342,56 @@ def _compare_factories(
             matched = live_by_id[manual_fid]
             confidence = "manual"
 
-        # Priority 2: match_hints.station_names substring match
+        # Priority 2: match_hints.station_names substring match (skip legacy factories)
         if matched is None and hints.get("station_names"):
             hint_tokens = [_norm(s) for s in hints["station_names"] if s]
             best_score = 0
             for lf in live_factories:
-                if lf.factory_id in used_live_ids:
+                if lf.factory_id in used_live_ids or getattr(lf, "is_legacy", False):
                     continue
-                serving = [_norm(st) for st in (getattr(lf, "serving_stations", []) or [])]
+                serving_names: list[str] = []
+                det = detail_by_id.get(lf.factory_id)
+                for src in (lf, det):
+                    if src is None:
+                        continue
+                    for ast in getattr(src, "attached_stations", None) or []:
+                        for attr_name in ("raw_name", "name", "concise_label"):
+                            val = getattr(ast, attr_name, None)
+                            if val:
+                                nval = _norm(str(val))
+                                if nval and nval not in serving_names:
+                                    serving_names.append(nval)
+                    for st_ref in (
+                        list(getattr(src, "serving_stations", None) or [])
+                        + list(getattr(src, "attached_station_ids", None) or [])
+                    ):
+                        if not st_ref:
+                            continue
+                        st_s = str(st_ref)
+                        resolved = (
+                            station_names_by_key.get(st_s)
+                            or station_names_by_key.get(short_class_name(st_s))
+                            or []
+                        )
+                        for rn in resolved:
+                            if rn not in serving_names:
+                                serving_names.append(rn)
+                        if not resolved:
+                            # Keep direct human names passed in unit tests
+                            nref = _norm(st_s)
+                            if nref and nref not in serving_names:
+                                serving_names.append(nref)
                 lname = _norm(lf.name)
                 score = 0
                 for tok in hint_tokens:
-                    if any(tok in st_n for st_n in serving) or tok in lname:
+                    if any(tok in st_n for st_n in serving_names) or tok in lname:
                         score += 1
                 if score > best_score:
                     best_score = score
                     matched = lf
                     confidence = "station"
 
-        # Priority 3: primary output item + closest coords within radius_m
+        # Priority 3: primary output item + closest coords within radius_m (skip legacy)
         if matched is None and match_cls:
             approx = hints.get("approx_coords_m")
             radius_m = float(hints.get("radius_m", 250.0))
@@ -323,7 +400,7 @@ def _compare_factories(
                 ay = float(approx["y"])
                 best_dist = radius_m
                 for lf in live_factories:
-                    if lf.factory_id in used_live_ids:
+                    if lf.factory_id in used_live_ids or getattr(lf, "is_legacy", False):
                         continue
                     rate = _factory_live_output_rate(
                         lf,
@@ -341,11 +418,11 @@ def _compare_factories(
                         matched = lf
                         confidence = "coords"
 
-        # Priority 4: primary output item alone (closest rate)
+        # Priority 4: primary output item alone (closest rate; skip legacy)
         if matched is None and match_cls:
             best_diff = float("inf")
             for lf in live_factories:
-                if lf.factory_id in used_live_ids:
+                if lf.factory_id in used_live_ids or getattr(lf, "is_legacy", False):
                     continue
                 rate = _factory_live_output_rate(
                     lf,
@@ -754,6 +831,7 @@ def compare_plan(
         overrides,
         catalog=catalog,
         balance_result=balance_result,
+        trains_result=trains_result,
     )
     stations = _compare_stations(plan, trains_result)
     trains = _compare_trains(plan, trains_result)

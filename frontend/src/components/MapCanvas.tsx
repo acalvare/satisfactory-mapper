@@ -771,11 +771,11 @@ export function MapCanvas() {
     return () => ctrl.abort();
   }, [fetchWorldMap, dataVersion]);
 
-  // Fetch macro-graph edges once per dataVersion for clickable factory supply-chain arcs
+  // Fetch macro-graph edges for clickable factory supply-chain arcs scoped to active filters
   useEffect(() => {
     const ctrl = new AbortController();
     api
-      .getMacroGraph({ hide_legacy: false, plan_only: false }, ctrl.signal)
+      .getMacroGraph({ hide_legacy: hideLegacy, plan_only: planOnly }, ctrl.signal)
       .then((res) => {
         if (!ctrl.signal.aborted) {
           setMacroGraph(res);
@@ -787,7 +787,7 @@ export function MapCanvas() {
         }
       });
     return () => ctrl.abort();
-  }, [dataVersion]);
+  }, [dataVersion, hideLegacy, planOnly]);
 
   // Clear efficiency band spotlight on Escape
   useEffect(() => {
@@ -2009,7 +2009,10 @@ export function MapCanvas() {
             : factoryLabelMode === 'icons_names' || cam.zoom >= 0.36 || isSelected || isHovered;
 
           if (showLabelPill) {
-            const firstOut = fac.primary_outputs?.[0];
+            const firstOut =
+              (primaryClass
+                ? fac.primary_outputs?.find((o) => o.item_class === primaryClass)
+                : undefined) ?? fac.primary_outputs?.[0];
             const metricText =
               firstOut && firstOut.rate_per_min > 0
                 ? formatCompactRate(firstOut.rate_per_min, firstOut.unit)
@@ -4453,19 +4456,30 @@ export function MapCanvas() {
             </div>
           )}
 
-          {hovered.entity.kind === 'resource' && (
-            <div className="space-y-1">
-              <div className="font-semibold text-slate-100">
-                {hovered.entity.data.resource_name}
+          {hovered.entity.kind === 'resource' && (() => {
+            const res = hovered.entity.data;
+            const resLower = (res.resource_name ?? '').toLowerCase();
+            const isFluidRes =
+              res.resource_class === 'Desc_LiquidOil_C' ||
+              res.resource_class === 'Desc_Water_C' ||
+              res.resource_class === 'Desc_NitrogenGas_C' ||
+              resLower.includes('crude oil') ||
+              resLower.includes('nitrogen gas') ||
+              resLower === 'water';
+            return (
+              <div className="space-y-1">
+                <div className="font-semibold text-slate-100">
+                  {res.resource_name}
+                </div>
+                <div className="font-mono text-[11px] text-slate-300">
+                  Purity: {res.purity} |{' '}
+                  {res.is_tapped
+                    ? `${formatNumber(res.extraction_rate_per_min, 1)}${isFluidRes ? ' m3/min' : '/min'}`
+                    : 'Untapped'}
+                </div>
               </div>
-              <div className="font-mono text-[11px] text-slate-300">
-                Purity: {hovered.entity.data.purity} |{' '}
-                {hovered.entity.data.is_tapped
-                  ? `${formatNumber(hovered.entity.data.extraction_rate_per_min, 1)}/min`
-                  : 'Untapped'}
-              </div>
-            </div>
-          )}
+            );
+          })()}
           </div>
         );
       })()}

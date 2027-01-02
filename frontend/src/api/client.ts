@@ -66,6 +66,61 @@ export interface StationOverrideResponse {
 // Re-export commonly used OpenAPI schema types for all frontend views
 export type Schemas = components['schemas'];
 export type HealthResponse = Schemas['HealthResponse'];
+export interface ActivateSnapshotResponse {
+  snapshot_id?: number;
+  active_snapshot_id?: number;
+  save_hash?: string;
+  filename?: string;
+  status?: string;
+}
+
+export interface FixProofMetric {
+  label: string;
+  before_value: string;
+  after_value: string;
+  delta_text: string;
+  unit?: string;
+  improved: boolean;
+}
+
+export interface ResolvedFixProof {
+  fingerprint: string;
+  code: string;
+  category: string;
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  related_factory_id?: string | null;
+  factory_name?: string | null;
+  last_seen_snapshot_id: number;
+  resolved_at_snapshot_id: number;
+  last_seen_timestamp: string;
+  resolved_at_timestamp: string;
+  play_duration_delta_sec: number;
+  metrics: FixProofMetric[];
+}
+
+export interface TopologyEditEvent {
+  factory_id: string;
+  factory_name: string;
+  before_snapshot_id: number;
+  after_snapshot_id: number;
+  detected_at_timestamp: string;
+  play_duration_delta_sec: number;
+  change_summary: string;
+  machine_delta: number;
+  pipe_delta: number;
+  generator_delta: number;
+  circuits_changed: boolean;
+  impact_metrics: FixProofMetric[];
+}
+
+export interface RecentFixesResponse {
+  current_snapshot_id: number | null;
+  compared_snapshots: number;
+  resolved_fixes: ResolvedFixProof[];
+  recent_edits: TopologyEditEvent[];
+}
+
 export type SnapshotSummary = Schemas['SnapshotSummary'];
 export type SnapshotListResponse = Schemas['SnapshotListResponse'];
 export type RescanResponse = Schemas['RescanResponse'];
@@ -383,6 +438,12 @@ export const api = {
   rescanSnapshots: (signal?: AbortSignal) =>
     requestJson<RescanResponse>('/api/snapshots/rescan', { method: 'POST', signal }),
 
+  activateSnapshot: (snapshotId: number, signal?: AbortSignal) =>
+    requestJson<ActivateSnapshotResponse>(
+      `/api/snapshots/${encodeURIComponent(String(snapshotId))}/activate`,
+      { method: 'POST', signal },
+    ),
+
   getWorldMap: (params?: { hide_legacy?: boolean; plan_only?: boolean }, signal?: AbortSignal) =>
     requestJson<WorldMapResponse>(`/api/world/map${buildQuery(params)}`, { signal }),
 
@@ -477,14 +538,14 @@ export const api = {
 
   // Trains, Stations & Surgical Patcher
   listTrains: (
-    paramsOrSignal?: { plan_only?: boolean } | AbortSignal,
+    paramsOrSignal?: { hide_legacy?: boolean; plan_only?: boolean } | AbortSignal,
     signal?: AbortSignal,
   ) => {
     const isSignal =
       typeof AbortSignal !== 'undefined' && paramsOrSignal instanceof AbortSignal;
     const params = isSignal
       ? undefined
-      : (paramsOrSignal as { plan_only?: boolean } | undefined);
+      : (paramsOrSignal as { hide_legacy?: boolean; plan_only?: boolean } | undefined);
     const effectiveSignal = isSignal ? paramsOrSignal : signal;
     return requestJson<TrainListResponse>(`/api/trains${buildQuery(params)}`, {
       signal: effectiveSignal,
@@ -494,8 +555,20 @@ export const api = {
   getTrainDetail: (trainId: string, signal?: AbortSignal) =>
     requestJson<TrainDetail>(`/api/trains/${encodeURIComponent(trainId)}`, { signal }),
 
-  listStations: (signal?: AbortSignal) =>
-    requestJson<StationListResponse>('/api/stations', { signal }),
+  listStations: (
+    paramsOrSignal?: { hide_legacy?: boolean; plan_only?: boolean } | AbortSignal,
+    signal?: AbortSignal,
+  ) => {
+    const isSignal =
+      typeof AbortSignal !== 'undefined' && paramsOrSignal instanceof AbortSignal;
+    const params = isSignal
+      ? undefined
+      : (paramsOrSignal as { hide_legacy?: boolean; plan_only?: boolean } | undefined);
+    const effectiveSignal = isSignal ? paramsOrSignal : signal;
+    return requestJson<StationListResponse>(`/api/stations${buildQuery(params)}`, {
+      signal: effectiveSignal,
+    });
+  },
 
   overrideStation: (
     stationId: string,
@@ -566,11 +639,29 @@ export const api = {
     signal?: AbortSignal,
   ) => requestJson<BalanceSheetResponse>(`/api/balance${buildQuery(params)}`, { signal }),
 
-  getItemLocations: (itemClass: string, signal?: AbortSignal) =>
-    requestJson<ItemLocationsResponse>(
-      `/api/balance/${encodeURIComponent(itemClass)}/locations`,
-      { signal },
-    ),
+  getItemLocations: (
+    itemClass: string,
+    optsOrSignal?:
+      | { hide_legacy?: boolean; plan_only?: boolean; signal?: AbortSignal }
+      | AbortSignal,
+    signal?: AbortSignal,
+  ) => {
+    const isSignal =
+      typeof AbortSignal !== 'undefined' && optsOrSignal instanceof AbortSignal;
+    const opts = isSignal
+      ? undefined
+      : (optsOrSignal as
+          | { hide_legacy?: boolean; plan_only?: boolean; signal?: AbortSignal }
+          | undefined);
+    const params = opts
+      ? { hide_legacy: opts.hide_legacy, plan_only: opts.plan_only }
+      : undefined;
+    const effectiveSignal = isSignal ? optsOrSignal : (opts?.signal ?? signal);
+    return requestJson<ItemLocationsResponse>(
+      `/api/balance/${encodeURIComponent(itemClass)}/locations${buildQuery(params)}`,
+      { signal: effectiveSignal },
+    );
+  },
 
   getPowerGrid: (signal?: AbortSignal) =>
     requestJson<PowerGridResponse>('/api/power', { signal }),
@@ -588,6 +679,41 @@ export const api = {
 
   getHistoryDiff: (params?: { from_id?: number; to_id?: number }, signal?: AbortSignal) =>
     requestJson<HistoryDiffResponse>(`/api/history/diff${buildQuery(params)}`, { signal }),
+
+  getRecentFixes: (
+    paramsOrSignal?:
+      | {
+          window_snapshots?: number;
+          limit?: number;
+          hide_legacy?: boolean;
+          plan_only?: boolean;
+        }
+      | AbortSignal,
+    signal?: AbortSignal,
+  ) => {
+    const isSignal =
+      typeof AbortSignal !== 'undefined' && paramsOrSignal instanceof AbortSignal;
+    const params = isSignal
+      ? undefined
+      : (paramsOrSignal as
+          | {
+              window_snapshots?: number;
+              limit?: number;
+              hide_legacy?: boolean;
+              plan_only?: boolean;
+            }
+          | undefined);
+    const effectiveSignal = isSignal ? paramsOrSignal : signal;
+    return requestJson<RecentFixesResponse>(
+      `/api/history/recent-fixes${buildQuery({
+        window_snapshots: params?.window_snapshots ?? 12,
+        limit: params?.limit ?? 25,
+        hide_legacy: params?.hide_legacy,
+        plan_only: params?.plan_only,
+      })}`,
+      { signal: effectiveSignal },
+    );
+  },
 
   getResourcesAudit: (signal?: AbortSignal) =>
     requestJson<ResourcesAuditResponse>('/api/resources', { signal }),

@@ -86,6 +86,12 @@ export function computeThroughputMargin(capacities: CarCapacityDetail[] | undefi
   worstMarginPct: number | null;
   totalMaxThroughput: number;
   totalDemand: number;
+  solidMaxThroughput: number;
+  solidDemand: number;
+  fluidMaxThroughput: number;
+  fluidDemand: number;
+  unitSuffix: '/m' | ' m3/m';
+  isMixedUnits: boolean;
   hasShortfall: boolean;
   maxFleetTrains: number;
   fleetSummaryText: string | null;
@@ -95,6 +101,12 @@ export function computeThroughputMargin(capacities: CarCapacityDetail[] | undefi
       worstMarginPct: null,
       totalMaxThroughput: 0,
       totalDemand: 0,
+      solidMaxThroughput: 0,
+      solidDemand: 0,
+      fluidMaxThroughput: 0,
+      fluidDemand: 0,
+      unitSuffix: '/m',
+      isMixedUnits: false,
       hasShortfall: false,
       maxFleetTrains: 1,
       fleetSummaryText: null,
@@ -102,20 +114,44 @@ export function computeThroughputMargin(capacities: CarCapacityDetail[] | undefi
   }
   let totalMax = 0;
   let totalDemand = 0;
+  let solidMax = 0;
+  let solidDemand = 0;
+  let fluidMax = 0;
+  let fluidDemand = 0;
+  let hasSolidDemanded = false;
+  let hasFluidDemanded = false;
   let worstMargin: number | null = null;
   let hasShortfall = false;
   let maxFleetTrains = 1;
   let worstFleetSummary: string | null = null;
 
   for (const cap of capacities) {
-    totalMax += cap.max_throughput_per_min;
     const fCount = cap.fleet_train_count ?? 1;
     if (fCount > maxFleetTrains) {
       maxFleetTrains = fCount;
     }
-    if (cap.estimated_demand_per_min !== null && cap.estimated_demand_per_min !== undefined && cap.estimated_demand_per_min > 0) {
+    if (
+      cap.estimated_demand_per_min !== null &&
+      cap.estimated_demand_per_min !== undefined &&
+      cap.estimated_demand_per_min > 0
+    ) {
+      const isFluid = cap.unit === 'm3' || cap.cargo_type === 'fluid';
+      const capUnitSuffix = isFluid ? ' m3/m' : '/m';
+      totalMax += cap.max_throughput_per_min;
       totalDemand += cap.estimated_demand_per_min;
-      const marginPct = ((cap.max_throughput_per_min - cap.estimated_demand_per_min) / cap.estimated_demand_per_min) * 100;
+      if (isFluid) {
+        hasFluidDemanded = true;
+        fluidMax += cap.max_throughput_per_min;
+        fluidDemand += cap.estimated_demand_per_min;
+      } else {
+        hasSolidDemanded = true;
+        solidMax += cap.max_throughput_per_min;
+        solidDemand += cap.estimated_demand_per_min;
+      }
+      const marginPct =
+        ((cap.max_throughput_per_min - cap.estimated_demand_per_min) /
+          cap.estimated_demand_per_min) *
+        100;
       if (worstMargin === null || marginPct < worstMargin) {
         worstMargin = marginPct;
         if (
@@ -125,21 +161,31 @@ export function computeThroughputMargin(capacities: CarCapacityDetail[] | undefi
           cap.fleet_demand_per_min !== null &&
           cap.fleet_demand_per_min !== undefined
         ) {
-          worstFleetSummary = `${fCount} trains: ${Math.round(cap.fleet_max_throughput_per_min).toLocaleString()}/m vs ${Math.round(cap.fleet_demand_per_min).toLocaleString()}/m`;
+          worstFleetSummary = `${fCount} trains: ${Math.round(cap.fleet_max_throughput_per_min).toLocaleString()}${capUnitSuffix} vs ${Math.round(cap.fleet_demand_per_min).toLocaleString()}${capUnitSuffix}`;
         } else {
           worstFleetSummary = null;
         }
       }
-      if (cap.max_throughput_per_min < cap.estimated_demand_per_min) {
+      if (cap.max_throughput_per_min * 1.02 < cap.estimated_demand_per_min) {
         hasShortfall = true;
       }
     }
   }
 
+  const isMixedUnits = hasSolidDemanded && hasFluidDemanded;
+  const unitSuffix: '/m' | ' m3/m' =
+    hasFluidDemanded && !hasSolidDemanded ? ' m3/m' : '/m';
+
   return {
     worstMarginPct: worstMargin,
     totalMaxThroughput: totalMax,
     totalDemand,
+    solidMaxThroughput: solidMax,
+    solidDemand,
+    fluidMaxThroughput: fluidMax,
+    fluidDemand,
+    unitSuffix,
+    isMixedUnits,
     hasShortfall,
     maxFleetTrains,
     fleetSummaryText: worstFleetSummary,

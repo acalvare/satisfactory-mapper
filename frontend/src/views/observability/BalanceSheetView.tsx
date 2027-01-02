@@ -539,7 +539,11 @@ export function BalanceSheetView() {
     setLocationsLoading(true);
     setLocationsError(null);
     api
-      .getItemLocations(selectedItemClass, ctrl.signal)
+      .getItemLocations(selectedItemClass, {
+        hide_legacy: hideLegacy,
+        plan_only: planOnly,
+        signal: ctrl.signal,
+      })
       .then((res) => setLocations(res))
       .catch((err) => {
         if ((err as Error).name !== 'AbortError') {
@@ -550,7 +554,7 @@ export function BalanceSheetView() {
         if (!ctrl.signal.aborted) setLocationsLoading(false);
       });
     return () => ctrl.abort();
-  }, [selectedItemClass, dataVersion]);
+  }, [selectedItemClass, dataVersion, hideLegacy, planOnly]);
 
   const items = data?.items ?? [];
 

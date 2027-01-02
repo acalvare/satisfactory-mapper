@@ -136,6 +136,78 @@ FORBIDDEN_WRITE_PREFIXES: tuple[Path, ...] = (
 
 _UE_ASSET_PATH_RE = re.compile(rb"/Game/FactoryGame/[A-Za-z0-9_/]+\.[A-Za-z0-9_]+_C")
 
+_NONE_FILTER_SHORTS: frozenset[str] = frozenset({"FGNoneDescriptor", "Desc_None_C"})
+
+_VALID_UE_ITEM_ROOTS: tuple[str, ...] = (
+    "/Game/FactoryGame/Resource/",
+    "/Game/FactoryGame/Equipment/",
+    "/Game/FactoryGame/Events/",
+    "/Game/FactoryGame/Prototype/",
+)
+
+
+def _extract_catalog_ue_item_paths(world: SaveWorld, catalog: GameCatalog) -> dict[str, str]:
+    """Extract canonical UE asset paths from `world.body` strictly for known catalog items."""
+    mapping: dict[str, str] = {}
+    for m in _UE_ASSET_PATH_RE.findall(world.body):
+        full_path = m.decode("ascii")
+        short = short_class_name(full_path)
+        if short in catalog.items and short not in mapping:
+            mapping[short] = full_path
+    return mapping
+
+
+def _has_mixed_none_filter(descriptors: list[str]) -> bool:
+    """Return True if a filter list mixes FGNoneDescriptor/Desc_None_C with any other descriptor."""
+    has_none = any(short_class_name(d) in _NONE_FILTER_SHORTS for d in descriptors if d)
+    has_other = any(short_class_name(d) not in _NONE_FILTER_SHORTS for d in descriptors if d)
+    return has_none and has_other
+
+
+def _validate_ue_item_filter_path(
+    token: str,
+    catalog: GameCatalog,
+    known_ue_paths: dict[str, str],
+) -> str:
+    """Validate a full `/Game/...` UE item descriptor path against catalog and known paths."""
+    short = short_class_name(token)
+    try:
+        canonical_cls = catalog.resolve_item(short)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unknown filter descriptor {token!r}: {short!r} not in 1.2.6 catalog."
+        ) from exc
+
+    known_path = known_ue_paths.get(canonical_cls)
+    if known_path is not None:
+        if token != known_path:
+            raise ValueError(
+                f"Invalid UE asset path for {canonical_cls!r}: got {token!r}, "
+                f"expected {known_path!r}."
+            )
+        return known_path
+
+    # Catalog item not referenced in the current save body: verify strict UE asset path syntax
+    if not token.startswith(_VALID_UE_ITEM_ROOTS):
+        raise ValueError(
+            f"Invalid or forged UE item filter path {token!r} for catalog item {canonical_cls!r}."
+        )
+    try:
+        encoded = token.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Non-ASCII UE item filter path {token!r}.") from exc
+    if _UE_ASSET_PATH_RE.fullmatch(encoded) is None:
+        raise ValueError(
+            f"Invalid UE asset path syntax {token!r} for catalog item {canonical_cls!r}."
+        )
+    stem = token.rsplit("/", 1)[-1]
+    expected_base = canonical_cls[:-2] if canonical_cls.endswith("_C") else canonical_cls
+    if stem != f"{expected_base}.{canonical_cls}":
+        raise ValueError(
+            f"Invalid UE asset stem in {token!r}: expected '{expected_base}.{canonical_cls}'."
+        )
+    return token
+
 
 class PatchError(ValueError):
     """Base error raised by the surgical `.sav` patcher."""
@@ -313,21 +385,15 @@ class _WorldPatchContext:
     def _get_ue_item_paths(self) -> dict[str, str]:
         if self._ue_item_paths is not None:
             return self._ue_item_paths
-        mapping: dict[str, str] = {}
-        for m in _UE_ASSET_PATH_RE.findall(self.world.body):
-            full_path = m.decode("ascii")
-            short = short_class_name(full_path)
-            if short not in mapping:
-                mapping[short] = full_path
-        self._ue_item_paths = mapping
-        return mapping
+        self._ue_item_paths = _extract_catalog_ue_item_paths(self.world, self.catalog)
+        return self._ue_item_paths
 
     def resolve_filter_descriptor(self, raw_descriptor: str) -> str:
         """Resolve and validate a filter descriptor path or item name.
 
         Accepts:
         - Special filter descriptors (FGNoneDescriptor, Desc_None_C, Wildcard, etc.)
-        - Full UE paths (`/Game/...` or `/Script/...`) validated against catalog/specials
+        - Full UE item paths (`/Game/FactoryGame/...`) validated against catalog & known item paths
         - Catalog ClassName, short name, or exact display name (resolved to UE path)
         """
         token = raw_descriptor.strip()
@@ -341,17 +407,8 @@ class _WorldPatchContext:
         if token.startswith("/Game/") or token.startswith("/Script/"):
             short = short_class_name(token)
             if short in SPECIAL_FILTER_DESCRIPTORS:
-                return token
-            # Validate against catalog items (or known save item paths)
-            try:
-                self.catalog.resolve_item(short)
-                return token
-            except ValueError:
-                if short in self._get_ue_item_paths():
-                    return token
-                raise ValueError(
-                    f"Unknown filter descriptor {raw_descriptor!r}: {short!r} not in 1.2.6 catalog."
-                )
+                return SPECIAL_FILTER_DESCRIPTORS[short]
+            return _validate_ue_item_filter_path(token, self.catalog, self._get_ue_item_paths())
 
         # Short class name or display name: resolve through catalog then map to UE asset path
         canonical_cls = self.catalog.resolve_item(token)
@@ -571,19 +628,42 @@ def _build_station_bays_for_guardrails(
     return bays_by_key, sid_name_by_key
 
 
+def _has_forward_locomotive(train: TrainData) -> bool:
+    """Return True if the consist has a lead locomotive at slot 0."""
+    return bool(train.vehicles) and train.vehicles[0].vehicle_kind == "locomotive"
+
+
+def _can_reverse_dock(train: TrainData) -> bool:
+    """Return True if the consist has opposing locomotives at both ends (push-pull)."""
+    return (
+        bool(train.is_push_pull)
+        and len(train.vehicles) >= 2
+        and train.vehicles[0].vehicle_kind == "locomotive"
+        and train.vehicles[-1].vehicle_kind == "locomotive"
+        and (
+            train.vehicles[0].is_orientation_reversed
+            != train.vehicles[-1].is_orientation_reversed
+        )
+    )
+
+
 def _reachable_wagon_bay_indices(train: TrainData) -> set[int]:
     """Return all station bay indices (>=1) reachable by a freight wagon on this train.
 
-    Models lead locomotives, multiple lead locomotives, rear locomotives, and push-pull
-    reverse docking slot mapping.
+    Gates forward docking on having a lead locomotive at slot 0 and reverse docking on
+    having opposing locomotives at both ends of the consist.
     """
     n_veh = len(train.vehicles)
-    forward = {
-        idx
-        for idx, v in enumerate(train.vehicles)
-        if idx >= 1 and v.vehicle_kind == "freight_wagon"
-    }
-    if not train.is_push_pull:
+    forward = (
+        {
+            idx
+            for idx, v in enumerate(train.vehicles)
+            if idx >= 1 and v.vehicle_kind == "freight_wagon"
+        }
+        if _has_forward_locomotive(train)
+        else set()
+    )
+    if not _can_reverse_dock(train):
         return forward
     reverse = {
         n_veh - 1 - idx
@@ -805,6 +885,7 @@ def _extract_train_unload_deliveries(
     sid_name_by_key: dict[str, tuple[str, str]],
     *,
     seed_slot_items: dict[int, set[str]] | None = None,
+    require_load_source: bool = False,
 ) -> dict[str, tuple[int, set[str]]]:
     """Return `item_short_class -> (cars_for_item, set_of_unload_station_ids)` for a train's stops."""
     from app.analysis.trains import _classify_filter, _filter_allows_item
@@ -816,11 +897,38 @@ def _extract_train_unload_deliveries(
     if not reachable_bays:
         return {}
 
-    # Pass 1: infer which items are loaded into each wagon slot along this timetable
+    n_veh = len(train.vehicles)
+    has_fwd = _has_forward_locomotive(train)
+    can_rev = _can_reverse_dock(train)
+    physical_wagon_count = sum(1 for v in train.vehicles if v.vehicle_kind == "freight_wagon")
+    if physical_wagon_count <= 0:
+        return {}
+
+    def _bay_to_physical_wagons(bay_idx: int) -> set[int]:
+        wagons: set[int] = set()
+        if has_fwd and 1 <= bay_idx < n_veh and train.vehicles[bay_idx].vehicle_kind == "freight_wagon":
+            wagons.add(bay_idx)
+        if can_rev:
+            rev_idx = n_veh - 1 - bay_idx
+            if 1 <= rev_idx < n_veh and train.vehicles[rev_idx].vehicle_kind == "freight_wagon":
+                wagons.add(rev_idx)
+        return wagons
+
+    # Pass 1: infer which items are loaded into each bay slot along this timetable
     slot_loaded_items: dict[int, set[str]] = {
         s: set(seed_slot_items.get(s, ())) if seed_slot_items else set()
         for s in reachable_bays
     }
+    if seed_slot_items:
+        # Also mirror seeded physical wagon slot items onto reversed bay index for push-pull
+        for s_idx, items in seed_slot_items.items():
+            if s_idx in slot_loaded_items:
+                slot_loaded_items[s_idx].update(items)
+            if can_rev:
+                rev_s = n_veh - 1 - s_idx
+                if rev_s in slot_loaded_items:
+                    slot_loaded_items[rev_s].update(items)
+
     for stop in stops:
         ident = stop.station_identifier_path
         st_sid, _ = sid_name_by_key.get(
@@ -841,6 +949,7 @@ def _extract_train_unload_deliveries(
 
     # Pass 2: collect consumer (UNLOAD) stations and freight car slots per unloaded item
     item_slots: dict[str, set[int]] = {}
+    item_phys_wagons: dict[str, set[int]] = {}
     item_unload_sids: dict[str, set[str]] = {}
     for stop in stops:
         ident = stop.station_identifier_path
@@ -855,28 +964,117 @@ def _extract_train_unload_deliveries(
         for b in station_bays:
             if b.mode != "unload" or b.bay_index not in reachable_bays:
                 continue
+            carried = set(slot_loaded_items.get(b.bay_index, set()))
+            if can_rev:
+                rev_idx = n_veh - 1 - b.bay_index
+                if rev_idx >= 1 and rev_idx in reachable_bays:
+                    carried |= slot_loaded_items.get(rev_idx, set())
+
             unloaded: list[str] = []
             if b.item_class and _filter_allows_item(rule.unload_filter_descriptors, b.item_class):
-                unloaded = [b.item_class]
+                if not require_load_source or b.item_class in carried:
+                    unloaded = [b.item_class]
             elif b.item_class is None:
-                carried = slot_loaded_items.get(b.bay_index, set())
                 if u_kind == "explicit":
                     matched = [it for it in u_items if it in carried]
                     if matched:
                         unloaded = matched
-                    elif len(u_items) == 1:
+                    elif not require_load_source and len(u_items) == 1:
                         unloaded = list(u_items)
                 else:
                     unloaded = sorted(carried)
+
+            phys_wagons = _bay_to_physical_wagons(b.bay_index)
             for item_cls in unloaded:
                 item_slots.setdefault(item_cls, set()).add(b.bay_index)
+                item_phys_wagons.setdefault(item_cls, set()).update(phys_wagons)
                 item_unload_sids.setdefault(item_cls, set()).add(st_sid)
 
-    return {
-        item_cls: (len(slots), item_unload_sids[item_cls])
-        for item_cls, slots in item_slots.items()
-        if slots and item_unload_sids.get(item_cls)
-    }
+    result: dict[str, tuple[int, set[str]]] = {}
+    for item_cls, slots in item_slots.items():
+        if not slots or not item_unload_sids.get(item_cls):
+            continue
+        phys_count = len(item_phys_wagons.get(item_cls, set()))
+        cars = min(len(slots), physical_wagon_count)
+        if phys_count > 0:
+            cars = min(cars, phys_count)
+        result[item_cls] = (cars, item_unload_sids[item_cls])
+    return result
+
+
+def _filter_intact_seed_slot_items(
+    train: TrainData,
+    orig_stops: list[TimetableStopData],
+    after_stops: list[TimetableStopData],
+    before_bays_by_key: dict[str, list[_GuardrailBayInfo]],
+    after_bays_by_key: dict[str, list[_GuardrailBayInfo]],
+    sid_name_by_key: dict[str, tuple[str, str]],
+    seed_items: dict[int, set[str]],
+) -> dict[int, set[str]]:
+    """Retain `seed_items` on slots whose load stop, bay mode, and load filter remain intact."""
+    from app.analysis.trains import _classify_filter, _filter_allows_item
+
+    if not seed_items:
+        return {}
+
+    n_veh = len(train.vehicles)
+    can_rev = _can_reverse_dock(train)
+    reachable = _reachable_wagon_bay_indices(train)
+
+    def _find_load_stops(
+        stops: list[TimetableStopData],
+        bays_map: dict[str, list[_GuardrailBayInfo]],
+        cand_bays: set[int],
+        item_cls: str,
+    ) -> tuple[set[str], set[str]]:
+        concrete: set[str] = set()
+        generic: set[str] = set()
+        for stop in stops:
+            ident = stop.station_identifier_path
+            st_sid, _ = sid_name_by_key.get(
+                ident, (short_class_name(ident), short_class_name(ident))
+            )
+            rule = stop.docking_rule_set
+            l_kind, l_items = _classify_filter(rule.load_filter_descriptors)
+            if l_kind == "none" or not _filter_allows_item(rule.load_filter_descriptors, item_cls):
+                continue
+            station_bays = bays_map.get(ident) or bays_map.get(st_sid) or []
+            for b in station_bays:
+                if b.mode != "load" or b.bay_index not in cand_bays:
+                    continue
+                if b.item_class == item_cls or (
+                    b.item_class is None and l_kind == "explicit" and item_cls in l_items
+                ):
+                    concrete.add(ident)
+                elif b.item_class is None:
+                    generic.add(ident)
+        return concrete, generic
+
+    kept: dict[int, set[str]] = {}
+    for slot_idx, items in seed_items.items():
+        cand_bays: set[int] = set()
+        if slot_idx in reachable:
+            cand_bays.add(slot_idx)
+        if can_rev:
+            rev_s = n_veh - 1 - slot_idx
+            if rev_s >= 1 and rev_s in reachable:
+                cand_bays.add(rev_s)
+        if not cand_bays:
+            continue
+        for item_cls in items:
+            orig_concrete, orig_generic = _find_load_stops(
+                orig_stops, before_bays_by_key, cand_bays, item_cls
+            )
+            after_concrete, after_generic = _find_load_stops(
+                after_stops, after_bays_by_key, cand_bays, item_cls
+            )
+            if orig_concrete:
+                if orig_concrete & after_concrete:
+                    kept.setdefault(slot_idx, set()).add(item_cls)
+            elif orig_generic:
+                if orig_generic & after_generic:
+                    kept.setdefault(slot_idx, set()).add(item_cls)
+    return kept
 
 
 def _compute_required_demand_for_consumer_stations(
@@ -1102,6 +1300,9 @@ def _compile_patch_plan(
         for tr in ctx.trains
         if tr.timetable is not None
     }
+    original_platform_load_mode: dict[str, bool | None] = {
+        pl.actor_id: pl.is_in_load_mode for pl in ctx.platforms
+    }
     working_platform_load_mode: dict[str, bool | None] = {
         pl.actor_id: pl.is_in_load_mode for pl in ctx.platforms
     }
@@ -1186,6 +1387,12 @@ def _compile_patch_plan(
                         f"Train {train.name!r} stop[{idx}] LoadFilterDescriptors: {exc}"
                     )
                     op_valid = False
+            if _has_mixed_none_filter(load_filters):
+                blocking_errors.append(
+                    f"Train {train.name!r} stop[{idx}] LoadFilterDescriptors cannot mix "
+                    f"FGNoneDescriptor/Desc_None_C with other filter descriptors."
+                )
+                op_valid = False
 
             unload_filters: list[str] = []
             for raw_f in dr.unload_filter_descriptors:
@@ -1196,6 +1403,12 @@ def _compile_patch_plan(
                         f"Train {train.name!r} stop[{idx}] UnloadFilterDescriptors: {exc}"
                     )
                     op_valid = False
+            if _has_mixed_none_filter(unload_filters):
+                blocking_errors.append(
+                    f"Train {train.name!r} stop[{idx}] UnloadFilterDescriptors cannot mix "
+                    f"FGNoneDescriptor/Desc_None_C with other filter descriptors."
+                )
+                op_valid = False
 
             compiled.append(
                 (
@@ -1622,8 +1835,32 @@ def _compile_patch_plan(
         if working_self_driving.get(tid) is False
     ]
 
+    # Include trains visiting any station whose freight platform mode was flipped
+    mutated_platform_ids = set(expected_platforms.keys())
+    platform_mutated_station_keys: set[str] = set()
+    if mutated_platform_ids:
+        for st in ctx.stations:
+            if any(plat_aid in mutated_platform_ids for plat_aid in st.platform_chain):
+                for key in (st.identifier_path, st.actor_id, short_class_name(st.actor_id)):
+                    if key:
+                        platform_mutated_station_keys.add(key)
+
+    platform_mutated_trains: list[str] = []
+    if platform_mutated_station_keys:
+        for tr_obj in ctx.trains:
+            tt_id = tr_obj.timetable_id
+            if not tt_id:
+                continue
+            orig_s = original_timetables.get(tt_id, [])
+            after_s = working_timetables[tt_id].stops if tt_id in working_timetables else orig_s
+            if any(
+                s.station_identifier_path in platform_mutated_station_keys
+                for s in (orig_s + after_s)
+            ):
+                platform_mutated_trains.append(tr_obj.actor_id)
+
     needs_guardrails = (not build_payloads or rail_graph is not None) and bool(
-        timetable_mutated_trains or self_driving_mutated_trains
+        timetable_mutated_trains or self_driving_mutated_trains or platform_mutated_trains
     )
 
     if needs_guardrails:
@@ -1642,7 +1879,10 @@ def _compile_patch_plan(
             rg = build_rail_graph(world, snapshot_id=source_snapshot_id)
 
         load_cycle_sec = catalog.get_platform_load_cycle_sec()
-        bays_by_key, sid_name_by_key = _build_station_bays_for_guardrails(
+        before_bays_by_key, sid_name_by_key = _build_station_bays_for_guardrails(
+            world, catalog, ctx, trains_analysis, original_platform_load_mode
+        )
+        after_bays_by_key, _ = _build_station_bays_for_guardrails(
             world, catalog, ctx, trains_analysis, working_platform_load_mode
         )
 
@@ -1707,7 +1947,7 @@ def _compile_patch_plan(
                 tr_obj,
                 tr_name,
                 after_stops,
-                bays_by_key,
+                after_bays_by_key,
                 sid_name_by_key,
                 catalog,
             )
@@ -1716,7 +1956,11 @@ def _compile_patch_plan(
                 warnings.append(cw.message)
 
         # Guardrail #2: fleet-wide item_throughput_impacts across all active self-driving trains
-        mutated_fleet_ids = set(timetable_mutated_trains) | set(self_driving_mutated_trains)
+        mutated_fleet_ids = (
+            set(timetable_mutated_trains)
+            | set(self_driving_mutated_trains)
+            | set(platform_mutated_trains)
+        )
         if mutated_fleet_ids:
             # Build BEFORE and AFTER deliveries + loop times for every train in the fleet
             before_deliveries_by_train: dict[str, dict[str, tuple[int, set[str]]]] = {}
@@ -1734,7 +1978,8 @@ def _compile_patch_plan(
                     else orig_stops
                 )
 
-                # Optional seed slot items from existing car_capacities (for BEFORE only)
+                # Seed slot items from existing car_capacities (BEFORE, and symmetrically in AFTER
+                # for slots whose load stop/bay/filter remained intact)
                 seed_items: dict[int, set[str]] = {}
                 td_existing = analysis_train_by_actor.get(aid)
                 if td_existing is not None:
@@ -1745,19 +1990,30 @@ def _compile_patch_plan(
                 b_deliv = _extract_train_unload_deliveries(
                     tr_obj,
                     orig_stops,
-                    bays_by_key,
+                    before_bays_by_key,
                     sid_name_by_key,
                     seed_slot_items=seed_items,
+                    require_load_source=False,
                 )
                 before_deliveries_by_train[aid] = b_deliv
 
-                if aid in timetable_mutated_trains:
+                if aid in timetable_mutated_trains or aid in platform_mutated_trains:
+                    after_seed_items = _filter_intact_seed_slot_items(
+                        tr_obj,
+                        orig_stops,
+                        after_stops,
+                        before_bays_by_key,
+                        after_bays_by_key,
+                        sid_name_by_key,
+                        seed_items,
+                    )
                     a_deliv = _extract_train_unload_deliveries(
                         tr_obj,
                         after_stops,
-                        bays_by_key,
+                        after_bays_by_key,
                         sid_name_by_key,
-                        seed_slot_items=None,
+                        seed_slot_items=after_seed_items,
+                        require_load_source=True,
                     )
                 else:
                     a_deliv = b_deliv
@@ -2257,7 +2513,11 @@ def verify_patched_save_file(
         else re_ident_in_world
     )
 
+    re_ue_item_paths = _extract_catalog_ue_item_paths(re_world, catalog)
+
     for tt_id, tt in re_timetables.items():
+        if tt_id not in plan.expected_timetables:
+            continue
         if len(tt.stops) > MAX_STOPS:
             sem_errors.append(f"Timetable {tt_id} exceeds MAX_STOPS ({len(tt.stops)} > {MAX_STOPS}).")
         if tt.stops and not (0 <= tt.current_stop < len(tt.stops)):
@@ -2268,26 +2528,36 @@ def verify_patched_save_file(
             sem_errors.append(
                 f"Empty timetable {tt_id} has non-zero mCurrentStop={tt.current_stop}."
             )
-        if tt_id in plan.expected_timetables:
-            for s in tt.stops:
-                if s.station_identifier_path not in valid_re_idents:
-                    sem_errors.append(
-                        f"Timetable {tt_id} stop[{s.stop_index}] invalid station ref "
-                        f"{s.station_identifier_path!r}."
-                    )
-                for flt in (
-                    s.docking_rule_set.load_filter_descriptors
-                    + s.docking_rule_set.unload_filter_descriptors
+        for s in tt.stops:
+            if s.station_identifier_path not in valid_re_idents:
+                sem_errors.append(
+                    f"Timetable {tt_id} stop[{s.stop_index}] invalid station ref "
+                    f"{s.station_identifier_path!r}."
+                )
+            if _has_mixed_none_filter(s.docking_rule_set.load_filter_descriptors):
+                sem_errors.append(
+                    f"Timetable {tt_id} stop[{s.stop_index}] LoadFilterDescriptors mixes "
+                    f"FGNoneDescriptor/Desc_None_C with other descriptors."
+                )
+            if _has_mixed_none_filter(s.docking_rule_set.unload_filter_descriptors):
+                sem_errors.append(
+                    f"Timetable {tt_id} stop[{s.stop_index}] UnloadFilterDescriptors mixes "
+                    f"FGNoneDescriptor/Desc_None_C with other descriptors."
+                )
+            for flt in (
+                s.docking_rule_set.load_filter_descriptors
+                + s.docking_rule_set.unload_filter_descriptors
+            ):
+                if flt in SPECIAL_FILTER_DESCRIPTORS and (
+                    flt.startswith("/Game/") or flt.startswith("/Script/")
                 ):
-                    short = short_class_name(flt)
-                    if flt in SPECIAL_FILTER_DESCRIPTORS or short in SPECIAL_FILTER_DESCRIPTORS:
-                        continue
-                    try:
-                        catalog.resolve_item(short)
-                    except ValueError:
-                        sem_errors.append(
-                            f"Timetable {tt_id} stop[{s.stop_index}] unknown filter descriptor {flt!r}."
-                        )
+                    continue
+                try:
+                    _validate_ue_item_filter_path(flt, catalog, re_ue_item_paths)
+                except ValueError as exc:
+                    sem_errors.append(
+                        f"Timetable {tt_id} stop[{s.stop_index}] invalid filter descriptor {flt!r}: {exc}"
+                    )
 
     sem_ok = len(sem_errors) == 0
     checks.append(
@@ -2348,7 +2618,12 @@ def export_patched_save(
     exports_dir: Path,
     source_save_path: Path,
     latest_snapshot_id: int | None = None,
+    active_snapshot_id: int | None = None,
     base_save_timestamp: str | None = None,
+    rail_graph: Any | None = None,
+    trains_analysis: Any | None = None,
+    factories_result: Any | None = None,
+    plan_compare: Any | None = None,
 ) -> PatchExportResponse:
     """Apply surgical patches to a local `.sav` export and run mandatory verification.
 
@@ -2376,6 +2651,10 @@ def export_patched_save(
         latest_snapshot_id=latest_snapshot_id,
         base_save_timestamp=base_save_timestamp,
         build_payloads=True,
+        rail_graph=rail_graph,
+        trains_analysis=trains_analysis,
+        factories_result=factories_result,
+        plan_compare=plan_compare,
     )
 
     if not plan.preview.can_export:
@@ -2391,6 +2670,16 @@ def export_patched_save(
             f"or rebase onto the latest snapshot.",
             blocking_errors=["Snapshot drifted without acknowledgement."],
         )
+
+    exported_snapshot_id = (
+        int(active_snapshot_id)
+        if active_snapshot_id is not None and int(active_snapshot_id) > 0
+        else (
+            int(latest_snapshot_id)
+            if (plan.preview.snapshot_drifted and latest_snapshot_id is not None)
+            else req.source_snapshot_id
+        )
+    )
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     export_folder = exports_root / f"export_{ts}"
@@ -2425,7 +2714,8 @@ def export_patched_save(
 
     manifest = {
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "source_snapshot_id": req.source_snapshot_id,
+        "source_snapshot_id": exported_snapshot_id,
+        "requested_source_snapshot_id": req.source_snapshot_id,
         "latest_snapshot_id": plan.preview.latest_snapshot_id,
         "snapshot_drifted": plan.preview.snapshot_drifted,
         "source_save_path": str(src_path),
@@ -2437,6 +2727,16 @@ def export_patched_save(
         "rollback_window_sec": plan.preview.rollback_window_sec,
         "is_edited_save_notice": plan.preview.is_edited_save_notice,
         "warnings": plan.preview.warnings,
+        "route_metrics": [rm.model_dump() for rm in plan.preview.route_metrics],
+        "consist_alignment_warnings": [
+            cw.model_dump() for cw in plan.preview.consist_alignment_warnings
+        ],
+        "item_throughput_impacts": [
+            imp.model_dump() for imp in plan.preview.item_throughput_impacts
+        ],
+        "mainline_obstruction_warnings": [
+            mw.model_dump() for mw in plan.preview.mainline_obstruction_warnings
+        ],
         "affected_trains": plan.preview.affected_trains,
         "affected_stations": plan.preview.affected_stations,
         "affected_platforms": plan.preview.affected_platforms,
@@ -2459,7 +2759,7 @@ def export_patched_save(
 
     return PatchExportResponse(
         export_id=0,
-        source_snapshot_id=req.source_snapshot_id,
+        source_snapshot_id=exported_snapshot_id,
         output_save_name=req.output_save_name,
         output_path=str(patched_path),
         backup_path=str(backup_path),

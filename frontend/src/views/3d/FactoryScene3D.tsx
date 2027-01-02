@@ -154,11 +154,12 @@ export interface StationOverlay3D {
   station_id: string;
   raw_name: string;
   concise_label: string;
-  physical_direction: 'IN' | 'OUT' | 'MIXED' | string;
+  physical_direction: 'IN' | 'OUT' | 'MIXED' | 'import' | 'export' | 'mixed' | 'empty' | string;
   direction_mismatch?: boolean;
   pos_m: [number, number, number];
   quat: [number, number, number, number];
   total_live_rate_per_min: number;
+  rate_unit?: 'items/min' | 'm3/min' | string;
   docked_train_id?: string | null;
   visiting_trains?: StationVisitingTrain3D[];
   bays?: StationBayOverlay3D[];
@@ -1205,7 +1206,8 @@ function resolveConsistKinds(
   if (Array.isArray(slots) && slots.length > 0) {
     return slots.map((entry, idx) => {
       if (typeof entry === 'string') {
-        return entry.toLowerCase().includes('loco') ? 'locomotive' : 'wagon';
+        const s = entry.trim().toLowerCase();
+        return s === 'l' || s === 'lr' || s.includes('loco') ? 'locomotive' : 'wagon';
       }
       if (typeof entry === 'object' && entry !== null) {
         const kind = (entry.vehicle_kind || '').toLowerCase();
@@ -1597,13 +1599,27 @@ function StationsOverlayLayer({
         const showGhost = Boolean(hoveredVisitingTrain) || Boolean(station.docked_train_id) || Boolean(dockedVisitingTrain);
         const dirUpper = (station.physical_direction || 'IDLE').toUpperCase();
         const dirBadgeClass =
-          dirUpper === 'IN' || dirUpper === 'UNLOAD'
+          dirUpper === 'IN' || dirUpper === 'UNLOAD' || dirUpper === 'IMPORT'
             ? 'border-sky-400/60 bg-sky-500/20 text-sky-200'
-            : dirUpper === 'OUT' || dirUpper === 'LOAD'
+            : dirUpper === 'OUT' || dirUpper === 'LOAD' || dirUpper === 'EXPORT'
               ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
               : dirUpper === 'MIXED'
                 ? 'border-amber-400/60 bg-amber-500/20 text-amber-200'
                 : 'border-slate-500/50 bg-slate-700/30 text-slate-300';
+        const stationBays = station.bays ?? [];
+        const fluidBays = stationBays.filter((b) => b.kind === 'fluid');
+        const solidBays = stationBays.filter((b) => b.kind !== 'fluid' && b.kind !== 'empty');
+        const fluidRateSum = fluidBays.reduce((sum, b) => sum + (b.live_rate_per_min ?? 0), 0);
+        const solidRateSum = solidBays.reduce((sum, b) => sum + (b.live_rate_per_min ?? 0), 0);
+        const isFluidHeader =
+          station.rate_unit === 'm3/min' ||
+          (fluidBays.length > 0 && solidBays.length === 0);
+        const stationRateText =
+          fluidBays.length > 0 && solidBays.length > 0 && fluidRateSum > 0 && solidRateSum > 0
+            ? `${formatCompactRate(solidRateSum)}/m + ${formatCompactRate(fluidRateSum)} m3/m`
+            : `${formatCompactRate(station.total_live_rate_per_min)}${
+                isFluidHeader ? ' m3/m' : '/m'
+              }`;
 
         return (
           <group key={station.station_id}>
@@ -1669,7 +1685,7 @@ function StationsOverlayLayer({
                       </span>
                     </div>
                     <span className="shrink-0 text-xs font-semibold text-emerald-300">
-                      {formatCompactRate(station.total_live_rate_per_min)}/m
+                      {stationRateText}
                     </span>
                   </div>
 

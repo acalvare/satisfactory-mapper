@@ -171,13 +171,18 @@ async def get_balance_sheet(
 ) -> BalanceSheetResponse:
     rt = get_runtime()
     resp = _compute_balance(rt, hide_legacy=hide_legacy, plan_only=plan_only).response
-    return enrich_balance_with_history(resp, rt.db)
+    try:
+        return enrich_balance_with_history(
+            resp, rt.db, hide_legacy=hide_legacy, plan_only=plan_only
+        )
+    except TypeError:
+        return enrich_balance_with_history(resp, rt.db)
 
 
 @router.get("/balance/{item_class}/locations", response_model=ItemLocationsResponse)
 async def get_item_locations(
     item_class: str,
-    hide_legacy: bool = Query(default=False),
+    hide_legacy: bool = Query(default=True),
     plan_only: bool = Query(default=False),
 ) -> ItemLocationsResponse:
     rt = get_runtime()
@@ -229,27 +234,37 @@ async def get_history_trends_endpoint(
 async def get_recent_fixes_endpoint(
     window_snapshots: int = Query(default=12, ge=1, le=100),
     limit: int = Query(default=25, ge=1, le=100),
+    hide_legacy: bool = Query(default=True),
+    plan_only: bool = Query(default=False),
 ) -> RecentFixesResponse:
     rt = get_runtime()
+    plan_factory_ids: set[str] | None = None
+    if plan_only:
+        scope = _resolve_plan_scope(rt)
+        plan_factory_ids = set(scope.factory_ids)
     return compute_recent_fixes(
         rt.db,
         window_snapshots=window_snapshots,
         limit=limit,
         current_snapshot_id=rt.active_snapshot_id,
+        hide_legacy=hide_legacy,
+        plan_only=plan_only,
+        plan_factory_ids=plan_factory_ids,
+        include_muted=False,
     )
 
 
 @router.get("/history/diff", response_model=HistoryDiffResponse)
 async def get_history_diff_endpoint(
-    from_id: int = Query(...),
-    to_id: int = Query(...),
+    from_id: int | None = Query(default=None),
+    to_id: int | None = Query(default=None),
 ) -> HistoryDiffResponse:
     rt = get_runtime()
-    snapshots = rt.db.list_snapshots(limit=1)
-    if not snapshots:
+    snaps_by_play = rt.db.list_snapshots_by_play_duration(limit=2)
+    if not snaps_by_play:
         now = datetime.now(timezone.utc).isoformat()
         empty_from = SnapshotSummary(
-            id=from_id,
+            id=from_id or 0,
             filename="",
             save_hash="",
             save_timestamp=now,
@@ -258,7 +273,7 @@ async def get_history_diff_endpoint(
             play_duration_sec=0,
         )
         empty_to = SnapshotSummary(
-            id=to_id,
+            id=to_id or 0,
             filename="",
             save_hash="",
             save_timestamp=now,
@@ -272,12 +287,31 @@ async def get_history_diff_endpoint(
             power_capacity_delta_mw=0.0,
             power_consumption_delta_mw=0.0,
         )
+
+    resolved_to = to_id
+    if resolved_to is None:
+        resolved_to = (
+            rt.active_snapshot_id
+            if rt.active_snapshot_id is not None
+            else int(snaps_by_play[0]["id"])
+        )
+
+    resolved_from = from_id
+    if resolved_from is None:
+        prev_row = rt.db.get_previous_snapshot(resolved_to)
+        if prev_row is not None:
+            resolved_from = int(prev_row["id"])
+        elif len(snaps_by_play) >= 2:
+            resolved_from = int(snaps_by_play[1]["id"])
+        else:
+            resolved_from = resolved_to
+
     try:
         return compute_history_diff(
             rt.db,
             rt.catalog,
-            from_id,
-            to_id,
+            resolved_from,
+            resolved_to,
             active_snapshot_id=rt.active_snapshot_id,
         )
     except KeyError as exc:

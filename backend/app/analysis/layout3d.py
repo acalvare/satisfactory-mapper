@@ -14,6 +14,7 @@ from typing import Any, Literal
 from app.analysis.factories import (
     ExtractedWorldCache,
     FactoryAnalysisResult,
+    _compute_efficiency_5m,
     _lookup_building_name,
     _lookup_item_meta,
     _lookup_recipe,
@@ -24,6 +25,18 @@ from app.analysis.factories import (
     compute_direction_mismatch,
     compute_physical_direction,
     compute_platform_fill_pct,
+)
+from app.analysis.power import (
+    GENERATOR_SUPPLEMENTAL_WATER_M3_MIN,
+    _compute_generator_rated_mw,
+    _estimate_generator_fuel_demand_per_min,
+)
+from app.analysis.resources import (
+    PURITY_MULTIPLIERS,
+    _extractor_base_rate,
+    _lookup_node_entry,
+    _normalize_purity,
+    load_resource_node_lookup,
 )
 from app.infra.catalog import GameCatalog
 from app.parser.domain_extract import (
@@ -455,58 +468,89 @@ def _build_machine_port_io(
                 primary = next((o for o in outputs_io if not o.is_fluid), outputs_io[0])
                 output_item_class = primary.item_class
                 output_item_color = primary.item_color
-    elif b.category == "generator" and md is not None and b.current_fuel_class:
-        fuel_short, fuel_name, _ru, _iu, color, _stack = _lookup_item_meta(
-            catalog, b.current_fuel_class
-        )
-        fuel_meta = catalog.items.get(fuel_short, {})
-        bldg_meta = catalog.buildings.get(b.short_class, {})
-        is_fluid = bool(fuel_meta.get("is_fluid"))
-        p_mw = float(
-            bldg_meta.get("power_production_mw", 0.0)
-            or bldg_meta.get("power_consumption_mw", 0.0)
-            or 0.0
-        )
-        if p_mw <= 0.0 and power_info_by_outer is not None:
+    elif b.category == "generator" and md is not None:
+        clock_ratio = max(0.0, md.clock_pct / 100.0)
+        rated_mw = _compute_generator_rated_mw(b, catalog)
+        if rated_mw <= 0.0 and power_info_by_outer is not None:
             pinfo = power_info_by_outer.get(b.actor_id)
             if pinfo is not None:
-                p_mw = max(
+                rated_mw = max(
                     float(getattr(pinfo, "base_production", 0.0) or 0.0),
                     float(getattr(pinfo, "dynamic_production_capacity", 0.0) or 0.0),
                 )
-        clock_ratio = max(0.0, md.clock_pct / 100.0)
-        energy = float(fuel_meta.get("energy_value", 0.0) or 0.0)
-        max_rate = 0.0
-        if energy > 0.0 and p_mw > 0.0:
-            mj_per_unit = energy * 1000.0 if is_fluid else energy
-            max_rate = round((p_mw * clock_ratio * 60.0) / mj_per_unit, 2)
-        eff_ratio = (md.efficiency_5m / 100.0) if md.efficiency_5m > 0.0 else (1.0 if b.is_producing else 0.0)
-        live_rate = (
-            round(max_rate * eff_ratio, 2)
-            if (not md.is_paused and (b.is_producing or md.health_status == "healthy"))
-            else 0.0
-        )
-        inv_entry = next((e for e in md.input_inventory if e.item_class == fuel_short), None)
-        fill_pct = (
-            float(inv_entry.fill_pct)
-            if (inv_entry is not None and inv_entry.fill_pct is not None)
-            else 0.0
+        is_active_gen = (not md.is_paused) and (b.is_producing or md.health_status == "healthy")
+        eff_ratio = (
+            (md.efficiency_5m / 100.0)
+            if md.efficiency_5m > 0.0
+            else (1.0 if is_active_gen else 0.0)
         )
         io_status: Literal["ok", "starving", "full"] = (
             "starving" if md.health_status == "starving" else "ok"
         )
-        inputs_io.append(
-            MachinePortIO3D(
-                item_class=fuel_short,
-                item_name=fuel_name,
-                item_color=color,
-                live_per_min=live_rate,
-                max_per_min=max_rate,
-                fill_pct=round(fill_pct, 1),
-                is_fluid=is_fluid,
-                status=io_status,
+
+        fuel_raw = b.current_fuel_class
+        if not fuel_raw:
+            for inv in b.input_inventory:
+                if inv.item_short_class and inv.item_short_class != "Desc_Water_C":
+                    fuel_raw = inv.item_short_class
+                    break
+        if fuel_raw:
+            fuel_short, fuel_name, _ru, _iu, color, _stack = _lookup_item_meta(
+                catalog, fuel_raw
             )
-        )
+            fuel_meta = catalog.items.get(fuel_short, {})
+            is_fluid = bool(fuel_meta.get("is_fluid"))
+            max_rate = (
+                round(_estimate_generator_fuel_demand_per_min(b, catalog, fuel_short, rated_mw), 2)
+                if rated_mw > 0.0
+                else 0.0
+            )
+            live_rate = round(max_rate * eff_ratio, 2) if is_active_gen else 0.0
+            inv_entry = next((e for e in md.input_inventory if e.item_class == fuel_short), None)
+            fill_pct = (
+                float(inv_entry.fill_pct)
+                if (inv_entry is not None and inv_entry.fill_pct is not None)
+                else 0.0
+            )
+            inputs_io.append(
+                MachinePortIO3D(
+                    item_class=fuel_short,
+                    item_name=fuel_name,
+                    item_color=color,
+                    live_per_min=live_rate,
+                    max_per_min=max_rate,
+                    fill_pct=round(fill_pct, 1),
+                    is_fluid=is_fluid,
+                    status=io_status,
+                )
+            )
+
+        water_base = GENERATOR_SUPPLEMENTAL_WATER_M3_MIN.get(b.short_class, 0.0)
+        if water_base > 0.0 and clock_ratio > 0.0:
+            w_short, w_name, _wru, _wiu, w_color, _wstack = _lookup_item_meta(
+                catalog, "Desc_Water_C"
+            )
+            w_max = round(water_base * clock_ratio, 2)
+            w_live = round(w_max * eff_ratio, 2) if is_active_gen else 0.0
+            w_inv = next((e for e in md.input_inventory if e.item_class == w_short), None)
+            if w_inv is not None and w_inv.fill_pct is not None:
+                w_fill = float(w_inv.fill_pct)
+            elif b.fluid_box_m3 is not None:
+                w_fill = min(100.0, (float(b.fluid_box_m3) / 50.0) * 100.0)
+            else:
+                w_fill = 0.0
+            inputs_io.append(
+                MachinePortIO3D(
+                    item_class=w_short,
+                    item_name=w_name,
+                    item_color=w_color,
+                    live_per_min=w_live,
+                    max_per_min=w_max,
+                    fill_pct=round(w_fill, 1),
+                    is_fluid=True,
+                    status=io_status,
+                )
+            )
 
     return output_item_class, output_item_color, inputs_io, outputs_io
 
@@ -2324,6 +2368,19 @@ def build_factory_layout3d(
             dir_mismatch = compute_direction_mismatch(st.name, phys_dir)
             concise_label = build_concise_station_label([], phys_dir)
 
+        active_bays = [b for b in bays_3d if b.kind != "empty"]
+        has_fluid_bay = any(b.kind == "fluid" for b in active_bays)
+        has_solid_bay = any(b.kind == "freight" for b in active_bays)
+        st_rate_unit: Literal["items/min", "m3/min", "mixed"] | None
+        if has_fluid_bay and has_solid_bay:
+            st_rate_unit = "mixed"
+        elif has_fluid_bay:
+            st_rate_unit = "m3/min"
+        elif has_solid_bay:
+            st_rate_unit = "items/min"
+        else:
+            st_rate_unit = None
+
         stations_3d.append(
             StationOverlay3D(
                 station_id=sid,
@@ -2334,6 +2391,7 @@ def build_factory_layout3d(
                 pos_m=st_pos,
                 quat=st_quat,
                 total_live_rate_per_min=round(sum(b.live_rate_per_min for b in bays_3d), 2),
+                rate_unit=st_rate_unit,
                 docked_train_id=docked_tid,
                 visiting_trains=visiting_list,
                 bays=bays_3d,
@@ -2618,19 +2676,61 @@ def build_factory_flow2d(
                 item = "Desc_LiquidOil_C"
             if item:
                 ext_by_item[item].append(ext)
+        node_lookup = load_resource_node_lookup()
+        res_nodes = list(getattr(extracted, "resource_nodes", None) or [])
         for ic, exts in sorted(ext_by_item.items()):
             nid = f"ext-{_slugify(ic, 24)}"
             used_node_ids.add(nid)
             extractor_node_ids.add(nid)
             short, display, _ru, _iu, _col, _st = _lookup_item_meta(catalog, ic)
             theo = 0.0
+            live = 0.0
+            effs: list[float] = []
             for e in exts:
-                bmeta = catalog.buildings.get(e.short_class, {})
-                theo += float(bmeta.get("base_rate_per_min", 120.0) or 120.0) * max(
-                    0.0, e.current_potential
+                base_rate, is_fl = _extractor_base_rate(e.short_class, catalog)
+                if base_rate <= 0.0:
+                    bmeta = catalog.buildings.get(e.short_class, {})
+                    raw_base = float(bmeta.get("base_rate_per_min", 120.0) or 120.0)
+                    base_rate = (
+                        raw_base / 1000.0
+                        if (is_fl or catalog.is_fluid(short) or raw_base > 1000.0)
+                        else raw_base
+                    )
+                purity_mult = 1.0
+                if e.short_class != "Build_WaterPump_C" and res_nodes:
+                    ex, ey, ez = unreal_cm_to_m(e.pos_cm)
+                    best_rn = None
+                    best_d = 25.0
+                    for rn in res_nodes:
+                        rx, ry, rz = unreal_cm_to_m(rn.pos_cm)
+                        d = math.sqrt((ex - rx) ** 2 + (ey - ry) ** 2 + (ez - rz) ** 2)
+                        if d < best_d:
+                            best_d = d
+                            best_rn = rn
+                    if best_rn is not None:
+                        l_entry = _lookup_node_entry(node_lookup, best_rn.actor_id)
+                        raw_p = (l_entry.get("purity") if l_entry else None) or best_rn.purity_override
+                        norm_p = _normalize_purity(raw_p)
+                        purity_mult = PURITY_MULTIPLIERS.get(norm_p, 1.0)
+                rate_cap = 600.0 if (is_fl or catalog.is_fluid(short)) else 1200.0
+                e_theo = (
+                    0.0
+                    if e.is_production_paused
+                    else min(rate_cap, base_rate * purity_mult * max(0.0, float(e.current_potential)))
                 )
+                e_eff = _compute_efficiency_5m(e)
+                effs.append(e_eff)
+                theo += e_theo
+                live += e_theo * (e_eff / 100.0)
+            avg_eff = round(sum(effs) / len(effs), 1) if effs else 0.0
+            if avg_eff >= 90.0:
+                ext_h: FactoryHealthStatus = "healthy"
+            elif avg_eff >= 50.0:
+                ext_h = "degraded"
+            else:
+                ext_h = "warning"
             stage_prod_theo[nid][short] = theo
-            stage_prod_live[nid][short] = theo
+            stage_prod_live[nid][short] = live
             nodes.append(
                 Flow2DNode(
                     id=nid,
@@ -2638,11 +2738,11 @@ def build_factory_flow2d(
                     kind="input",
                     building_name=_lookup_building_name(catalog, exts[0].short_class),
                     machine_count=len(exts),
-                    avg_efficiency=100.0,
-                    health_status="healthy",
+                    avg_efficiency=avg_eff,
+                    health_status=ext_h,
                     power_mw=0.0,
                     theoretical_rate_per_min=round(theo, 2),
-                    live_rate_per_min=round(theo, 2),
+                    live_rate_per_min=round(live, 2),
                 )
             )
 
@@ -2691,21 +2791,57 @@ def build_factory_flow2d(
                         stage_cons_live[sid][ic] += rate * eff_ratio
             else:
                 b_raw = extracted.buildings_by_id.get(m.actor_id)
-                if b_raw and b_raw.category == "generator" and b_raw.current_fuel_class:
-                    fuel_short = short_class_name(b_raw.current_fuel_class)
-                    fuel_meta = catalog.items.get(fuel_short)
-                    bldg_meta = catalog.buildings.get(b_raw.short_class, {})
-                    p_mw = float(bldg_meta.get("power_consumption_mw", 0.0) or 0.0)
-                    energy = float(fuel_meta.get("energy_value", 0.0)) if fuel_meta else 0.0
-                    if energy > 0.0 and p_mw > 0.0:
-                        mj_per_unit = energy * 1000.0 if fuel_meta.get("is_fluid") else energy
-                        rate = (p_mw * 60.0) / mj_per_unit
-                        stage_cons_theo[sid][fuel_short] += rate
-                        if m.is_producing or m.health_status == "healthy":
-                            stage_cons_live[sid][fuel_short] += rate
+                if b_raw and b_raw.category == "generator":
+                    rated_mw = _compute_generator_rated_mw(b_raw, catalog)
+                    if rated_mw <= 0.0:
+                        pinfo = extracted.power_info_by_outer.get(b_raw.actor_id)
+                        if pinfo is not None:
+                            rated_mw = max(
+                                float(getattr(pinfo, "base_production", 0.0) or 0.0),
+                                float(getattr(pinfo, "dynamic_production_capacity", 0.0) or 0.0),
+                            )
+                    is_active_gen = m.is_producing or m.health_status == "healthy"
+                    gen_eff = (
+                        eff_ratio
+                        if eff_ratio > 0.0
+                        else (1.0 if is_active_gen else 0.0)
+                    )
+                    fuel_short = (
+                        short_class_name(b_raw.current_fuel_class)
+                        if b_raw.current_fuel_class
+                        else ""
+                    )
+                    if not fuel_short:
+                        for inv in b_raw.input_inventory:
+                            if inv.item_short_class and inv.item_short_class != "Desc_Water_C":
+                                fuel_short = inv.item_short_class
+                                break
+                    if fuel_short and rated_mw > 0.0:
+                        rate = _estimate_generator_fuel_demand_per_min(
+                            b_raw, catalog, fuel_short, rated_mw
+                        )
+                        if rate > 0.0:
+                            stage_cons_theo[sid][fuel_short] += rate
+                            if is_active_gen:
+                                stage_cons_live[sid][fuel_short] += rate * gen_eff
+                    water_base = GENERATOR_SUPPLEMENTAL_WATER_M3_MIN.get(b_raw.short_class, 0.0)
+                    if water_base > 0.0 and clock_ratio > 0.0:
+                        w_rate = water_base * clock_ratio
+                        stage_cons_theo[sid]["Desc_Water_C"] += w_rate
+                        if is_active_gen:
+                            stage_cons_live[sid]["Desc_Water_C"] += w_rate * gen_eff
 
         primary_theo = max(stage_prod_theo[sid].values(), default=0.0)
         primary_live = max(stage_prod_live[sid].values(), default=0.0)
+        if primary_theo <= 0.0 and stage_cons_theo[sid]:
+            non_water = {k: v for k, v in stage_cons_theo[sid].items() if k != "Desc_Water_C"}
+            pick_key = (
+                max(non_water, key=lambda k: non_water[k])
+                if non_water
+                else max(stage_cons_theo[sid], key=lambda k: stage_cons_theo[sid][k])
+            )
+            primary_theo = stage_cons_theo[sid][pick_key]
+            primary_live = stage_cons_live[sid].get(pick_key, 0.0)
         nodes.append(
             Flow2DNode(
                 id=sid,

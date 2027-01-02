@@ -15,6 +15,7 @@ Environment variables:
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -870,17 +871,77 @@ TOOLS: list[dict[str, Any]] = [
 TOOL_NAMES = {tool["name"] for tool in TOOLS}
 
 
+def _parse_bool(value: Any, *, default: bool = False, field_name: str = "boolean") -> bool:
+    """Strictly parse a boolean argument without truthy-coercing 'false'/'0'/'no'."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("true", "1", "yes", "on"):
+            return True
+        if norm in ("false", "0", "no", "off"):
+            return False
+    raise ValueError(f"{field_name} must be a boolean (got {value!r}).")
+
+
+def _parse_int(value: Any, *, field_name: str = "integer") -> int:
+    """Strictly parse an integer argument, rejecting booleans."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer, not a boolean.")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and (
+            stripped.isdigit() or (stripped[0] in "+-" and len(stripped) > 1 and stripped[1:].isdigit())
+        ):
+            return int(stripped)
+    raise ValueError(f"{field_name} must be an integer (got {value!r}).")
+
+
+def _parse_finite_float(value: Any, *, field_name: str = "number") -> float:
+    """Strictly parse a finite float argument, rejecting booleans and NaN/Inf."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite number, not a boolean.")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be a finite number (got {value!r}).") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{field_name} must be a finite number (got {value!r}).")
+    return num
+
+
 def _resolve_factory_id_from_list(factories: list[dict[str, Any]], query: str) -> str:
     needle = query.strip().lower()
     if not needle:
         raise MapperAPIError("factory_id_or_query must not be empty.")
 
+    exact_name_matches: list[dict[str, Any]] = []
     for fac in factories:
         fid = str(fac.get("factory_id", ""))
+        if not fid:
+            continue
+        if fid.lower() == needle:
+            return fid
         name = str(fac.get("name", ""))
         custom_name = str(fac.get("custom_name") or "")
-        if needle in (fid.lower(), name.lower(), custom_name.lower()) and fid:
-            return fid
+        if needle in (name.lower(), custom_name.lower()):
+            exact_name_matches.append(fac)
+
+    if len(exact_name_matches) == 1:
+        return str(exact_name_matches[0]["factory_id"])
+    if len(exact_name_matches) > 1:
+        options = ", ".join(
+            f"{m.get('factory_id')} ({m.get('name')})" for m in exact_name_matches[:10]
+        )
+        raise ValueError(
+            f"Ambiguous factory name '{query}' matched {len(exact_name_matches)} factories: {options}."
+        )
 
     matches = [
         fac for fac in factories
@@ -909,14 +970,29 @@ def _resolve_station_id(client: MapperHttpClient, query: str) -> str:
     if not needle:
         raise MapperAPIError("station_id_or_query must not be empty.")
 
+    exact_name_matches: list[dict[str, Any]] = []
     for st in stations:
         sid = str(st.get("station_id", ""))
+        if not sid:
+            continue
         actor_id = str(st.get("actor_id", ""))
         ident = str(st.get("identifier_path", ""))
+        if needle in (sid.lower(), actor_id.lower(), ident.lower()):
+            return sid
         name = str(st.get("name", ""))
         raw_name = str(st.get("raw_name") or "")
-        if needle in (sid.lower(), actor_id.lower(), ident.lower(), name.lower(), raw_name.lower()) and sid:
-            return sid
+        if needle in (name.lower(), raw_name.lower()):
+            exact_name_matches.append(st)
+
+    if len(exact_name_matches) == 1:
+        return str(exact_name_matches[0]["station_id"])
+    if len(exact_name_matches) > 1:
+        options = ", ".join(
+            f"{m.get('station_id')} ({m.get('name')})" for m in exact_name_matches[:10]
+        )
+        raise ValueError(
+            f"Ambiguous station name '{query}' matched {len(exact_name_matches)} stations: {options}."
+        )
 
     matches = [
         st for st in stations
@@ -938,8 +1014,12 @@ def _build_factory_override_body(arguments: dict[str, Any]) -> dict[str, Any]:
     if arguments.get("custom_name") is not None:
         body["custom_name"] = str(arguments["custom_name"])
     if arguments.get("is_legacy") is not None:
-        body["is_legacy"] = bool(arguments["is_legacy"])
-    clear_linked = bool(arguments.get("clear_linked_plan", False))
+        body["is_legacy"] = _parse_bool(arguments["is_legacy"], field_name="is_legacy")
+    clear_linked = _parse_bool(
+        arguments.get("clear_linked_plan"),
+        default=False,
+        field_name="clear_linked_plan",
+    )
     if clear_linked:
         body["clear_linked_plan"] = True
     elif arguments.get("linked_plan_id") is not None:
@@ -961,7 +1041,10 @@ def _load_plan_bytes_for_upload(arguments: dict[str, Any]) -> tuple[bytes, str]:
         if not path.is_file():
             raise MapperAPIError(f"Plan file not found: {plan_path}")
         filename = path.name or filename
-        raw_text = path.read_text(encoding="utf-8")
+        try:
+            raw_text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise MapperAPIError(f"Failed to read plan file {plan_path}: {exc}") from exc
         try:
             parsed = json.loads(raw_text)
         except json.JSONDecodeError as exc:
@@ -999,12 +1082,27 @@ def _resolve_train_id(client: MapperHttpClient, query: str) -> str:
     if not needle:
         raise MapperAPIError("train_id_or_query must not be empty.")
 
+    exact_name_matches: list[dict[str, Any]] = []
     for tr in trains:
         tid = str(tr.get("train_id", ""))
+        if not tid:
+            continue
         actor_id = str(tr.get("actor_id", ""))
-        name = str(tr.get("name", ""))
-        if needle in (tid.lower(), actor_id.lower(), name.lower()) and tid:
+        if needle in (tid.lower(), actor_id.lower()):
             return tid
+        name = str(tr.get("name", ""))
+        if needle == name.lower():
+            exact_name_matches.append(tr)
+
+    if len(exact_name_matches) == 1:
+        return str(exact_name_matches[0]["train_id"])
+    if len(exact_name_matches) > 1:
+        options = ", ".join(
+            f"{m.get('train_id')} ({m.get('name')})" for m in exact_name_matches[:10]
+        )
+        raise ValueError(
+            f"Ambiguous train name '{query}' matched {len(exact_name_matches)} trains: {options}."
+        )
 
     matches = [
         tr for tr in trains
@@ -1062,9 +1160,9 @@ def execute_tool(
     try:
         if name == "get_triage_summary":
             fmt = str(arguments.get("format", "markdown")).lower()
-            hide_legacy = bool(arguments.get("hide_legacy", True))
-            include_muted = bool(arguments.get("include_muted", False))
-            plan_only = bool(arguments.get("plan_only", False))
+            hide_legacy = _parse_bool(arguments.get("hide_legacy"), default=True, field_name="hide_legacy")
+            include_muted = _parse_bool(arguments.get("include_muted"), default=False, field_name="include_muted")
+            plan_only = _parse_bool(arguments.get("plan_only"), default=False, field_name="plan_only")
             params: dict[str, Any] = {
                 "hide_legacy": hide_legacy,
                 "include_muted": include_muted,
@@ -1085,8 +1183,8 @@ def execute_tool(
             return f"Invalid format '{fmt}'. Expected 'markdown' or 'json'.", True
 
         if name == "list_factories":
-            hide_legacy = bool(arguments.get("hide_legacy", True))
-            plan_only = bool(arguments.get("plan_only", False))
+            hide_legacy = _parse_bool(arguments.get("hide_legacy"), default=True, field_name="hide_legacy")
+            plan_only = _parse_bool(arguments.get("plan_only"), default=False, field_name="plan_only")
             health_filter = arguments.get("health_filter")
             params = {"hide_legacy": hide_legacy}
             if plan_only:
@@ -1121,8 +1219,8 @@ def execute_tool(
             return json.dumps(detail, indent=2), False
 
         if name == "list_trains":
-            only_issues = bool(arguments.get("only_issues", False))
-            plan_only = bool(arguments.get("plan_only", False))
+            only_issues = _parse_bool(arguments.get("only_issues"), default=False, field_name="only_issues")
+            plan_only = _parse_bool(arguments.get("plan_only"), default=False, field_name="plan_only")
             params = {"plan_only": True} if plan_only else None
             data = client.request_json("GET", "/api/trains", params=params)
             if only_issues:
@@ -1139,7 +1237,11 @@ def execute_tool(
 
         if name == "inspect_train":
             query = str(arguments.get("train_id_or_query", ""))
-            include_polylines = bool(arguments.get("include_polylines", False))
+            include_polylines = _parse_bool(
+                arguments.get("include_polylines"),
+                default=False,
+                field_name="include_polylines",
+            )
             tid = _resolve_train_id(client, query)
             quoted = urllib.parse.quote(tid, safe="")
             detail = client.request_json(
@@ -1150,14 +1252,19 @@ def execute_tool(
             return json.dumps(detail, indent=2), False
 
         if name == "optimize_train_loop":
-            train_id = str(arguments.get("train_id", "")).strip()
-            if not train_id:
+            train_query = str(arguments.get("train_id", "")).strip()
+            if not train_query:
                 return "train_id is required.", True
             mode = str(arguments.get("mode", "car_simulated"))
             if mode not in ("cyclic", "car_simulated"):
                 return f"Invalid mode '{mode}'. Expected 'cyclic' or 'car_simulated'.", True
-            include_polylines = bool(arguments.get("include_polylines", False))
-            quoted = urllib.parse.quote(train_id, safe="")
+            include_polylines = _parse_bool(
+                arguments.get("include_polylines"),
+                default=False,
+                field_name="include_polylines",
+            )
+            resolved_tid = _resolve_train_id(client, train_query)
+            quoted = urllib.parse.quote(resolved_tid, safe="")
             result = client.request_json(
                 "POST",
                 f"/api/trains/{quoted}/optimize-loop",
@@ -1174,18 +1281,25 @@ def execute_tool(
             if len(station_ids) < 2:
                 return "station_ids must contain at least 2 non-empty station identifiers or names.", True
             try:
-                wagon_count = int(arguments.get("wagon_count", 4))
-            except (TypeError, ValueError):
+                wagon_count = _parse_int(arguments.get("wagon_count", 4), field_name="wagon_count")
+            except ValueError:
                 return "wagon_count must be an integer between 1 and 20.", True
             if wagon_count < 1 or wagon_count > 20:
                 return "wagon_count must be an integer between 1 and 20.", True
-            optimize_order = bool(arguments.get("optimize_order", True))
+            optimize_order = _parse_bool(
+                arguments.get("optimize_order"),
+                default=True,
+                field_name="optimize_order",
+            )
             try:
-                load_cycle_sec = float(arguments.get("load_cycle_sec", 27.0))
-            except (TypeError, ValueError):
-                return "load_cycle_sec must be a number between 0 and 300.", True
+                load_cycle_sec = _parse_finite_float(
+                    arguments.get("load_cycle_sec", 27.0),
+                    field_name="load_cycle_sec",
+                )
+            except ValueError:
+                return "load_cycle_sec must be a finite number between 0 and 300.", True
             if load_cycle_sec < 0.0 or load_cycle_sec > 300.0:
-                return "load_cycle_sec must be a number between 0 and 300.", True
+                return "load_cycle_sec must be a finite number between 0 and 300.", True
             result = client.request_json(
                 "POST",
                 "/api/rail/simulate-route",
@@ -1199,10 +1313,14 @@ def execute_tool(
             return json.dumps(result, indent=2), False
 
         if name == "get_item_balance":
-            deficits_only = bool(arguments.get("deficits_only", False))
+            deficits_only = _parse_bool(
+                arguments.get("deficits_only"),
+                default=False,
+                field_name="deficits_only",
+            )
             item_query = arguments.get("item_query")
-            hide_legacy = bool(arguments.get("hide_legacy", True))
-            plan_only = bool(arguments.get("plan_only", False))
+            hide_legacy = _parse_bool(arguments.get("hide_legacy"), default=True, field_name="hide_legacy")
+            plan_only = _parse_bool(arguments.get("plan_only"), default=False, field_name="plan_only")
             params = {"hide_legacy": hide_legacy}
             if plan_only:
                 params["plan_only"] = True
@@ -1220,11 +1338,19 @@ def execute_tool(
                 ]
             if item_query:
                 q = str(item_query).strip().lower()
-                items = [
+                exact_items = [
                     r for r in items
-                    if q in str(r.get("display_name", "")).lower()
-                    or q in str(r.get("item_class", "")).lower()
+                    if str(r.get("display_name", "")).strip().lower() == q
+                    or str(r.get("item_class", "")).strip().lower() == q
                 ]
+                if exact_items:
+                    items = exact_items
+                else:
+                    items = [
+                        r for r in items
+                        if q in str(r.get("display_name", "")).lower()
+                        or q in str(r.get("item_class", "")).lower()
+                    ]
             out = dict(data)
             out["items"] = items
             if item_query and len(items) == 1:
@@ -1243,7 +1369,11 @@ def execute_tool(
             return json.dumps(data, indent=2), False
 
         if name == "get_plan_schema":
-            include_example = bool(arguments.get("include_example", True))
+            include_example = _parse_bool(
+                arguments.get("include_example"),
+                default=True,
+                field_name="include_example",
+            )
             try:
                 data = client.request_json("GET", "/api/plan/schema")
                 if isinstance(data, dict) and not include_example and "example" in data:
@@ -1265,16 +1395,21 @@ def execute_tool(
             if "source_snapshot_id" not in arguments or "operations" not in arguments:
                 return "source_snapshot_id and operations are required.", True
             try:
-                snap_id = int(arguments["source_snapshot_id"])
-            except (TypeError, ValueError):
+                snap_id = _parse_int(arguments["source_snapshot_id"], field_name="source_snapshot_id")
+            except ValueError:
                 return "source_snapshot_id must be an integer.", True
             operations = arguments["operations"]
             if not isinstance(operations, list) or not operations:
                 return "operations must be a non-empty array.", True
+            allow_docked_override = _parse_bool(
+                arguments.get("allow_docked_override"),
+                default=False,
+                field_name="allow_docked_override",
+            )
             payload = {
                 "source_snapshot_id": snap_id,
                 "operations": operations,
-                "allow_docked_override": bool(arguments.get("allow_docked_override", False)),
+                "allow_docked_override": allow_docked_override,
             }
             data = client.request_json("POST", "/api/patch/preview", json_body=payload)
             return json.dumps(data, indent=2), False
@@ -1314,7 +1449,7 @@ def execute_tool(
                         "PATCH", f"/api/factories/{quoted}/override", json_body=body
                     )
                     updated.append(res)
-                except MapperAPIError as exc:
+                except (MapperAPIError, ValueError) as exc:
                     errors.append(
                         {"index": idx, "factory_id_or_query": query, "error": str(exc)}
                     )
@@ -1359,8 +1494,8 @@ def execute_tool(
             raw_snap = arguments.get("source_snapshot_id")
             if raw_snap is not None:
                 try:
-                    snap_id = int(raw_snap)
-                except (TypeError, ValueError):
+                    snap_id = _parse_int(raw_snap, field_name="source_snapshot_id")
+                except ValueError:
                     return "source_snapshot_id must be an integer.", True
             else:
                 health = client.request_json("GET", "/api/health")
@@ -1370,7 +1505,7 @@ def execute_tool(
                         "source_snapshot_id was omitted and no active snapshot is loaded.",
                         True,
                     )
-                snap_id = int(active_snap)
+                snap_id = _parse_int(active_snap, field_name="active_snapshot_id")
 
             payload: dict[str, Any] = {
                 "title": title,
@@ -1400,8 +1535,8 @@ def execute_tool(
             if "proposal_id" not in arguments or arguments["proposal_id"] is None:
                 return "proposal_id is required.", True
             try:
-                proposal_id = int(arguments["proposal_id"])
-            except (TypeError, ValueError):
+                proposal_id = _parse_int(arguments["proposal_id"], field_name="proposal_id")
+            except ValueError:
                 return "proposal_id must be an integer.", True
             body: dict[str, Any] = {"status": "dismissed"}
             if arguments.get("reason") is not None:
@@ -1414,7 +1549,7 @@ def execute_tool(
             return json.dumps(data, indent=2), False
 
         return f"Unknown tool: {name}", True
-    except MapperAPIError as exc:
+    except (MapperAPIError, ValueError) as exc:
         return str(exc), True
 
 
@@ -1520,9 +1655,20 @@ def run_stdio_server(
             stdout.flush()
             continue
 
-        response = handle_jsonrpc_message(message, api)
+        try:
+            response = handle_jsonrpc_message(message, api)
+        except Exception as exc:
+            req_id = message.get("id") if isinstance(message, dict) else None
+            response = _jsonrpc_error(req_id, -32603, f"Internal error: {exc}")
         if response is not None:
-            stdout.write(json.dumps(response) + "\n")
+            try:
+                encoded = json.dumps(response, allow_nan=False)
+            except (TypeError, ValueError) as exc:
+                req_id = message.get("id") if isinstance(message, dict) else None
+                encoded = json.dumps(
+                    _jsonrpc_error(req_id, -32603, f"Internal serialization error: {exc}")
+                )
+            stdout.write(encoded + "\n")
             stdout.flush()
 
 

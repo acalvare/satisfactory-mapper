@@ -26,6 +26,7 @@ from app.analysis.trains import (
 )
 from app.api._mock_loader import load_mock_bundle
 from app.infra import auth as infra_auth
+from app.parser.domain_extract import short_class_name
 from app.schemas import (
     EventPayload,
     ExportAuditListResponse,
@@ -115,25 +116,156 @@ def _get_latest_snapshot_id(rt: Any) -> int | None:
 
 
 def _get_simulation_clock(rt: Any, world: Any) -> tuple[int, int | None, bool]:
-    """Return `(play_duration_sec, delta_play_sec, simulation_paused)` from snapshots/header."""
+    """Return `(play_duration_sec, delta_play_sec, simulation_paused)` relative to active_snapshot_id."""
     header = getattr(world, "header", None)
     play_duration_sec = int(getattr(header, "play_duration_seconds", 0) or 0)
     delta_play_sec: int | None = None
 
     db = getattr(rt, "db", None)
     if db is not None and callable(getattr(db, "list_snapshots", None)):
-        snaps = db.list_snapshots(limit=2)
+        snaps = db.list_snapshots(limit=500)
         if snaps:
-            if play_duration_sec == 0 and snaps[0].get("play_duration_sec") is not None:
-                play_duration_sec = int(snaps[0]["play_duration_sec"])
-            if len(snaps) >= 2:
-                cur_play = int(snaps[0].get("play_duration_sec") or play_duration_sec)
-                prev_play = int(snaps[1].get("play_duration_sec") or 0)
-                play_duration_sec = cur_play
-                delta_play_sec = cur_play - prev_play
+            ordered = sorted(
+                snaps,
+                key=lambda s: (int(s.get("play_duration_sec") or 0), int(s.get("id") or 0)),
+                reverse=True,
+            )
+            active_id = getattr(rt, "active_snapshot_id", None)
+            cur_idx: int | None = None
+            if active_id is not None:
+                for idx, s in enumerate(ordered):
+                    if int(s.get("id") or 0) == int(active_id):
+                        cur_idx = idx
+                        break
+            if cur_idx is None:
+                cur_idx = 0
+
+            cur_snap = ordered[cur_idx]
+            cur_play_raw = cur_snap.get("play_duration_sec")
+            if cur_play_raw is not None:
+                cur_play = int(cur_play_raw)
+                if cur_play > 0 or play_duration_sec == 0:
+                    play_duration_sec = cur_play
+            if cur_idx + 1 < len(ordered):
+                prev_snap = ordered[cur_idx + 1]
+                prev_play = int(prev_snap.get("play_duration_sec") or 0)
+                delta_play_sec = play_duration_sec - prev_play
 
     simulation_paused = delta_play_sec == 0
     return play_duration_sec, delta_play_sec, simulation_paused
+
+
+def _validate_requested_snapshot_id(rt: Any, snapshot_id: int) -> None:
+    """Reject nonexistent source_snapshot_id when the snapshot DB is available."""
+    db = getattr(rt, "db", None)
+    if db is None:
+        return
+    if snapshot_id <= 0 or db.get_snapshot(snapshot_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Source snapshot not found: {snapshot_id}",
+        )
+
+
+def _resolve_active_base_snapshot_id(rt: Any, fallback_snapshot_id: int) -> int:
+    """Return the active snapshot ID corresponding to `rt.world`."""
+    active_id = getattr(rt, "active_snapshot_id", None)
+    if active_id is not None and int(active_id) > 0:
+        return int(active_id)
+    latest_id = _get_latest_snapshot_id(rt)
+    if latest_id is not None and latest_id > 0:
+        return latest_id
+    return fallback_snapshot_id
+
+
+def _name_is_legacy(name: str | None) -> bool:
+    low = (name or "").strip().lower()
+    return "legacy" in low or "obsolete" in low
+
+
+def _compute_legacy_station_keys(
+    factories_result: Any,
+    stations: list[Any],
+) -> set[str]:
+    """Return station identifiers belonging exclusively to legacy factories or legacy-named stations."""
+    legacy_factory_ids: set[str] = set()
+    legacy_factory_station_keys: set[str] = set()
+    active_factory_station_keys: set[str] = set()
+
+    if factories_result is not None:
+        all_facs = (
+            getattr(factories_result, "all_factories", None)
+            or getattr(factories_result, "factories", None)
+            or getattr(factories_result, "summaries", None)
+            or []
+        )
+        for fac in all_facs:
+            fid = str(getattr(fac, "factory_id", "") or "")
+            is_leg = bool(getattr(fac, "is_legacy", False))
+            if is_leg and fid:
+                legacy_factory_ids.add(fid)
+            bucket = legacy_factory_station_keys if is_leg else active_factory_station_keys
+            for attr in ("attached_station_ids", "serving_stations"):
+                for sk in getattr(fac, attr, None) or []:
+                    if sk:
+                        s = str(sk)
+                        bucket.add(s)
+                        bucket.add(short_class_name(s))
+
+        st_to_fac = getattr(factories_result, "station_to_factory", None) or {}
+        for sk, fid in st_to_fac.items():
+            if not sk or not fid:
+                continue
+            s = str(sk)
+            bucket = (
+                legacy_factory_station_keys
+                if str(fid) in legacy_factory_ids
+                else active_factory_station_keys
+            )
+            bucket.add(s)
+            bucket.add(short_class_name(s))
+
+    legacy_station_keys: set[str] = set()
+    for st in stations:
+        keys = [
+            k
+            for k in (
+                getattr(st, "station_id", None),
+                getattr(st, "actor_id", None),
+                getattr(st, "identifier_path", None),
+                short_class_name(str(getattr(st, "actor_id", "") or "")),
+            )
+            if k
+        ]
+        pfid = getattr(st, "parent_factory_id", None)
+        is_legacy_station = (
+            _name_is_legacy(getattr(st, "name", None))
+            or _name_is_legacy(getattr(st, "raw_name", None))
+            or (pfid is not None and str(pfid) in legacy_factory_ids)
+            or (
+                any(k in legacy_factory_station_keys for k in keys)
+                and not any(k in active_factory_station_keys for k in keys)
+            )
+        )
+        if is_legacy_station:
+            legacy_station_keys.update(keys)
+
+    return legacy_station_keys
+
+
+def _train_is_legacy(tr: Any, legacy_station_keys: set[str]) -> bool:
+    """Return True if a train is legacy-named or visits only legacy stations."""
+    if _name_is_legacy(getattr(tr, "name", None)):
+        return True
+    stops = list(getattr(tr, "stops", None) or [])
+    if not stops or not legacy_station_keys:
+        return False
+    for stop in stops:
+        sid = str(getattr(stop, "station_id", "") or "")
+        ipath = str(getattr(stop, "station_identifier_path", "") or "")
+        if sid not in legacy_station_keys and ipath not in legacy_station_keys:
+            return False
+    return True
 
 
 def _get_preview_guardrail_context(rt: Any, world: Any) -> dict[str, Any]:
@@ -214,7 +346,10 @@ def _find_train(analysis: TrainAnalysisResult, train_id: str) -> TrainDetail | N
 
 
 @router.get("/trains", response_model=TrainListResponse)
-async def list_trains(plan_only: bool = Query(default=False)) -> TrainListResponse:
+async def list_trains(
+    plan_only: bool = Query(default=False),
+    hide_legacy: bool = Query(default=False),
+) -> TrainListResponse:
     rt = _get_runtime()
     world = getattr(rt, "world", None)
     if world is None:
@@ -224,24 +359,34 @@ async def list_trains(plan_only: bool = Query(default=False)) -> TrainListRespon
     analysis = _get_or_build_trains_analysis(rt, world)
     snap_id, save_hash = _get_snapshot_id_and_hash(rt, world)
     trains_list = list(analysis.trains)
-    if plan_only:
+    if plan_only or hide_legacy:
         get_facs = getattr(rt, "get_factories", None)
-        factories_res = get_facs(hide_legacy=False) if callable(get_facs) else getattr(rt, "factories", None)
-        plan_compare = (
-            rt.get_plan_compare()
-            if getattr(rt, "plan", None) is not None and callable(getattr(rt, "get_plan_compare", None))
-            else None
+        factories_res = (
+            get_facs(hide_legacy=False) if callable(get_facs) else getattr(rt, "factories", None)
         )
-        scope = compute_plan_scope(
-            factories_res,
-            trains_result=analysis,
-            plan_compare=plan_compare,
-        )
-        trains_list = [
-            tr
-            for tr in trains_list
-            if tr.train_id in scope.train_ids or tr.actor_id in scope.train_ids
-        ]
+        if hide_legacy:
+            legacy_station_keys = _compute_legacy_station_keys(factories_res, analysis.stations)
+            trains_list = [
+                tr for tr in trains_list if not _train_is_legacy(tr, legacy_station_keys)
+            ]
+        if plan_only:
+            plan_compare = (
+                rt.get_plan_compare()
+                if getattr(rt, "plan", None) is not None
+                and callable(getattr(rt, "get_plan_compare", None))
+                else None
+            )
+            scope = compute_plan_scope(
+                factories_res,
+                trains_result=analysis,
+                plan_compare=plan_compare,
+            )
+            trains_list = [
+                tr
+                for tr in trains_list
+                if (tr.train_id in scope.train_ids or tr.actor_id in scope.train_ids)
+                and not _name_is_legacy(tr.name)
+            ]
     summaries = [
         TrainSummary.model_validate(tr.model_dump(include=set(TrainSummary.model_fields.keys())))
         for tr in trains_list
@@ -292,17 +437,55 @@ async def get_train_detail(
 
 
 @router.get("/stations", response_model=StationListResponse)
-async def list_stations() -> StationListResponse:
+async def list_stations(
+    hide_legacy: bool = Query(default=False),
+    plan_only: bool = Query(default=False),
+) -> StationListResponse:
     rt = _get_runtime()
     world = getattr(rt, "world", None)
     if world is None:
         return StationListResponse.model_validate(load_mock_bundle("trains")["stations_list"])
     analysis = _get_or_build_trains_analysis(rt, world)
     snap_id, save_hash = _get_snapshot_id_and_hash(rt, world)
+    stations_list = list(analysis.stations)
+    if hide_legacy or plan_only:
+        get_facs = getattr(rt, "get_factories", None)
+        factories_res = (
+            get_facs(hide_legacy=False) if callable(get_facs) else getattr(rt, "factories", None)
+        )
+        if hide_legacy:
+            legacy_station_keys = _compute_legacy_station_keys(factories_res, analysis.stations)
+            stations_list = [
+                st
+                for st in stations_list
+                if st.station_id not in legacy_station_keys
+                and st.actor_id not in legacy_station_keys
+                and (not st.identifier_path or st.identifier_path not in legacy_station_keys)
+            ]
+        if plan_only:
+            plan_compare = (
+                rt.get_plan_compare()
+                if getattr(rt, "plan", None) is not None
+                and callable(getattr(rt, "get_plan_compare", None))
+                else None
+            )
+            scope = compute_plan_scope(
+                factories_res,
+                trains_result=analysis,
+                plan_compare=plan_compare,
+            )
+            stations_list = [
+                st
+                for st in stations_list
+                if (st.parent_factory_id and str(st.parent_factory_id) in scope.factory_ids)
+                or st.station_id in scope.station_keys
+                or st.actor_id in scope.station_keys
+                or (st.identifier_path and st.identifier_path in scope.station_keys)
+            ]
     return StationListResponse(
         snapshot_id=snap_id,
         save_hash=save_hash,
-        stations=analysis.stations,
+        stations=stations_list,
     )
 
 
@@ -417,8 +600,10 @@ async def preview_patch(body: PatchPreviewRequest) -> PatchPreviewResponse:
 
     rt = _get_runtime()
     world = _require_loaded_world(rt)
+    _validate_requested_snapshot_id(rt, body.source_snapshot_id)
     latest_id = _get_latest_snapshot_id(rt)
-    base_ts = _get_base_save_timestamp(rt, world, body.source_snapshot_id)
+    active_base_id = _resolve_active_base_snapshot_id(rt, body.source_snapshot_id)
+    base_ts = _get_base_save_timestamp(rt, world, active_base_id)
     guard_ctx = _get_preview_guardrail_context(rt, world)
     try:
         return preview_patches(
@@ -772,8 +957,11 @@ async def export_patch(body: PatchExportRequest) -> PatchExportResponse:
 
     rt = _get_runtime()
     world = _require_loaded_world(rt)
+    _validate_requested_snapshot_id(rt, body.source_snapshot_id)
     latest_id = _get_latest_snapshot_id(rt)
-    base_ts = _get_base_save_timestamp(rt, world, body.source_snapshot_id)
+    active_base_id = _resolve_active_base_snapshot_id(rt, body.source_snapshot_id)
+    base_ts = _get_base_save_timestamp(rt, world, active_base_id)
+    guard_ctx = _get_preview_guardrail_context(rt, world)
 
     exports_dir = Path(rt.settings.exports_dir)
     source_save_path = getattr(rt, "source_save_path", None) or getattr(world, "path", None)
@@ -791,7 +979,9 @@ async def export_patch(body: PatchExportRequest) -> PatchExportResponse:
             exports_dir=exports_dir,
             source_save_path=Path(source_save_path),
             latest_snapshot_id=latest_id,
+            active_snapshot_id=active_base_id,
             base_save_timestamp=base_ts,
+            **guard_ctx,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -801,7 +991,7 @@ async def export_patch(body: PatchExportRequest) -> PatchExportResponse:
 
     db = getattr(rt, "db", None)
     if db is not None:
-        snap_id = body.source_snapshot_id
+        snap_id = active_base_id
         if snap_id <= 0 or db.get_snapshot(snap_id) is None:
             fallback_id = _get_latest_snapshot_id(rt)
             if fallback_id is not None:
@@ -818,10 +1008,13 @@ async def export_patch(body: PatchExportRequest) -> PatchExportResponse:
                 summary={
                     "operations_count": len(body.operations),
                     "diffs_count": len(result.diffs),
+                    "requested_source_snapshot_id": body.source_snapshot_id,
                     "verification_checks": [c.model_dump() for c in result.verification_checks],
                 },
             )
-            result = result.model_copy(update={"export_id": export_id})
+            result = result.model_copy(
+                update={"export_id": export_id, "source_snapshot_id": snap_id}
+            )
 
     broadcaster = getattr(rt, "broadcast_event", None)
     if callable(broadcaster):

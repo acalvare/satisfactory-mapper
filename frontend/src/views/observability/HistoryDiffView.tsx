@@ -19,9 +19,10 @@ import {
 } from 'lucide-react';
 import {
   api,
-  getStoredApiKey,
+  type FixProofMetric,
   type HistoryDiffResponse,
   type HistoryTrendsResponse,
+  type RecentFixesResponse,
   type SnapshotSummary,
 } from '../../api/client';
 import { useAppStore } from '../../store';
@@ -41,53 +42,6 @@ interface TrendSeries {
   dashed?: boolean;
 }
 
-interface FixProofMetric {
-  label: string;
-  before_value: string;
-  after_value: string;
-  delta_text: string;
-  unit?: string;
-  improved: boolean;
-}
-
-interface ResolvedFixProof {
-  fingerprint: string;
-  code: string;
-  category: string;
-  severity: 'critical' | 'warning' | 'info';
-  title: string;
-  related_factory_id?: string | null;
-  factory_name?: string | null;
-  last_seen_snapshot_id: number;
-  resolved_at_snapshot_id: number;
-  last_seen_timestamp: string;
-  resolved_at_timestamp: string;
-  play_duration_delta_sec: number;
-  metrics: FixProofMetric[];
-}
-
-interface TopologyEditEvent {
-  factory_id: string;
-  factory_name: string;
-  before_snapshot_id: number;
-  after_snapshot_id: number;
-  detected_at_timestamp: string;
-  play_duration_delta_sec: number;
-  change_summary: string;
-  machine_delta: number;
-  pipe_delta: number;
-  generator_delta: number;
-  circuits_changed: boolean;
-  impact_metrics: FixProofMetric[];
-}
-
-interface RecentFixesResponse {
-  current_snapshot_id: number | null;
-  compared_snapshots: number;
-  resolved_fixes: ResolvedFixProof[];
-  recent_edits: TopologyEditEvent[];
-}
-
 function formatElapsedPlaytime(deltaSec: number): string {
   const safe = Math.max(0, Math.round(Number.isFinite(deltaSec) ? deltaSec : 0));
   if (safe < 60) return '<1m ago';
@@ -96,30 +50,6 @@ function formatElapsedPlaytime(deltaSec: number): string {
   const hrs = Math.floor(totalMins / 60);
   const mins = totalMins % 60;
   return mins > 0 ? `~${hrs}h ${mins}m ago` : `~${hrs}h ago`;
-}
-
-async function fetchRecentFixes(signal?: AbortSignal): Promise<RecentFixesResponse | null> {
-  try {
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    const apiKey = getStoredApiKey().trim();
-    if (apiKey) headers['X-API-Key'] = apiKey;
-    const res = await fetch('/api/history/recent-fixes?window_snapshots=12&limit=25', {
-      headers,
-      signal,
-    });
-    if (!res.ok) return null;
-    const payload = (await res.json()) as Partial<RecentFixesResponse>;
-    return {
-      current_snapshot_id:
-        typeof payload.current_snapshot_id === 'number' ? payload.current_snapshot_id : null,
-      compared_snapshots:
-        typeof payload.compared_snapshots === 'number' ? payload.compared_snapshots : 0,
-      resolved_fixes: Array.isArray(payload.resolved_fixes) ? payload.resolved_fixes : [],
-      recent_edits: Array.isArray(payload.recent_edits) ? payload.recent_edits : [],
-    };
-  } catch {
-    return null;
-  }
 }
 
 function SvgTrendChart({
@@ -291,6 +221,8 @@ function formatSigned(val: number, digits = 1, suffix = ''): string {
 
 export function HistoryDiffView() {
   const dataVersion = useAppStore((s) => s.dataVersion);
+  const hideLegacy = useAppStore((s) => s.hideLegacy);
+  const planOnly = useAppStore((s) => s.planOnly);
   const fromId = useAppStore((s) => s.historyFromSnapshotId);
   const toId = useAppStore((s) => s.historyToSnapshotId);
   const setHistoryCompareIds = useAppStore((s) => s.setHistoryCompareIds);
@@ -318,7 +250,17 @@ export function HistoryDiffView() {
         const [trendsRes, snapRes, recentFixesRes] = await Promise.all([
           api.getHistoryTrends(signal),
           api.listSnapshots(signal),
-          fetchRecentFixes(signal),
+          api
+            .getRecentFixes(
+              {
+                window_snapshots: 12,
+                limit: 25,
+                hide_legacy: hideLegacy,
+                plan_only: planOnly,
+              },
+              signal,
+            )
+            .catch(() => null),
         ]);
         setTrends(trendsRes);
         if (recentFixesRes) {
@@ -346,7 +288,7 @@ export function HistoryDiffView() {
         if (!signal?.aborted) setLoading(false);
       }
     },
-    [fromId, toId, setHistoryCompareIds],
+    [fromId, toId, setHistoryCompareIds, hideLegacy, planOnly],
   );
 
   useEffect(() => {
@@ -1111,33 +1053,38 @@ export function HistoryDiffView() {
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-[#162030]">
-                              {(diff.item_deltas ?? []).map((item) => (
-                                <tr key={item.item_class}>
-                                  <td className="px-3 py-2 font-medium text-slate-200">
-                                    {item.display_name}
-                                  </td>
-                                  <td
-                                    className={`cad-num px-2 py-2 text-right ${
-                                      item.live_prod_delta > 0
-                                        ? 'text-emerald-400'
-                                        : item.live_prod_delta < 0
-                                          ? 'text-rose-400'
-                                          : 'text-slate-400'
-                                    }`}
-                                  >
-                                    {formatSigned(item.live_prod_delta, 1)}
-                                  </td>
-                                  <td className="cad-num px-2 py-2 text-right text-sky-300">
-                                    {formatSigned(item.live_cons_delta, 1)}
-                                  </td>
-                                  <td className="cad-num px-3 py-2 text-right text-slate-300">
-                                    {formatSigned(
-                                      item.stored_delta,
-                                      item.unit === 'm3/min' ? 1 : 0,
-                                    )}
-                                  </td>
-                                </tr>
-                              ))}
+                              {(diff.item_deltas ?? []).map((item) => {
+                                const isFluid = item.unit === 'm3/min';
+                                const rateSuffix = isFluid ? ' m3/m' : '/m';
+                                return (
+                                  <tr key={item.item_class}>
+                                    <td className="px-3 py-2 font-medium text-slate-200">
+                                      {item.display_name}
+                                    </td>
+                                    <td
+                                      className={`cad-num px-2 py-2 text-right ${
+                                        item.live_prod_delta > 0
+                                          ? 'text-emerald-400'
+                                          : item.live_prod_delta < 0
+                                            ? 'text-rose-400'
+                                            : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {formatSigned(item.live_prod_delta, 1, rateSuffix)}
+                                    </td>
+                                    <td className="cad-num px-2 py-2 text-right text-sky-300">
+                                      {formatSigned(item.live_cons_delta, 1, rateSuffix)}
+                                    </td>
+                                    <td className="cad-num px-3 py-2 text-right text-slate-300">
+                                      {formatSigned(
+                                        item.stored_delta,
+                                        isFluid ? 1 : 0,
+                                        isFluid ? ' m3' : '',
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
                             </tbody>
                           </table>
                         </div>

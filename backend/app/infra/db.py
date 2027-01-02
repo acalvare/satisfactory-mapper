@@ -241,6 +241,15 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON snapshot_train_runtime (train_id, snapshot_id);
         """,
     ),
+    (
+        6,
+        """
+        CREATE TABLE IF NOT EXISTS snapshot_train_snapshots (
+            snapshot_id INTEGER PRIMARY KEY REFERENCES snapshots(id) ON DELETE CASCADE,
+            payload_json TEXT NOT NULL DEFAULT '{}'
+        );
+        """,
+    ),
 ]
 
 
@@ -300,6 +309,16 @@ class Database:
                     (version, _utc_now_iso()),
                 )
                 applied_now.append(version)
+
+            # Safe idempotent column migration for snapshot_train_metrics.stop_count
+            cols = {
+                str(row["name"])
+                for row in conn.execute("PRAGMA table_info(snapshot_train_metrics)").fetchall()
+            }
+            if cols and "stop_count" not in cols:
+                conn.execute(
+                    "ALTER TABLE snapshot_train_metrics ADD COLUMN stop_count INTEGER NOT NULL DEFAULT 0"
+                )
         return applied_now
 
     # ------------------------------------------------------------------
@@ -397,6 +416,37 @@ class Database:
                 (limit,),
             ).fetchall()
             return [self._row_to_snapshot(r) for r in rows]
+
+    def list_snapshots_by_play_duration(self, limit: int = 100) -> list[dict[str, Any]]:
+        """List snapshots ordered by in-game play_duration_sec DESC, id DESC."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM snapshots ORDER BY play_duration_sec DESC, id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [self._row_to_snapshot(r) for r in rows]
+
+    def get_previous_snapshot(self, snapshot_id: int) -> dict[str, Any] | None:
+        """Return the chronologically preceding snapshot ordered by play_duration_sec DESC, id DESC."""
+        target = self.get_snapshot(snapshot_id)
+        if target is None:
+            return None
+        cur_play = int(target.get("play_duration_sec", 0))
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM snapshots
+                WHERE id != ?
+                  AND (
+                      play_duration_sec < ?
+                      OR (play_duration_sec = ? AND id < ?)
+                  )
+                ORDER BY play_duration_sec DESC, id DESC
+                LIMIT 1
+                """,
+                (int(snapshot_id), cur_play, cur_play, int(snapshot_id)),
+            ).fetchone()
+            return self._row_to_snapshot(row) if row else None
 
     def update_snapshot_totals(
         self,
@@ -849,8 +899,8 @@ class Database:
                 INSERT INTO snapshot_train_metrics (
                     snapshot_id, train_id, train_name, loop_distance_m,
                     est_loop_min, total_load_delta_rate, total_unload_delta_rate,
-                    max_car_fill_pct, issue_count, stalled_inferred
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    max_car_fill_pct, issue_count, stalled_inferred, stop_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -872,6 +922,7 @@ class Database:
                         float(r.get("max_car_fill_pct", 0.0)),
                         int(r.get("issue_count", 0)),
                         1 if r.get("stalled_inferred", False) else 0,
+                        int(r.get("stop_count", 0)),
                     )
                     for r in rows
                 ],
@@ -891,8 +942,77 @@ class Database:
             for row in rows:
                 d = dict(row)
                 d["stalled_inferred"] = bool(d["stalled_inferred"])
+                d["stop_count"] = int(d.get("stop_count", 0) or 0)
                 result.append(d)
             return result
+
+    def save_train_snapshot_payload(
+        self, snapshot_id: int, payload: dict[str, Any]
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO snapshot_train_snapshots (snapshot_id, payload_json)
+                VALUES (?, ?)
+                ON CONFLICT(snapshot_id) DO UPDATE SET
+                    payload_json = excluded.payload_json
+                """,
+                (int(snapshot_id), _dumps(payload)),
+            )
+
+    def get_train_snapshot_payload(self, snapshot_id: int) -> dict[str, Any] | None:
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM snapshot_train_snapshots WHERE snapshot_id = ?",
+                (int(snapshot_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                val = json.loads(row["payload_json"])
+                return val if isinstance(val, dict) else None
+            except (json.JSONDecodeError, TypeError):
+                return None
+
+    def get_previous_train_snapshot_payload(
+        self,
+        current_play_duration_sec: int,
+        *,
+        exclude_snapshot_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the train snapshot payload from the most recent earlier snapshot."""
+        with self.connect() as conn:
+            if exclude_snapshot_id is not None:
+                row = conn.execute(
+                    """
+                    SELECT ts.payload_json
+                    FROM snapshot_train_snapshots ts
+                    JOIN snapshots s ON s.id = ts.snapshot_id
+                    WHERE s.id != ? AND s.play_duration_sec < ?
+                    ORDER BY s.play_duration_sec DESC, s.id DESC
+                    LIMIT 1
+                    """,
+                    (int(exclude_snapshot_id), int(current_play_duration_sec)),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT ts.payload_json
+                    FROM snapshot_train_snapshots ts
+                    JOIN snapshots s ON s.id = ts.snapshot_id
+                    WHERE s.play_duration_sec < ?
+                    ORDER BY s.play_duration_sec DESC, s.id DESC
+                    LIMIT 1
+                    """,
+                    (int(current_play_duration_sec),),
+                ).fetchone()
+            if row is None:
+                return None
+            try:
+                val = json.loads(row["payload_json"])
+                return val if isinstance(val, dict) else None
+            except (json.JSONDecodeError, TypeError):
+                return None
 
     # ------------------------------------------------------------------
     # Snapshot Train Runtime (Multi-Snapshot Looping-Without-Docking)

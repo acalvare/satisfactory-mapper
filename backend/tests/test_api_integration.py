@@ -163,9 +163,12 @@ def test_world_map_hide_legacy_variants(integrated_env: IntegratedEnv) -> None:
     assert r_false.status_code == 200, r_false.text
     map_false = WorldMapResponse.model_validate(r_false.json())
 
+    assert len(map_false.stations) == 78
+    assert len(map_true.stations) == 76
+    assert len(map_false.trains) == 34
+    assert len(map_true.trains) < len(map_false.trains)
+
     for wm in (map_true, map_false):
-        assert len(wm.stations) == 78
-        assert len(wm.trains) == 34
         assert len(wm.resource_nodes) == 625
         assert len(wm.rail_tracks) > 100
         assert len(wm.rail_signals) == 439

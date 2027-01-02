@@ -138,6 +138,7 @@ class HealthResponse(BaseModel):
 class EventPayload(BaseModel):
     event_type: Literal[
         "snapshot_ingested",
+        "snapshot_activated",
         "alert_updated",
         "export_verified",
         "proposal_created",
@@ -479,7 +480,6 @@ class MapFactoryFootprint(BaseModel):
     blocked_outputs: list[FactoryHoverBottleneckItem] = Field(default_factory=list)
     unpowered_machines: int = 0
     paused_machines: int = 0
-    region_label: str | None = None
 
 
 class MapPowerCircuitSummary(BaseModel):
@@ -916,6 +916,7 @@ class StationOverlay3D(BaseModel):
     pos_m: list[float]
     quat: list[float]
     total_live_rate_per_min: float = 0.0
+    rate_unit: Literal["items/min", "m3/min", "mixed"] | None = None
     docked_train_id: str | None = None
     visiting_trains: list[StationVisitingTrain3D] = Field(default_factory=list)
     bays: list[StationBay3D] = Field(default_factory=list)
@@ -1638,6 +1639,8 @@ class PowerCircuitDetail(BaseModel):
     wasting_fuel_gens: int = 0
     wasted_fuel_per_min: float = 0.0
     wasted_capacity_mw: float = 0.0
+    fuel_item_name: str | None = None
+    fuel_unit: Literal["items/min", "m3/min"] | None = None
     generators: list[GeneratorSummary] = Field(default_factory=list)
     fuel_supplies: list[FuelSupplyStatus] = Field(default_factory=list)
     top_consumers: list[PowerConsumerSummary] = Field(default_factory=list)

@@ -659,9 +659,13 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
     const rawEdges = flow?.edges ?? [];
 
     const outgoingUnitByNode = new Map<string, 'items/min' | 'm3/min'>();
+    const incomingUnitByNode = new Map<string, 'items/min' | 'm3/min'>();
     for (const e of rawEdges) {
       if (!outgoingUnitByNode.has(e.source)) {
         outgoingUnitByNode.set(e.source, e.unit);
+      }
+      if (!incomingUnitByNode.has(e.target)) {
+        incomingUnitByNode.set(e.target, e.unit);
       }
     }
 
@@ -691,9 +695,10 @@ export function FactoryFlow2D({ factoryId, factoryDetail = null }: FactoryFlow2D
       const stats = recipeStatsMap.get(n.label.toLowerCase());
       const isExtractor = isExtractorFlowNode(n);
       const outUnit = outgoingUnitByNode.get(n.id);
+      const inUnit = incomingUnitByNode.get(n.id);
       const isFluidExtractor = isExtractor && isFluidExtractorNode(n, outUnit);
       const rateUnit: 'items/min' | 'm3/min' =
-        outUnit ?? (isFluidExtractor ? 'm3/min' : 'items/min');
+        outUnit ?? inUnit ?? (isFluidExtractor ? 'm3/min' : 'items/min');
       const matchedExtractors = isExtractor ? matchExtractorsForNode(n, factoryExtractors) : [];
 
       const extClockSum =

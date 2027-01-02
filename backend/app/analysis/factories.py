@@ -229,6 +229,11 @@ class PlanScope:
     actor_ids: set[str] = field(default_factory=set)
 
 
+def _is_legacy_named_train(name: str | None) -> bool:
+    low = str(name or "").lower()
+    return "obsolete" in low or "legacy" in low
+
+
 def compute_plan_scope(
     factories_result: Any | None,
     *,
@@ -242,27 +247,39 @@ def compute_plan_scope(
     `bool(factory.linked_plan_id)` OR `plan_compare` matched it to a planned factory).
     """
     scope = PlanScope()
-    if factories_result is None:
+    if factories_result is None and plan_compare is None:
         return scope
 
     plan_matched_ids: set[str] = set()
+    plan_matched_station_ids: set[str] = set()
+    plan_matched_train_ids: set[str] = set()
     if plan_compare is not None and bool(getattr(plan_compare, "plan_loaded", False)):
         for pf in getattr(plan_compare, "factories", None) or []:
             mfid = getattr(pf, "matched_factory_id", None)
             if mfid:
                 plan_matched_ids.add(str(mfid))
+        for ps in getattr(plan_compare, "stations", None) or []:
+            msid = getattr(ps, "matched_station_id", None)
+            if msid:
+                plan_matched_station_ids.add(str(msid))
+                plan_matched_station_ids.add(short_class_name(str(msid)))
+        for pt in getattr(plan_compare, "trains", None) or []:
+            for mtid in getattr(pt, "matched_train_ids", None) or []:
+                if mtid:
+                    plan_matched_train_ids.add(str(mtid))
 
     all_facs: list[Any] = []
-    if isinstance(factories_result, (list, tuple)):
-        all_facs = list(factories_result)
-    elif isinstance(factories_result, dict):
-        all_facs = list(factories_result.values())
-    else:
-        for attr in ("all_factories", "factories", "summaries"):
-            val = getattr(factories_result, attr, None)
-            if val:
-                all_facs = list(val)
-                break
+    if factories_result is not None:
+        if isinstance(factories_result, (list, tuple)):
+            all_facs = list(factories_result)
+        elif isinstance(factories_result, dict):
+            all_facs = list(factories_result.values())
+        else:
+            for attr in ("all_factories", "factories", "summaries"):
+                val = getattr(factories_result, attr, None)
+                if val:
+                    all_facs = list(val)
+                    break
 
     for fac in all_facs:
         fid = str(getattr(fac, "factory_id", "") or "")
@@ -277,16 +294,28 @@ def compute_plan_scope(
         if is_in_plan:
             scope.factory_ids.add(fid)
 
-    if not scope.factory_ids:
+    # Union matched planned stations and trains directly from plan_compare
+    scope.station_keys.update(plan_matched_station_ids)
+    scope.train_ids.update(plan_matched_train_ids)
+
+    if not scope.factory_ids and not scope.station_keys and not scope.train_ids:
         return scope
 
     # Collect actors (machines, factory members, linked extractors)
-    machine_to_factory = getattr(factories_result, "machine_to_factory", None) or {}
+    machine_to_factory = (
+        getattr(factories_result, "machine_to_factory", None) or {}
+        if factories_result is not None
+        else {}
+    )
     for aid, fid in machine_to_factory.items():
         if fid in scope.factory_ids:
             scope.actor_ids.add(str(aid))
 
-    factory_members = getattr(factories_result, "factory_members", None) or {}
+    factory_members = (
+        getattr(factories_result, "factory_members", None) or {}
+        if factories_result is not None
+        else {}
+    )
     for fid in scope.factory_ids:
         for aid in factory_members.get(fid, ()) or ():
             scope.actor_ids.add(str(aid))
@@ -313,13 +342,27 @@ def compute_plan_scope(
                 scope.station_keys.add(short_class_name(str(sid)))
 
     # Collect attached station keys from station_to_factory and trains_result.stations
-    station_to_factory = getattr(factories_result, "station_to_factory", None) or {}
+    station_to_factory = (
+        getattr(factories_result, "station_to_factory", None) or {}
+        if factories_result is not None
+        else {}
+    )
     for st_key, fid in station_to_factory.items():
         if fid in scope.factory_ids:
             scope.station_keys.add(str(st_key))
             scope.station_keys.add(short_class_name(str(st_key)))
 
+    legacy_train_ids: set[str] = set()
     if trains_result is not None:
+        for tr in getattr(trains_result, "trains", None) or []:
+            if _is_legacy_named_train(getattr(tr, "name", None)):
+                tid = str(getattr(tr, "train_id", "") or "")
+                taid = str(getattr(tr, "actor_id", "") or "")
+                if tid:
+                    legacy_train_ids.add(tid)
+                if taid:
+                    legacy_train_ids.add(taid)
+
         for st in getattr(trains_result, "stations", None) or []:
             sid = str(getattr(st, "station_id", "") or "")
             aid = str(getattr(st, "actor_id", "") or "")
@@ -339,11 +382,21 @@ def compute_plan_scope(
                 if ipath:
                     scope.station_keys.add(ipath)
                 for tid in getattr(st, "serving_train_ids", None) or []:
-                    if tid:
+                    if tid and str(tid) not in legacy_train_ids:
                         scope.train_ids.add(str(tid))
 
         # Collect trains visiting at least one station attached to an in-plan factory
         for tr in getattr(trains_result, "trains", None) or []:
+            tid = str(getattr(tr, "train_id", "") or "")
+            taid = str(getattr(tr, "actor_id", "") or "")
+            if _is_legacy_named_train(getattr(tr, "name", None)):
+                continue
+            if (tid and tid in scope.train_ids) or (taid and taid in scope.train_ids):
+                if tid:
+                    scope.train_ids.add(tid)
+                if taid:
+                    scope.train_ids.add(taid)
+                continue
             visits_plan_station = False
             for stop in getattr(tr, "stops", None) or []:
                 stop_sid = str(getattr(stop, "station_id", "") or "")
@@ -355,12 +408,13 @@ def compute_plan_scope(
                     visits_plan_station = True
                     break
             if visits_plan_station:
-                tid = str(getattr(tr, "train_id", "") or "")
-                taid = str(getattr(tr, "actor_id", "") or "")
                 if tid:
                     scope.train_ids.add(tid)
                 if taid:
                     scope.train_ids.add(taid)
+
+    if legacy_train_ids:
+        scope.train_ids.difference_update(legacy_train_ids)
 
     # Collect power circuits serving in-plan factories
     if power_result is not None:
@@ -821,19 +875,53 @@ def _count_somersloops(b: FactoryBuildingData) -> int:
 # ---------------------------------------------------------------------------
 
 
+_BIOMASS_GENERATOR_CLASSES: frozenset[str] = frozenset(
+    {
+        "Build_GeneratorBiomass_C",
+        "Build_GeneratorBiomass_Automated_C",
+        "Build_GeneratorIntegratedBiomass_C",
+    }
+)
+_BIOMASS_STANDBY_GRID_MW: float = 1000.0
+
+
+def _is_zero_power_building(
+    b: FactoryBuildingData,
+    catalog: GameCatalog | None = None,
+) -> bool:
+    """Return True for passive buildings that cannot draw grid power (e.g. FrackingExtractor)."""
+    if b.short_class == "Build_FrackingExtractor_C":
+        return True
+    if catalog is not None:
+        meta = catalog.buildings.get(b.short_class)
+        if meta is not None:
+            if meta.get("category") == "variable_manufacturer" or meta.get("has_variable_power"):
+                return False
+            if float(meta.get("power_consumption_mw", 0.0) or 0.0) <= 0.0:
+                return True
+    return False
+
+
 def _infer_unpowered_machines(
     world: SaveWorld,
     buildings: list[FactoryBuildingData],
     power_info_by_id: dict[str, PowerInfoData],
     power_info_by_outer: dict[str, PowerInfoData],
     power_circuits_arg: dict[str, Any] | None,
+    catalog: GameCatalog | None = None,
 ) -> set[str]:
     """Identify machines inferred to be unpowered due to circuit deficit or disconnection."""
     unpowered: set[str] = set()
+    zero_power_actor_ids = {
+        b.actor_id for b in buildings if _is_zero_power_building(b, catalog)
+    }
 
     # 1. Honour explicit power_circuits payload from analysis/power.py if supplied
     if isinstance(power_circuits_arg, dict):
-        direct_ids = power_circuits_arg.get("unpowered_machine_ids")
+        direct_ids = (
+            power_circuits_arg.get("unpowered_machine_ids")
+            or power_circuits_arg.get("unpowered_actor_ids")
+        )
         if direct_ids:
             unpowered.update(str(x) for x in direct_ids)
 
@@ -902,6 +990,8 @@ def _infer_unpowered_machines(
     for b in buildings:
         if b.category not in ("production", "extractor"):
             continue
+        if b.actor_id in zero_power_actor_ids:
+            continue
         if b.is_production_paused or b.is_producing:
             continue
         if b.category == "production" and not b.recipe_class:
@@ -909,12 +999,12 @@ def _infer_unpowered_machines(
         cid = actor_to_circuit.get(b.actor_id)
         if cid is None:
             # Disconnected from every power circuit while configured and not paused
-            pinfo = (power_info_by_id.get(b.power_info) if b.power_info else None) or power_info_by_outer.get(b.actor_id)
-            if pinfo is None or pinfo.target_consumption <= 0.0:
-                unpowered.add(b.actor_id)
+            # (Satisfactory serializes 0.1 MW standby mTargetConsumption even when unwired)
+            unpowered.add(b.actor_id)
         elif cid in deficit_cids or circuit_capacity.get(cid, 0.0) <= 0.0:
             unpowered.add(b.actor_id)
 
+    unpowered.difference_update(zero_power_actor_ids)
     return unpowered
 
 
@@ -1512,6 +1602,8 @@ def _build_machine_detail(
     power_info_by_id: dict[str, PowerInfoData],
     power_info_by_outer: dict[str, PowerInfoData],
     unpowered_ids: set[str],
+    *,
+    primary_grid_capacity_mw: float = 0.0,
 ) -> MachineDetail:
     recipe = _lookup_recipe(catalog, b.recipe_class)
     recipe_short = short_class_name(b.recipe_class) if b.recipe_class else None
@@ -1598,6 +1690,11 @@ def _build_machine_detail(
     elif b.category == "generator":
         if b.is_producing or b.has_fuel_cached or b.current_fuel_amount > 0.0 or (pinfo and pinfo.base_production > 0):
             status = "healthy"
+        elif b.short_class == "Build_GeneratorIntegratedBiomass_C" or (
+            b.short_class in _BIOMASS_GENERATOR_CLASSES
+            and primary_grid_capacity_mw >= _BIOMASS_STANDBY_GRID_MW
+        ):
+            status = "standby"
         else:
             status = "starving"
     elif b.is_producing and eff_5m >= 95.0:
@@ -2852,14 +2949,30 @@ def analyze_factories(
         resource_nodes=resource_nodes,
     )
 
-    # 2. Infer unpowered machines
+    # 2. Infer unpowered machines and resolve primary grid capacity
     unpowered_ids = _infer_unpowered_machines(
         world,
         buildings,
         extracted.power_info_by_id,
         extracted.power_info_by_outer,
         power_circuits,
+        catalog=catalog,
     )
+    primary_grid_capacity_mw = 0.0
+    if isinstance(power_circuits, dict) and power_circuits.get("primary_grid_capacity_mw") is not None:
+        primary_grid_capacity_mw = float(power_circuits["primary_grid_capacity_mw"] or 0.0)
+    else:
+        circ_cap: dict[int, float] = defaultdict(float)
+        for c in extract_power_circuits(world):
+            for comp in c.components:
+                actor = comp.rsplit(".", 1)[0] if "." in comp else comp
+                pinfo = extracted.power_info_by_outer.get(actor)
+                if pinfo is not None:
+                    circ_cap[c.circuit_id] += max(
+                        pinfo.base_production, pinfo.dynamic_production_capacity
+                    )
+        if circ_cap:
+            primary_grid_capacity_mw = max(circ_cap.values())
 
     # 3. Trace recipe outputs & fluid networks across belts/lifts/pipes
     belt_item_map, directed_out, directed_in, pipe_net_fluid_by_actor = _trace_belt_and_pipe_items(
@@ -3471,6 +3584,7 @@ def analyze_factories(
                 extracted.power_info_by_id,
                 extracted.power_info_by_outer,
                 unpowered_ids,
+                primary_grid_capacity_mw=primary_grid_capacity_mw,
             )
             for b in core_bldgs
         ]
@@ -3516,37 +3630,86 @@ def analyze_factories(
                             cons_max[ic] += rmax
                             cons_live[ic] += rmax * eff_ratio
             elif b.category == "generator" and not b.is_production_paused:
-                # Account for generator fuel consumption when fuel class is known
-                if b.current_fuel_class:
-                    fuel_short = short_class_name(b.current_fuel_class)
-                    fuel_meta = catalog.items.get(fuel_short)
-                    bldg_meta = catalog.buildings.get(b.short_class, {})
-                    p_mw = float(bldg_meta.get("power_consumption_mw", 0.0) or 0.0)
-                    if p_mw <= 0.0:
-                        pinfo = extracted.power_info_by_outer.get(b.actor_id)
-                        if pinfo:
-                            p_mw = max(pinfo.base_production, pinfo.dynamic_production_capacity)
-                    energy = float(fuel_meta.get("energy_value", 0.0)) if fuel_meta else 0.0
-                    if energy > 0.0 and p_mw > 0.0:
-                        # Energy is MJ per item (or MJ per liter for fluids -> *1000 for m3)
-                        is_fl = bool(fuel_meta.get("is_fluid"))
-                        mj_per_unit = energy * 1000.0 if is_fl else energy
-                        rate_per_min = (p_mw * 60.0) / mj_per_unit
+                # Account for generator fuel and supplemental water consumption
+                from app.analysis.power import (
+                    GENERATOR_SUPPLEMENTAL_WATER_M3_MIN,
+                    _compute_generator_rated_mw,
+                    _estimate_generator_fuel_demand_per_min,
+                )
+
+                clock_ratio = max(0.0, float(b.current_potential))
+                rated_mw = _compute_generator_rated_mw(b, catalog)
+                if rated_mw <= 0.0:
+                    pinfo = extracted.power_info_by_outer.get(b.actor_id)
+                    if pinfo is not None:
+                        rated_mw = max(pinfo.base_production, pinfo.dynamic_production_capacity)
+                is_active_gen = b.is_producing or md.health_status == "healthy"
+                eff_ratio = (
+                    (md.efficiency_5m / 100.0)
+                    if md.efficiency_5m > 0.0
+                    else (1.0 if is_active_gen else 0.0)
+                )
+
+                fuel_short = short_class_name(b.current_fuel_class) if b.current_fuel_class else ""
+                if not fuel_short:
+                    for inv in b.input_inventory:
+                        if inv.item_short_class and inv.item_short_class != "Desc_Water_C":
+                            fuel_short = inv.item_short_class
+                            break
+                if fuel_short and rated_mw > 0.0:
+                    rate_per_min = _estimate_generator_fuel_demand_per_min(
+                        b, catalog, fuel_short, rated_mw
+                    )
+                    if rate_per_min > 0.0:
                         cons_max[fuel_short] += rate_per_min
-                        if b.is_producing or md.health_status == "healthy":
-                            cons_live[fuel_short] += rate_per_min
+                        if is_active_gen:
+                            cons_live[fuel_short] += rate_per_min * eff_ratio
+
+                water_base = GENERATOR_SUPPLEMENTAL_WATER_M3_MIN.get(b.short_class, 0.0)
+                if water_base > 0.0 and clock_ratio > 0.0:
+                    water_max = water_base * clock_ratio
+                    cons_max["Desc_Water_C"] += water_max
+                    if is_active_gen:
+                        cons_live["Desc_Water_C"] += water_max * eff_ratio
 
         # Credit local extractors inside the factory so local ore/water cancels internal consumption
+        ext_detail_by_id = {e.actor_id: e for e in factory_extractors.get(fkey, [])}
         for ext in local_extractors:
             if ext.is_production_paused:
                 continue
-            ext_item = _infer_extractor_item(ext, pipe_net_fluid_by_actor)
+            ext_det = ext_detail_by_id.get(ext.actor_id)
+            ext_item = (
+                (ext_det.resource_class if ext_det and ext_det.resource_class else None)
+                or _infer_extractor_item(ext, pipe_net_fluid_by_actor)
+            )
             if not ext_item:
                 continue
-            bldg_meta = catalog.buildings.get(ext.short_class, {})
-            base_rate = float(bldg_meta.get("base_rate_per_min", 120.0) or 120.0)
-            rmax = base_rate * max(0.0, ext.current_potential)
-            eff_ratio = _compute_efficiency_5m(ext) / 100.0
+            if ext_det is not None and ext_det.rate_per_min > 0.0:
+                rmax = float(ext_det.rate_per_min)
+                eff_ratio = float(ext_det.live_efficiency) / 100.0
+            else:
+                base_rate, is_fl = _extractor_base_rate(ext.short_class, catalog)
+                if base_rate <= 0.0:
+                    raw_base = float(
+                        catalog.buildings.get(ext.short_class, {}).get("base_rate_per_min", 120.0)
+                        or 120.0
+                    )
+                    base_rate = (
+                        raw_base / 1000.0
+                        if (is_fl or catalog.is_fluid(ext_item) or raw_base > 1000.0)
+                        else raw_base
+                    )
+                purity_mult = (
+                    PURITY_MULTIPLIERS.get(ext_det.purity, 1.0)
+                    if ext_det is not None
+                    else 1.0
+                )
+                rate_cap = 600.0 if (is_fl or catalog.is_fluid(ext_item)) else 1200.0
+                rmax = min(
+                    rate_cap,
+                    base_rate * purity_mult * max(0.0, float(ext.current_potential)),
+                )
+                eff_ratio = _compute_efficiency_5m(ext) / 100.0
             prod_max[ext_item] += rmax
             prod_live[ext_item] += rmax * eff_ratio
 

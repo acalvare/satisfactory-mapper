@@ -79,6 +79,7 @@ from app.schemas import (
     ServerUploadRequest,
     ServerUploadResponse,
     SnapshotListResponse,
+    SnapshotSummary,
     TerrainCalibration,
     TerrainMapUploadResponse,
     Vec2M,
@@ -404,6 +405,7 @@ def _compute_factory_hover_bottlenecks(
             continue
 
         clock_ratio = max(0.0, float(getattr(b, "current_potential", 1.0) or 1.0))
+        boost_ratio = max(1.0, float(getattr(b, "current_production_boost", 1.0) or 1.0))
         eff_pct = float(getattr(m, "efficiency_5m", 0.0) or 0.0)
         is_producing = bool(getattr(b, "is_producing", False))
 
@@ -430,7 +432,7 @@ def _compute_factory_hover_bottlenecks(
                 if not ic:
                     continue
                 is_fl = _is_fluid_item(ic, prod.get("unit"))
-                per_min = float(prod.get("per_min", 0.0) or 0.0) * clock_ratio
+                per_min = float(prod.get("per_min", 0.0) or 0.0) * clock_ratio * boost_ratio
                 prod_specs.append((ic, per_min, is_fl))
         elif category == "generator":
             short_cls = str(getattr(b, "short_class", ""))
@@ -1111,6 +1113,24 @@ async def rescan_snapshots() -> RescanResponse:
     )
 
 
+@router.post(
+    "/snapshots/{snapshot_id}/activate",
+    response_model=SnapshotSummary,
+    dependencies=[Depends(require_api_key)],
+)
+async def activate_snapshot_endpoint(snapshot_id: int) -> SnapshotSummary:
+    rt = get_runtime()
+    try:
+        meta = rt.activate_snapshot(snapshot_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return _dict_to_snapshot_summary(meta, active_snapshot_id=rt.active_snapshot_id)
+
+
 @router.get("/world/map", response_model=WorldMapResponse)
 async def get_world_map(
     hide_legacy: bool = Query(default=True),
@@ -1142,9 +1162,22 @@ async def get_world_map(
         ys.append(y)
         return Vec2M(x=round(x, 2), y=round(y, 2))
 
-    # 1. Rail tracks & signals (prefer RailGraph if available, else domain_extract)
+    # 1. Resolve factories, power, and plan scope upfront so corridor heatmap and
+    # legacy/plan_only filtering apply consistently across tracks, stations, and trains
     rg = rt.get_rail_graph()
     trains_res = rt.get_trains()
+    factories_res = rt.get_factories(hide_legacy=hide_legacy)
+    all_factories_res = rt.get_factories(hide_legacy=False) if hide_legacy else factories_res
+    power_res = rt.get_power()
+    plan_compare = rt.get_plan_compare() if rt.plan is not None else None
+    plan_scope = compute_plan_scope(
+        all_factories_res,
+        trains_result=trains_res,
+        power_result=power_res,
+        plan_compare=plan_compare,
+    )
+    in_plan_factory_count = len(plan_scope.factory_ids)
+
     map_tracks: list[MapRailTrack] = []
     map_signals: list[MapRailSignal] = []
 
@@ -1152,7 +1185,12 @@ async def get_world_map(
         heatmap: dict[str, int] = {}
         if trains_res is not None and hasattr(rg, "compute_corridor_heatmap"):
             try:
-                heatmap = rg.compute_corridor_heatmap(trains_res.trains)
+                heatmap_trains = (
+                    [tr for tr in trains_res.trains if tr.train_id in plan_scope.train_ids]
+                    if plan_only
+                    else trains_res.trains
+                )
+                heatmap = rg.compute_corridor_heatmap(heatmap_trains)
             except Exception:
                 heatmap = {}
         for trk in rg.get_map_tracks():
@@ -1306,19 +1344,8 @@ async def get_world_map(
                 )
             )
 
-    # 3. Factory footprints + plan scope
+    # 3. Factory footprints
     map_factories: list[MapFactoryFootprint] = []
-    factories_res = rt.get_factories(hide_legacy=hide_legacy)
-    all_factories_res = rt.get_factories(hide_legacy=False) if hide_legacy else factories_res
-    power_res = rt.get_power()
-    plan_compare = rt.get_plan_compare() if rt.plan is not None else None
-    plan_scope = compute_plan_scope(
-        all_factories_res,
-        trains_result=trains_res,
-        power_result=power_res,
-        plan_compare=plan_compare,
-    )
-    in_plan_factory_count = len(plan_scope.factory_ids)
 
     if factories_res is not None:
         details_by_id = {
@@ -1445,6 +1472,96 @@ async def get_world_map(
                     paused_machines=paused_machines,
                 )
             )
+
+    if hide_legacy:
+        legacy_fids: set[str] = set()
+        active_fids: set[str] = set()
+        station_legacy_links: dict[str, set[str]] = defaultdict(set)
+        station_active_links: dict[str, set[str]] = defaultdict(set)
+        if all_factories_res is not None:
+            for s in getattr(all_factories_res, "summaries", []) or []:
+                if s.is_legacy:
+                    legacy_fids.add(s.factory_id)
+                else:
+                    active_fids.add(s.factory_id)
+                for raw_sid in (
+                    list(getattr(s, "attached_station_ids", None) or [])
+                    + list(getattr(s, "serving_stations", None) or [])
+                ):
+                    if not raw_sid:
+                        continue
+                    for sk in (str(raw_sid), short_class_name(str(raw_sid))):
+                        if s.is_legacy:
+                            station_legacy_links[sk].add(s.factory_id)
+                        else:
+                            station_active_links[sk].add(s.factory_id)
+            st_to_fac = getattr(all_factories_res, "station_to_factory", None) or {}
+            for raw_sid, fid in st_to_fac.items():
+                for sk in (str(raw_sid), short_class_name(str(raw_sid))):
+                    if fid in legacy_fids:
+                        station_legacy_links[sk].add(str(fid))
+                    elif fid in active_fids:
+                        station_active_links[sk].add(str(fid))
+
+        def _is_legacy_name(text: str | None) -> bool:
+            low = str(text or "").lower()
+            return "legacy" in low or "obsolete" in low
+
+        legacy_station_keys: set[str] = set()
+        filtered_stations: list[MapTrainStation] = []
+        for st in map_stations:
+            sid_short = short_class_name(st.station_id)
+            has_legacy_fac = (
+                (st.parent_factory_id is not None and st.parent_factory_id in legacy_fids)
+                or bool(station_legacy_links.get(st.station_id))
+                or bool(station_legacy_links.get(sid_short))
+            )
+            has_active_fac = (
+                (st.parent_factory_id is not None and st.parent_factory_id in active_fids)
+                or bool(station_active_links.get(st.station_id))
+                or bool(station_active_links.get(sid_short))
+            )
+            is_leg_st = _is_legacy_name(st.name) or _is_legacy_name(st.raw_name) or (
+                has_legacy_fac and not has_active_fac
+            )
+            if is_leg_st:
+                legacy_station_keys.add(st.station_id)
+                legacy_station_keys.add(sid_short)
+            else:
+                filtered_stations.append(st)
+        map_stations = filtered_stations
+
+        # Map station identifier_paths for legacy stations from trains_res
+        if trains_res is not None:
+            for st_det in getattr(trains_res, "stations", None) or []:
+                sid = str(getattr(st_det, "station_id", "") or "")
+                aid = str(getattr(st_det, "actor_id", "") or "")
+                ipath = str(getattr(st_det, "identifier_path", "") or "")
+                if sid in legacy_station_keys or short_class_name(aid) in legacy_station_keys:
+                    if ipath:
+                        legacy_station_keys.add(ipath)
+                    if aid:
+                        legacy_station_keys.add(aid)
+
+        stops_by_train_id: dict[str, list[Any]] = {}
+        if trains_res is not None:
+            for tr_det in getattr(trains_res, "trains", None) or []:
+                stops_by_train_id[str(tr_det.train_id)] = list(getattr(tr_det, "stops", None) or [])
+
+        filtered_trains: list[MapActiveTrain] = []
+        for tr in map_trains:
+            if _is_legacy_name(tr.name):
+                continue
+            tr_stops = stops_by_train_id.get(tr.train_id) or []
+            if tr_stops and all(
+                (str(getattr(s, "station_id", "") or "") in legacy_station_keys)
+                or (str(getattr(s, "station_identifier_path", "") or "") in legacy_station_keys)
+                or _is_legacy_name(getattr(s, "station_name", None))
+                for s in tr_stops
+            ):
+                continue
+            filtered_trains.append(tr)
+        map_trains = filtered_trains
 
     if plan_only:
         map_stations = [

@@ -657,7 +657,9 @@ def _entity_display_name(
             .replace(" disconnected from grid", "")
             .strip()
         )
-        return f"{base_label} (#{short_id})" if base_label else short_id
+        if short_id.isdigit():
+            return f"{base_label} (#{short_id})" if base_label else f"#{short_id}"
+        return base_label or alert.entity_id
     if ":" in alert.title:
         return alert.title.split(":", 1)[0].strip()
     return alert.entity_id

@@ -366,6 +366,9 @@ class AppRuntime:
         self._rail_graph_cache: Any | None = None
         self._trains_cache: Any | None = None
         self._power_cache: PowerAnalysisResult | None = None
+        self._resolving_power_factories: bool = False
+        self._train_snapshots_by_id: dict[int, dict[str, Any]] = {}
+        self.prev_train_snapshot: dict[str, Any] | None = None
         self._balance_cache: dict[bool, BalanceAnalysisResult] = {}
         self._resources_cache: ResourcesAuditResponse | None = None
         self._alerts_cache: dict[tuple[bool, bool], AlertListResponse] = {}
@@ -606,8 +609,9 @@ class AppRuntime:
         self.invalidate_analysis_cache()
 
         # Run core observability analyses and persist snapshot metrics to SQLite
-        power_res = self.get_power()
+        # Compute factories first (with initial power pass) so power_res has real factory_ids
         factories_res = self.get_factories(hide_legacy=False)
+        power_res = self.get_power()
         trains_res = self.get_trains()
         balance_res = self.get_balance(hide_legacy=False)
         alerts_res = self.get_alerts(hide_legacy=True, include_muted=False)
@@ -655,7 +659,9 @@ class AppRuntime:
                 or getattr(factories_res, "factories", None)
                 or []
             )
-            factory_count = len(summaries)
+            factory_count = sum(
+                1 for f in summaries if not bool(getattr(f, "is_legacy", False))
+            )
             self.db.save_factory_metrics(
                 snap_id,
                 [
@@ -694,6 +700,7 @@ class AppRuntime:
                         "max_car_fill_pct": t.max_car_fill_pct,
                         "issue_count": t.issue_count,
                         "stalled_inferred": t.stalled_inferred,
+                        "stop_count": len(t.stops),
                     }
                     for t in tr_list
                 ],
@@ -701,6 +708,10 @@ class AppRuntime:
             self.db.save_snapshot_train_runtime(
                 snap_id, build_snapshot_train_runtime_rows(trains_res)
             )
+            train_snap_payload = getattr(trains_res, "train_snapshots", None)
+            if isinstance(train_snap_payload, dict):
+                self._train_snapshots_by_id[snap_id] = train_snap_payload
+                self.db.save_train_snapshot_payload(snap_id, train_snap_payload)
         else:
             raw_trains = extract_trains(world, include_inventories=False)
             train_count = len(raw_trains)
@@ -717,6 +728,7 @@ class AppRuntime:
                         "max_car_fill_pct": 0.0,
                         "issue_count": 1 if t.is_derailed else 0,
                         "stalled_inferred": False,
+                        "stop_count": len(t.timetable.stops) if t.timetable else 0,
                     }
                     for t in raw_trains
                 ],
@@ -753,6 +765,64 @@ class AppRuntime:
             )
         )
         return snap_id
+
+    def activate_snapshot(self, snapshot_id: int) -> dict[str, Any]:
+        """Switch active world to a previously ingested snapshot and clear derived caches."""
+        meta = self.db.get_snapshot(snapshot_id)
+        if meta is None:
+            raise KeyError(f"Snapshot {snapshot_id} not found.")
+
+        save_path = self._get_snapshot_path(snapshot_id)
+        if save_path is None:
+            fallback = self.staging_dir / f"{meta['save_hash']}.sav"
+            if fallback.is_file():
+                save_path = fallback
+                self._record_snapshot_path(snapshot_id, save_path)
+        if save_path is None or not save_path.is_file():
+            raise FileNotFoundError(
+                f"Staged save file for snapshot {snapshot_id} ({meta['filename']}) is unavailable."
+            )
+
+        world = SaveWorld.from_file(save_path, cache_dir=self.settings.cache_dir)
+        self.world = world
+        self.active_snapshot_id = int(snapshot_id)
+        self.active_snapshot_meta = meta
+        self.source_save_path = save_path
+        self.invalidate_analysis_cache()
+        self.prev_train_snapshot = self._resolve_prev_train_snapshot()
+
+        self.broadcast_event_sync(
+            EventPayload(
+                event_type="snapshot_activated",
+                timestamp=datetime.now(timezone.utc).isoformat(),
+                snapshot_id=int(snapshot_id),
+                save_hash=world.md5_hex,
+                message=f"Activated snapshot #{snapshot_id} ({meta['filename']})",
+                data={"filename": meta["filename"], "snapshot_id": int(snapshot_id)},
+            )
+        )
+        return meta
+
+    def _resolve_prev_train_snapshot(self) -> dict[str, Any] | None:
+        """Resolve the chronologically preceding snapshot's train_snapshots payload."""
+        if self.world is None:
+            return None
+        cur_play = int(self.world.header.play_duration_seconds)
+        payload = self.db.get_previous_train_snapshot_payload(
+            cur_play, exclude_snapshot_id=self.active_snapshot_id
+        )
+        if payload is not None:
+            return payload
+        best_play = -1
+        best_payload: dict[str, Any] | None = None
+        for sid, snap in self._train_snapshots_by_id.items():
+            if self.active_snapshot_id is not None and int(sid) == int(self.active_snapshot_id):
+                continue
+            p_sec = int(snap.get("play_duration_sec", -1))
+            if 0 <= p_sec < cur_play and p_sec > best_play:
+                best_play = p_sec
+                best_payload = snap
+        return best_payload
 
     def _persist_snapshot_history(
         self,
@@ -876,6 +946,12 @@ class AppRuntime:
                 factories_result=self._factories_cache.get(False),
                 buildings=self._get_buildings(),
             )
+            if False not in self._factories_cache and not self._resolving_power_factories:
+                self._resolving_power_factories = True
+                try:
+                    self.get_factories(hide_legacy=False)
+                finally:
+                    self._resolving_power_factories = False
         return self._power_cache
 
     def get_factories(self, *, hide_legacy: bool = False) -> Any | None:
@@ -887,11 +963,22 @@ class AppRuntime:
         if analyze_fn is None:
             return None
         overrides = self.db.list_factory_overrides()
-        power_res = self.get_power()
+        prev_flag = self._resolving_power_factories
+        self._resolving_power_factories = True
+        try:
+            power_res = self.get_power()
+        finally:
+            self._resolving_power_factories = prev_flag
+        primary_cap_mw = max(
+            (float(c.capacity_mw) for c in power_res.response.circuits),
+            default=0.0,
+        )
         power_ctx = {
             "unpowered_actor_ids": power_res.unpowered_actor_ids,
+            "unpowered_machine_ids": power_res.unpowered_actor_ids,
             "actor_to_circuit": power_res.actor_to_circuit,
             "machine_power_mw": power_res.machine_power_mw,
+            "primary_grid_capacity_mw": primary_cap_mw,
         }
         belt_cut = float(self.db.get_setting("belt_cut_threshold_m") or 120.0)
         try:
@@ -915,6 +1002,17 @@ class AppRuntime:
             except TypeError:
                 result = analyze_fn(self.world, self.catalog, overrides)
         self._factories_cache[hide_legacy] = result
+        if hide_legacy is False:
+            # Refresh power analysis with factory attribution so top_consumers and
+            # starved_generators always carry real factory_ids.
+            self._power_cache = analyze_power(
+                self.world,
+                self.catalog,
+                snapshot_id=self.active_snapshot_id or 0,
+                save_hash=self.active_save_hash,
+                factories_result=result,
+                buildings=self._get_buildings(),
+            )
         return result
 
     def get_factory_analysis(self, *, hide_legacy: bool = False) -> Any | None:
@@ -965,12 +1063,15 @@ class AppRuntime:
             return None
         factories_res = self.get_factories(hide_legacy=False)
         runtime_history = self._load_train_runtime_history_by_train()
+        prev_snap = self._resolve_prev_train_snapshot()
+        self.prev_train_snapshot = prev_snap
         try:
             self._trains_cache = analyze_fn(
                 self.world,
                 self.catalog,
                 rail_graph,
                 factories_result=factories_res,
+                prev_train_snapshot=prev_snap,
                 train_runtime_history=runtime_history,
                 snapshot_id=self.active_snapshot_id or 0,
             )
@@ -981,10 +1082,28 @@ class AppRuntime:
                     self.catalog,
                     rail_graph,
                     factories_result=factories_res,
+                    train_runtime_history=runtime_history,
                     snapshot_id=self.active_snapshot_id or 0,
                 )
             except TypeError:
-                self._trains_cache = analyze_fn(self.world, self.catalog, rail_graph)
+                try:
+                    self._trains_cache = analyze_fn(
+                        self.world,
+                        self.catalog,
+                        rail_graph,
+                        factories_result=factories_res,
+                        snapshot_id=self.active_snapshot_id or 0,
+                    )
+                except TypeError:
+                    self._trains_cache = analyze_fn(self.world, self.catalog, rail_graph)
+        if (
+            self._trains_cache is not None
+            and self.active_snapshot_id is not None
+            and isinstance(getattr(self._trains_cache, "train_snapshots", None), dict)
+        ):
+            self._train_snapshots_by_id[self.active_snapshot_id] = (
+                self._trains_cache.train_snapshots
+            )
         return self._trains_cache
 
     def get_rail_diagnostics(self) -> RailDiagnosticsResponse:
@@ -1048,14 +1167,26 @@ class AppRuntime:
                 nodes=[],
             )
         if self._resources_cache is None:
-            self._resources_cache = analyze_resources(
-                self.world,
-                self.catalog,
-                snapshot_id=self.active_snapshot_id or 0,
-                save_hash=self.active_save_hash,
-                lookup=self.resource_node_lookup,
-                buildings=self._get_buildings(),
-            )
+            factories_res = self.get_factories(hide_legacy=False)
+            try:
+                self._resources_cache = analyze_resources(
+                    self.world,
+                    self.catalog,
+                    snapshot_id=self.active_snapshot_id or 0,
+                    save_hash=self.active_save_hash,
+                    lookup=self.resource_node_lookup,
+                    buildings=self._get_buildings(),
+                    factories_result=factories_res,
+                )
+            except TypeError:
+                self._resources_cache = analyze_resources(
+                    self.world,
+                    self.catalog,
+                    snapshot_id=self.active_snapshot_id or 0,
+                    save_hash=self.active_save_hash,
+                    lookup=self.resource_node_lookup,
+                    buildings=self._get_buildings(),
+                )
         return self._resources_cache
 
     def get_balance(self, *, hide_legacy: bool = False) -> BalanceAnalysisResult:

@@ -35,9 +35,10 @@ import {
 } from 'lucide-react';
 import {
   api,
-  getStoredApiKey,
   type AlertItem,
   type AlertListResponse,
+  type FixProofMetric,
+  type RecentFixesResponse,
   type StationDetail,
   type TriageDownstreamImpact,
   type TriageIncident,
@@ -424,53 +425,6 @@ function FuelBudgetDiagnosticCard({ summary }: { summary: FuelBudgetSummary }) {
   );
 }
 
-interface FixProofMetric {
-  label: string;
-  before_value: string;
-  after_value: string;
-  delta_text: string;
-  unit?: string;
-  improved: boolean;
-}
-
-interface ResolvedFixProof {
-  fingerprint: string;
-  code: string;
-  category: string;
-  severity: 'critical' | 'warning' | 'info';
-  title: string;
-  related_factory_id?: string | null;
-  factory_name?: string | null;
-  last_seen_snapshot_id: number;
-  resolved_at_snapshot_id: number;
-  last_seen_timestamp: string;
-  resolved_at_timestamp: string;
-  play_duration_delta_sec: number;
-  metrics: FixProofMetric[];
-}
-
-interface TopologyEditEvent {
-  factory_id: string;
-  factory_name: string;
-  before_snapshot_id: number;
-  after_snapshot_id: number;
-  detected_at_timestamp: string;
-  play_duration_delta_sec: number;
-  change_summary: string;
-  machine_delta: number;
-  pipe_delta: number;
-  generator_delta: number;
-  circuits_changed: boolean;
-  impact_metrics: FixProofMetric[];
-}
-
-interface RecentFixesResponse {
-  current_snapshot_id: number | null;
-  compared_snapshots: number;
-  resolved_fixes: ResolvedFixProof[];
-  recent_edits: TopologyEditEvent[];
-}
-
 function formatElapsedPlaytime(deltaSec: number): string {
   const safe = Math.max(0, Math.round(Number.isFinite(deltaSec) ? deltaSec : 0));
   if (safe < 60) return '<1m ago';
@@ -479,30 +433,6 @@ function formatElapsedPlaytime(deltaSec: number): string {
   const hrs = Math.floor(totalMins / 60);
   const mins = totalMins % 60;
   return mins > 0 ? `~${hrs}h ${mins}m ago` : `~${hrs}h ago`;
-}
-
-async function fetchRecentFixes(signal?: AbortSignal): Promise<RecentFixesResponse | null> {
-  try {
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    const apiKey = getStoredApiKey().trim();
-    if (apiKey) headers['X-API-Key'] = apiKey;
-    const res = await fetch('/api/history/recent-fixes?window_snapshots=12&limit=25', {
-      headers,
-      signal,
-    });
-    if (!res.ok) return null;
-    const payload = (await res.json()) as Partial<RecentFixesResponse>;
-    return {
-      current_snapshot_id:
-        typeof payload.current_snapshot_id === 'number' ? payload.current_snapshot_id : null,
-      compared_snapshots:
-        typeof payload.compared_snapshots === 'number' ? payload.compared_snapshots : 0,
-      resolved_fixes: Array.isArray(payload.resolved_fixes) ? payload.resolved_fixes : [],
-      recent_edits: Array.isArray(payload.recent_edits) ? payload.recent_edits : [],
-    };
-  } catch {
-    return null;
-  }
 }
 
 const CATEGORIES: AlertCategory[] = [
@@ -638,7 +568,17 @@ export function AlertCenter() {
         .catch((err: unknown) => ({ ok: false as const, error: err }));
 
       const stationsPromise = api.listStations(signal).catch(() => null);
-      const recentFixesPromise = fetchRecentFixes(signal);
+      const recentFixesPromise = api
+        .getRecentFixes(
+          {
+            window_snapshots: 12,
+            limit: 25,
+            hide_legacy: hideLegacy,
+            plan_only: planOnly,
+          },
+          signal,
+        )
+        .catch(() => null);
 
       Promise.all([alertsPromise, triagePromise, stationsPromise, recentFixesPromise])
         .then(([alertsRes, triageRes, stationsRes, recentFixesRes]) => {
@@ -1907,6 +1847,29 @@ export function AlertCenter() {
   const triageSummary = triage?.summary ?? null;
   const rawTotalCount = data?.alerts?.length ?? triageSummary?.raw_alert_count ?? 0;
 
+  const headerSeverityCounts = useMemo(() => {
+    const all = (data?.alerts ?? []) as ActionableAlertItem[];
+    if (!includeMutedAlerts) {
+      return {
+        critical: data?.critical_count ?? 0,
+        warning: data?.warning_count ?? 0,
+        info: data?.info_count ?? 0,
+        muted: 0,
+      };
+    }
+    let critical = 0;
+    let warning = 0;
+    let info = 0;
+    let muted = 0;
+    for (const al of all) {
+      if (al.severity === 'critical') critical += 1;
+      else if (al.severity === 'warning') warning += 1;
+      else info += 1;
+      if (al.muted) muted += 1;
+    }
+    return { critical, warning, info, muted };
+  }, [data, includeMutedAlerts]);
+
   const resolvedFixesList = recentFixes?.resolved_fixes ?? [];
   const recentEditsList = recentFixes?.recent_edits ?? [];
   const recentActivityCount = resolvedFixesList.length + recentEditsList.length;
@@ -2171,14 +2134,24 @@ export function AlertCenter() {
                 </div>
                 <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px]">
                   <span className="cad-num text-rose-300">
-                    {data?.critical_count ?? 0} critical
+                    {headerSeverityCounts.critical} critical
                   </span>
                   <span className="text-slate-600">|</span>
                   <span className="cad-num text-amber-300">
-                    {data?.warning_count ?? 0} warning
+                    {headerSeverityCounts.warning} warning
                   </span>
                   <span className="text-slate-600">|</span>
-                  <span className="cad-num text-sky-300">{data?.info_count ?? 0} info</span>
+                  <span className="cad-num text-sky-300">
+                    {headerSeverityCounts.info} info
+                  </span>
+                  {includeMutedAlerts && headerSeverityCounts.muted > 0 && (
+                    <>
+                      <span className="text-slate-600">|</span>
+                      <span className="cad-num text-slate-400">
+                        {headerSeverityCounts.muted} muted
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
             </div>

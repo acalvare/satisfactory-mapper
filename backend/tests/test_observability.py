@@ -928,7 +928,8 @@ def test_api_routes_auth_and_upload_safety_gates(
         # Read endpoints work without API key
         assert client.get("/api/health").json()["active_snapshot_id"] == snap_id
         assert len(client.get("/api/snapshots").json()["snapshots"]) == 1
-        assert len(client.get("/api/world/map").json()["stations"]) == 78
+        assert len(client.get("/api/world/map?hide_legacy=false").json()["stations"]) == 78
+        assert len(client.get("/api/world/map").json()["stations"]) == 76
         assert len(client.get("/api/power").json()["circuits"]) == 10
         assert "fuse_triggered" not in client.get("/api/power").text
         assert len(client.get("/api/balance").json()["items"]) > 30

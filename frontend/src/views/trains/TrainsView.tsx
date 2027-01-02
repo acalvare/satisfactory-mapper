@@ -77,6 +77,7 @@ function hasDiagCode(train: TrainSummary, code: TrainDiagnostic['code']): boolea
 export function TrainsView() {
   const activeSnapshotId = useAppStore((s) => s.activeSnapshotId);
   const dataVersion = useAppStore((s) => s.dataVersion);
+  const hideLegacy = useAppStore((s) => s.hideLegacy);
   const planOnly = useAppStore((s) => s.planOnly);
   const showRawStationNames = useAppStore((s) => s.showRawStationNames);
   const selectedTrainId = useAppStore((s) => s.selectedTrainId);
@@ -138,8 +139,8 @@ export function TrainsView() {
       setListError(null);
       try {
         const [trainsRes, stationsRes, balanceRes, factoriesRes, alertsRes] = await Promise.all([
-          api.listTrains({ plan_only: planOnly }, signal),
-          api.listStations(signal).catch(() => null),
+          api.listTrains({ hide_legacy: hideLegacy, plan_only: planOnly }, signal),
+          api.listStations({ hide_legacy: hideLegacy, plan_only: planOnly }, signal).catch(() => null),
           api.getBalanceSheet({ hide_legacy: false }, signal).catch(() => null),
           api.listFactories({ hide_legacy: false }, signal).catch(() => null),
           api.getAlerts({ hide_legacy: false, include_muted: true }, signal).catch(() => null),
@@ -205,14 +206,14 @@ export function TrainsView() {
         if (!signal?.aborted) setListLoading(false);
       }
     },
-    [planOnly, selectedTrainId, setSelectedTrainId],
+    [hideLegacy, planOnly, selectedTrainId, setSelectedTrainId],
   );
 
   useEffect(() => {
     const ctrl = new AbortController();
     loadOverview(ctrl.signal);
     return () => ctrl.abort();
-  }, [dataVersion, planOnly]);
+  }, [dataVersion, hideLegacy, planOnly]);
 
   // Fetch detailed train telemetry whenever selection or dataVersion changes
   useEffect(() => {
@@ -286,19 +287,27 @@ export function TrainsView() {
     return map;
   }, [stations]);
 
-  // Identify legacy trains via legacy factories' serving stations or legacy alerts
+  // Identify legacy trains via legacy factories' attached/serving stations or legacy alerts
   const legacyTrainIds = useMemo(() => {
     const set = new Set<string>(legacyTrainIdsFromAlerts);
+    const legacyStationIds = new Set<string>();
     const legacyStationNames = new Set<string>();
     for (const fac of factories) {
       if (fac.is_legacy) {
-        for (const stName of fac.serving_stations ?? []) {
-          legacyStationNames.add(stName.toLowerCase());
+        for (const stId of fac.attached_station_ids ?? []) {
+          legacyStationIds.add(stId.toLowerCase());
+        }
+        for (const stRef of fac.serving_stations ?? []) {
+          const lower = stRef.toLowerCase();
+          legacyStationNames.add(lower);
+          const shortId = lower.includes('.') ? lower.split('.').pop() ?? lower : lower;
+          legacyStationIds.add(shortId);
         }
       }
     }
     for (const st of stations) {
       if (
+        legacyStationIds.has(st.station_id.toLowerCase()) ||
         legacyStationNames.has(st.name.toLowerCase()) ||
         legacyStationNames.has(st.station_id.toLowerCase()) ||
         st.name.toLowerCase().includes('legacy')
@@ -507,6 +516,28 @@ export function TrainsView() {
     () => computeThroughputMargin(trainDetail?.car_capacities),
     [trainDetail?.car_capacities],
   );
+
+  const trainDeltaUnitSuffix = useMemo(() => {
+    if (!trainDetail) return '/m';
+    const caps = trainDetail.car_capacities ?? [];
+    const nonEmptyCaps = caps.filter((c) => c.cargo_type !== 'empty');
+    if (
+      nonEmptyCaps.length > 0 &&
+      nonEmptyCaps.every((c) => c.unit === 'm3' || c.cargo_type === 'fluid')
+    ) {
+      return ' m3/m';
+    }
+    const cargoVehicles = (trainDetail.vehicles ?? []).filter(
+      (v) => v.vehicle_kind === 'freight_wagon' && v.cargo_type !== 'empty' && v.cargo_type !== 'na',
+    );
+    if (
+      cargoVehicles.length > 0 &&
+      cargoVehicles.every((v) => v.cargo_type === 'fluid')
+    ) {
+      return ' m3/m';
+    }
+    return '/m';
+  }, [trainDetail]);
 
   // Check if any platform served by this train exposes raw mSmoothedLoadRate
   const servingStations = useMemo(() => {
@@ -1052,12 +1083,12 @@ export function TrainsView() {
                           Load:{' '}
                           {trainDetail.total_load_delta_rate !== null &&
                           trainDetail.total_load_delta_rate !== undefined
-                            ? `${formatNumber(trainDetail.total_load_delta_rate, 1)}/m`
+                            ? `${formatNumber(trainDetail.total_load_delta_rate, 1)}${trainDeltaUnitSuffix}`
                             : 'n/a'}{' '}
                           | Unload:{' '}
                           {trainDetail.total_unload_delta_rate !== null &&
                           trainDetail.total_unload_delta_rate !== undefined
-                            ? `${formatNumber(trainDetail.total_unload_delta_rate, 1)}/m`
+                            ? `${formatNumber(trainDetail.total_unload_delta_rate, 1)}${trainDeltaUnitSuffix}`
                             : 'n/a'}
                         </div>
                       ) : (
@@ -1104,9 +1135,23 @@ export function TrainsView() {
                           : 'No demand'}
                       </div>
                       <div className="cad-num text-[10px] text-slate-500">
-                        Max {formatNumber(throughputSummary.totalMaxThroughput, 1)}/m vs{' '}
-                        {formatNumber(throughputSummary.totalDemand, 1)}/m{' '}
-                        {throughputSummary.maxFleetTrains > 1 ? 'share' : 'demand'}
+                        {throughputSummary.isMixedUnits ? (
+                          <>
+                            Max {formatNumber(throughputSummary.solidMaxThroughput, 1)}/m +{' '}
+                            {formatNumber(throughputSummary.fluidMaxThroughput, 1)} m3/m vs{' '}
+                            {formatNumber(throughputSummary.solidDemand, 1)}/m +{' '}
+                            {formatNumber(throughputSummary.fluidDemand, 1)} m3/m{' '}
+                            {throughputSummary.maxFleetTrains > 1 ? 'share' : 'demand'}
+                          </>
+                        ) : (
+                          <>
+                            Max {formatNumber(throughputSummary.totalMaxThroughput, 1)}
+                            {throughputSummary.unitSuffix} vs{' '}
+                            {formatNumber(throughputSummary.totalDemand, 1)}
+                            {throughputSummary.unitSuffix}{' '}
+                            {throughputSummary.maxFleetTrains > 1 ? 'share' : 'demand'}
+                          </>
+                        )}
                       </div>
                       {throughputSummary.fleetSummaryText && (
                         <div className="cad-num mt-0.5 text-[10px] text-cyan-300/80">
@@ -1567,7 +1612,9 @@ export function TrainsView() {
                           const cap = rawCap as CarCapacityDetail;
                           const demand = cap.estimated_demand_per_min ?? null;
                           const shortfall =
-                            demand !== null && demand > cap.max_throughput_per_min;
+                            demand !== null &&
+                            demand > 0 &&
+                            cap.max_throughput_per_min * 1.02 < demand;
                           const fleetCount = cap.fleet_train_count ?? 1;
                           return (
                             <div
@@ -1952,7 +1999,9 @@ export function TrainsView() {
                                         <span className="cad-num text-emerald-300">
                                           {plat.delta_rate_per_min !== null &&
                                           plat.delta_rate_per_min !== undefined
-                                            ? `${formatNumber(plat.delta_rate_per_min, 1)}/min`
+                                            ? `${formatNumber(plat.delta_rate_per_min, 1)}${
+                                                plat.platform_kind === 'fluid' ? ' m3/m' : '/m'
+                                              }`
                                             : 'Needs 2+ saves'}
                                         </span>
                                       </span>

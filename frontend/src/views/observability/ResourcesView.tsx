@@ -26,6 +26,24 @@ type PurityFilter = 'all' | 'pure' | 'normal' | 'impure' | 'unmapped';
 type KindFilter = 'all' | 'node' | 'geyser' | 'fracking_core' | 'fracking_satellite';
 type SortKey = 'resource_name' | 'purity' | 'clock_pct' | 'current_rate_per_min' | 'potential_gain';
 
+const FLUID_RESOURCE_CLASSES = new Set([
+  'Desc_LiquidOil_C',
+  'Desc_Water_C',
+  'Desc_NitrogenGas_C',
+]);
+
+function isFluidResourceNode(node: ResourceNodeDetail): boolean {
+  if (node.resource_class && FLUID_RESOURCE_CLASSES.has(node.resource_class)) {
+    return true;
+  }
+  const lower = (node.resource_name ?? '').toLowerCase();
+  return lower.includes('crude oil') || lower.includes('nitrogen gas') || lower === 'water';
+}
+
+function resourceRateSuffix(node: ResourceNodeDetail): string {
+  return isFluidResourceNode(node) ? ' m3/m' : '/m';
+}
+
 const PURITY_RANK: Record<ResourceNodeDetail['purity'], number> = {
   pure: 3,
   normal: 2,
@@ -68,6 +86,8 @@ function getUpgradeHint(node: ResourceNodeDetail): {
       node.current_rate_per_min < node.max_possible_rate_per_min - 1
     ) {
       reasons.push(`Clocked ${formatNumber(node.clock_pct, 0)}%`);
+    } else if (node.underutilized && node.purity === 'unmapped') {
+      reasons.push(`Clock ${Math.round(node.clock_pct)}% -> 250%`);
     }
   }
   const potentialGain =
@@ -433,17 +453,23 @@ export function ResourcesView() {
                               node.purity,
                             )}`}
                           >
-                            {node.purity}
+                            {node.purity === 'unmapped'
+                              ? node.is_tapped
+                                ? 'Purity unmapped'
+                                : 'Untapped (purity unmapped)'
+                              : node.purity}
                           </span>
                         </div>
                         <div className="font-mono text-[10px] text-slate-400">
                           {node.miner_name ?? 'Extractor'} @ {formatNumber(node.clock_pct, 0)}% (
-                          {formatNumber(node.current_rate_per_min, 0)}/m)
+                          {formatNumber(node.current_rate_per_min, 0)}
+                          {resourceRateSuffix(node)})
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
                           {upgrade.potentialGain > 0 && (
                             <span className="cad-num text-amber-300">
-                              +{formatNumber(upgrade.potentialGain, 0)}/m headroom
+                              +{formatNumber(upgrade.potentialGain, 0)}
+                              {resourceRateSuffix(node)} headroom
                             </span>
                           )}
                           {upgrade.reasons.slice(0, 1).map((r) => (
@@ -625,7 +651,9 @@ export function ResourcesView() {
                                 )}`}
                               >
                                 {node.purity === 'unmapped'
-                                  ? 'Untapped (purity unmapped)'
+                                  ? node.is_tapped
+                                    ? 'Purity unmapped'
+                                    : 'Untapped (purity unmapped)'
                                   : node.purity}
                               </span>
                             </td>
@@ -649,11 +677,13 @@ export function ResourcesView() {
                             <td className="cad-num px-3 py-2.5 text-right">
                               <div className="text-slate-100">
                                 {formatNumber(node.current_rate_per_min, 1)}
+                                {resourceRateSuffix(node)}
                               </div>
                               {node.max_possible_rate_per_min !== null &&
                                 node.max_possible_rate_per_min !== undefined && (
                                   <div className="text-[10px] text-slate-500">
                                     max {formatNumber(node.max_possible_rate_per_min, 0)}
+                                    {resourceRateSuffix(node)}
                                   </div>
                                 )}
                             </td>
@@ -663,13 +693,22 @@ export function ResourcesView() {
                                   {upgrade.potentialGain > 0 && (
                                     <span className="cad-num inline-flex items-center gap-1 font-mono text-[11px] text-amber-300">
                                       <Sparkles className="h-3 w-3" />+
-                                      {formatNumber(upgrade.potentialGain, 0)}/m
+                                      {formatNumber(upgrade.potentialGain, 0)}
+                                      {resourceRateSuffix(node)}
                                     </span>
                                   )}
-                                  {upgrade.reasons.length > 0 && (
+                                  {upgrade.reasons.length > 0 ? (
                                     <span className="font-mono text-[10px] text-amber-200/80">
                                       {upgrade.reasons.join(', ')}
                                     </span>
+                                  ) : (
+                                    upgrade.potentialGain <= 0 && (
+                                      <span className="font-mono text-[10px] text-amber-200/80">
+                                        {node.clock_pct < 249.5
+                                          ? `Clock ${Math.round(node.clock_pct)}% -> 250%`
+                                          : 'Underutilized'}
+                                      </span>
+                                    )
                                   )}
                                 </div>
                               ) : (

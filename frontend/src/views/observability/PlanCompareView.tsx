@@ -26,7 +26,82 @@ import {
 import { useAppStore } from '../../store';
 import { formatMw, formatNumber, formatRate } from '../../components/telemetry';
 
-type PlanFactoryComparison = Schemas['PlanFactoryComparison'];
+type PlanFactoryComparison = Schemas['PlanFactoryComparison'] & {
+  unit?: 'items/min' | 'm3/min';
+};
+type PlanTargetComparison = Schemas['PlanTargetComparison'];
+
+const FLUID_ITEM_CLASSES = new Set([
+  'Desc_Water_C',
+  'Desc_LiquidOil_C',
+  'Desc_HeavyOilResidue_C',
+  'Desc_LiquidFuel_C',
+  'Desc_LiquidBiofuel_C',
+  'Desc_LiquidTurboFuel_C',
+  'Desc_RocketFuel_C',
+  'Desc_IonizedFuel_C',
+  'Desc_AluminaSolution_C',
+  'Desc_SulfuricAcid_C',
+  'Desc_NitricAcid_C',
+  'Desc_NitrogenGas_C',
+  'Desc_DissolvedSilica_C',
+  'Desc_DarkMatter_C',
+  'Desc_QuantumEnergy_C',
+]);
+
+function isFluidItemName(name?: string | null): boolean {
+  const lower = (name ?? '').trim().toLowerCase();
+  if (!lower || lower.startsWith('packaged ')) return false;
+  return (
+    lower === 'water' ||
+    lower === 'fuel' ||
+    lower === 'crude oil' ||
+    lower === 'heavy oil residue' ||
+    lower === 'turbofuel' ||
+    lower === 'rocket fuel' ||
+    lower === 'ionized fuel' ||
+    lower === 'liquid biofuel' ||
+    lower === 'alumina solution' ||
+    lower === 'sulfuric acid' ||
+    lower === 'nitric acid' ||
+    lower === 'nitrogen gas' ||
+    lower === 'dissolved silica' ||
+    lower === 'dark matter residue' ||
+    lower === 'excited photonic matter'
+  );
+}
+
+function resolveFactoryUnit(
+  f: PlanFactoryComparison,
+  globalTargets: PlanTargetComparison[],
+  detail?: FactoryDetail,
+): 'items/min' | 'm3/min' {
+  if (f.unit === 'm3/min') return 'm3/min';
+  if (f.unit === 'items/min') return 'items/min';
+  const primaryOutComp =
+    (f.output_comparisons ?? []).find((o) => o.is_primary) ?? (f.output_comparisons ?? [])[0];
+  const compUnit = (primaryOutComp as { unit?: string } | undefined)?.unit;
+  if (compUnit === 'm3/min') return 'm3/min';
+  if (primaryOutComp && FLUID_ITEM_CLASSES.has(primaryOutComp.item_class)) return 'm3/min';
+  if (detail?.outputs && detail.outputs.length > 0) {
+    const matched = primaryOutComp
+      ? detail.outputs.find((o) => o.item_class === primaryOutComp.item_class)
+      : detail.outputs.find(
+          (o) =>
+            f.primary_item_name &&
+            o.display_name.toLowerCase() === f.primary_item_name.toLowerCase(),
+        );
+    if (matched?.unit === 'm3/min') return 'm3/min';
+  }
+  if (f.primary_item_name) {
+    const targetMatch = globalTargets.find(
+      (gt) => gt.item_name.toLowerCase() === f.primary_item_name!.toLowerCase(),
+    );
+    if (targetMatch?.unit === 'm3/min') return 'm3/min';
+    if (isFluidItemName(f.primary_item_name)) return 'm3/min';
+  }
+  return 'items/min';
+}
 
 const PLAN_AGENT_PROMPT = `Generate a strict JSON file named factory-plan.v1.json conforming to schemas/factory-plan.v1.schema.json for Satisfactory 1.2.6 (Build 588266).
 
@@ -467,10 +542,12 @@ export function PlanCompareView() {
               ) : (
                 <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
                   {globalTargets.map((t) => {
-                    const pct =
+                    const rawPct =
                       t.target_net_per_min > 0
-                        ? Math.min(100, Math.max(0, (t.actual_net_per_min / t.target_net_per_min) * 100))
+                        ? (t.actual_net_per_min / t.target_net_per_min) * 100
                         : 100;
+                    const barPct = Math.min(100, Math.max(0, rawPct));
+                    const targetUnitSuffix = t.unit === 'm3/min' ? ' m3/m' : '/m';
                     return (
                       <div
                         key={t.item_class}
@@ -501,7 +578,7 @@ export function PlanCompareView() {
                             className={`h-full transition-all ${
                               t.status === 'shortfall' ? 'bg-amber-400' : 'bg-emerald-500'
                             }`}
-                            style={{ width: `${pct}%` }}
+                            style={{ width: `${barPct}%` }}
                           />
                         </div>
                         <div className="mt-1.5 flex items-center justify-between font-mono text-[11px]">
@@ -515,7 +592,8 @@ export function PlanCompareView() {
                             }`}
                           >
                             {t.delta_per_min > 0 ? '+' : ''}
-                            {formatNumber(t.delta_per_min, 1)} ({formatNumber(pct, 0)}%)
+                            {formatNumber(t.delta_per_min, 1)}
+                            {targetUnitSuffix} ({formatNumber(rawPct, 0)}%)
                           </span>
                         </div>
                       </div>
@@ -545,23 +623,27 @@ export function PlanCompareView() {
                       <th className="px-3 py-2">Match</th>
                       <th className="px-3 py-2">Status</th>
                       <th className="px-3 py-2">Build / Output %</th>
-                      <th className="px-3 py-2 text-right">Live vs Target/m</th>
+                      <th className="px-3 py-2 text-right">Live vs Target</th>
                       <th className="px-3 py-2 text-right">Power (Live / Plan)</th>
                       <th className="px-3 py-2 text-right">Action</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#162030]">
-                    {planFactories.map((f) => {
-                      const pct =
+                    {planFactories.map((rawF) => {
+                      const f = rawF as PlanFactoryComparison;
+                      const rawPct =
                         f.target_per_min > 0
-                          ? Math.min(150, Math.max(0, (f.actual_per_min / f.target_per_min) * 100))
+                          ? (f.actual_per_min / f.target_per_min) * 100
                           : f.matched_factory_id
                             ? 100
                             : 0;
+                      const barPct = Math.min(100, Math.max(0, rawPct));
                       const isExpanded = expandedPlanId === f.plan_id;
                       const detail = f.matched_factory_id
                         ? factoryDetails[f.matched_factory_id]
                         : undefined;
+                      const facUnit = resolveFactoryUnit(f, globalTargets, detail);
+                      const facUnitSuffix = facUnit === 'm3/min' ? ' m3/m' : '/m';
                       return (
                         <tr
                           key={f.plan_id}
@@ -600,9 +682,10 @@ export function PlanCompareView() {
                                   <div className="flex items-center gap-3 font-mono text-[11px]">
                                     <span className="cad-num text-slate-300">
                                       {formatNumber(f.actual_per_min, 1)} /{' '}
-                                      {formatNumber(f.target_per_min, 1)} /m (
-                                      {f.delta_per_min >= 0 ? '+' : ''}
-                                      {formatNumber(f.delta_per_min, 1)})
+                                      {formatNumber(f.target_per_min, 1)}
+                                      {facUnitSuffix} ({f.delta_per_min >= 0 ? '+' : ''}
+                                      {formatNumber(f.delta_per_min, 1)}
+                                      {facUnitSuffix})
                                     </span>
                                     {f.matched_factory_id && (
                                       <button
@@ -722,11 +805,11 @@ export function PlanCompareView() {
                                             ? 'bg-amber-400'
                                             : 'bg-rose-500'
                                       }`}
-                                      style={{ width: `${Math.min(100, pct)}%` }}
+                                      style={{ width: `${barPct}%` }}
                                     />
                                   </div>
                                   <span className="cad-num font-mono text-[11px] text-slate-300">
-                                    {formatNumber(pct, 0)}%
+                                    {formatNumber(rawPct, 0)}%
                                   </span>
                                 </div>
                               </td>
@@ -735,6 +818,7 @@ export function PlanCompareView() {
                                   {formatNumber(f.actual_per_min, 1)}{' '}
                                   <span className="text-slate-500">
                                     / {formatNumber(f.target_per_min, 1)}
+                                    {facUnitSuffix}
                                   </span>
                                 </div>
                                 <div
@@ -748,6 +832,7 @@ export function PlanCompareView() {
                                 >
                                   {f.delta_per_min > 0 ? '+' : ''}
                                   {formatNumber(f.delta_per_min, 1)}
+                                  {facUnitSuffix}
                                 </div>
                               </td>
                               <td className="cad-num px-3 py-2.5 text-right text-slate-300">

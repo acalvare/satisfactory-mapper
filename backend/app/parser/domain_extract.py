@@ -1266,11 +1266,12 @@ def extract_trains(
 
         consist = "-".join(tokens)
         has_rear_loco = len(chain) > 1 and chain[-1].vehicle_kind == "locomotive"
-        # Push-pull: at least 2 locomotives with opposite orientation (e.g. L-...-Lr)
+        # Push-pull: opposing locomotives at both ends of the consist (e.g. L-...-Lr)
         is_push_pull = (
-            len(locos) >= 2
-            and any(l.is_orientation_reversed for l in locos)
-            and any(not l.is_orientation_reversed for l in locos)
+            len(chain) >= 2
+            and chain[0].vehicle_kind == "locomotive"
+            and chain[-1].vehicle_kind == "locomotive"
+            and (chain[0].is_orientation_reversed != chain[-1].is_orientation_reversed)
         )
 
         trains.append(

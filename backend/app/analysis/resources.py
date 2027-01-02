@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Literal
 
@@ -27,6 +27,9 @@ from app.parser.domain_extract import (
     FactoryBuildingData,
     ResourceNodeData,
     extract_factory_buildings,
+    extract_factory_connections,
+    extract_pipe_connections,
+    extract_pipe_networks,
     extract_resource_nodes,
     short_class_name,
     unreal_cm_to_m,
@@ -146,6 +149,197 @@ def _dist_3d_m(a_cm: tuple[float, float, float], b_cm: tuple[float, float, float
     return math.sqrt(dx * dx + dy * dy + dz * dz)
 
 
+_RAW_SOLID_RESOURCE_CLASSES: frozenset[str] = frozenset(
+    {
+        "Desc_OreIron_C",
+        "Desc_OreCopper_C",
+        "Desc_Stone_C",
+        "Desc_Coal_C",
+        "Desc_OreGold_C",
+        "Desc_RawQuartz_C",
+        "Desc_Sulfur_C",
+        "Desc_OreBauxite_C",
+        "Desc_OreUranium_C",
+        "Desc_SAM_C",
+    }
+)
+
+
+def _extractor_live_duty_cycle(
+    ext: FactoryBuildingData,
+    unpowered_ids: set[str] | None = None,
+) -> float:
+    """Return live duty cycle [0.0, 1.0] matching BalanceSheetView live efficiency."""
+    if ext.is_production_paused:
+        return 0.0
+    if unpowered_ids and ext.actor_id in unpowered_ids:
+        return 0.0
+    if ext.last_prod_dur > 0.0:
+        return max(0.0, min(1.0, ext.last_prod_produce_dur / ext.last_prod_dur))
+    if ext.current_prod_dur > 0.0:
+        return max(0.0, min(1.0, ext.current_prod_produce_dur / ext.current_prod_dur))
+    return 1.0 if ext.is_producing else 0.0
+
+
+def _resolve_traced_extractor_resources(
+    world: SaveWorld,
+    catalog: GameCatalog,
+    all_buildings: list[FactoryBuildingData],
+    unresolved_extractors: list[FactoryBuildingData],
+    factories_result: Any | None,
+) -> dict[str, str]:
+    """Resolve resource_class for tapped extractors with empty output_inventory.
+
+    Checks factories_result.factory_extractors first, then belt_item_map / pipe networks,
+    and finally traces connected belts/pipes directly from the world if needed.
+    """
+    resolved: dict[str, str] = {}
+    if not unresolved_extractors:
+        return resolved
+
+    target_ids = {ext.actor_id for ext in unresolved_extractors}
+    extracted = getattr(factories_result, "extracted", None) if factories_result is not None else None
+    belt_item_map: dict[str, str] = (
+        dict(getattr(factories_result, "belt_item_map", None) or {})
+        if factories_result is not None
+        else {}
+    )
+
+    # 1. Check factories_result.factory_extractors
+    if factories_result is not None:
+        for ext_list in (getattr(factories_result, "factory_extractors", None) or {}).values():
+            for fe in ext_list or []:
+                aid = str(getattr(fe, "actor_id", "") or "")
+                rc = getattr(fe, "resource_class", None)
+                if aid in target_ids and rc and aid not in resolved:
+                    resolved[aid] = short_class_name(str(rc))
+
+    remaining = [ext for ext in unresolved_extractors if ext.actor_id not in resolved]
+    if not remaining:
+        return resolved
+
+    # 2. Fluid extractors via pipe networks
+    fluid_rem = [
+        ext
+        for ext in remaining
+        if ext.short_class in ("Build_FrackingExtractor_C", "Build_OilPump_C", "Build_WaterPump_C")
+    ]
+    if fluid_rem:
+        pipe_networks = (
+            extracted.pipe_networks
+            if extracted is not None
+            else (extract_pipe_networks(world) if hasattr(world, "decode_class") else [])
+        )
+        pipe_conns = (
+            extracted.pipe_connections
+            if extracted is not None
+            else (extract_pipe_connections(world) if hasattr(world, "decode_class") else [])
+        )
+        net_fluid = {
+            pn.pipe_network_id: short_class_name(pn.fluid_descriptor)
+            for pn in pipe_networks
+            if pn.fluid_descriptor
+        }
+        actor_fluid: dict[str, str] = {}
+        for pc in pipe_conns:
+            if pc.pipe_network_id in net_fluid and pc.outer_path:
+                actor_fluid[pc.outer_path] = net_fluid[pc.pipe_network_id]
+        for pn in pipe_networks:
+            if pn.fluid_descriptor:
+                fl = short_class_name(pn.fluid_descriptor)
+                for ref in pn.integrant_refs:
+                    actor_fluid.setdefault(ref, fl)
+                    if "." in ref:
+                        actor_fluid.setdefault(ref.rsplit(".", 1)[0], fl)
+        for ext in fluid_rem:
+            fl = actor_fluid.get(ext.actor_id)
+            if fl:
+                resolved[ext.actor_id] = fl
+
+    remaining = [ext for ext in unresolved_extractors if ext.actor_id not in resolved]
+    if not remaining:
+        return resolved
+
+    # 3. Solid miners via connected factory_connections -> belt_item_map or downstream machine recipe/buffer
+    fconns = (
+        extracted.factory_connections
+        if extracted is not None
+        else (extract_factory_connections(world) if hasattr(world, "decode_class") else [])
+    )
+    if not fconns:
+        return resolved
+
+    fc_by_id = {fc.component_id: fc for fc in fconns}
+    adj_out: dict[str, list[str]] = defaultdict(list)
+    for fc in fconns:
+        if not fc.connected_component:
+            continue
+        other = fc_by_id.get(fc.connected_component)
+        if other is None or not fc.outer_path or not other.outer_path or fc.outer_path == other.outer_path:
+            continue
+        cid_l = fc.component_id.lower()
+        oid_l = other.component_id.lower()
+        if ("output" in cid_l or "conveyorany" in cid_l) and ("input" in oid_l or "conveyorany" in oid_l):
+            adj_out[fc.outer_path].append(other.outer_path)
+        elif ("output" in oid_l or "conveyorany" in oid_l) and ("input" in cid_l or "conveyorany" in cid_l):
+            adj_out[other.outer_path].append(fc.outer_path)
+        else:
+            adj_out[fc.outer_path].append(other.outer_path)
+            adj_out[other.outer_path].append(fc.outer_path)
+
+    building_by_id = {b.actor_id: b for b in all_buildings}
+
+    for ext in remaining:
+        q: deque[tuple[str, int]] = deque([(ext.actor_id, 0)])
+        seen: set[str] = {ext.actor_id}
+        found_rc: str | None = None
+        while q and found_rc is None:
+            cur, depth = q.popleft()
+            if depth >= 30:
+                continue
+            for nb in adj_out.get(cur, ()):
+                if nb in seen:
+                    continue
+                seen.add(nb)
+                tr_ic = belt_item_map.get(nb)
+                if tr_ic and (tr_ic in _RAW_SOLID_RESOURCE_CLASSES or not catalog.is_fluid(tr_ic)):
+                    found_rc = tr_ic
+                    break
+                nb_b = building_by_id.get(nb)
+                if nb_b is not None:
+                    # Check downstream building input inventory for raw resources
+                    for inv in nb_b.input_inventory:
+                        if inv.item_short_class in _RAW_SOLID_RESOURCE_CLASSES:
+                            found_rc = inv.item_short_class
+                            break
+                    if found_rc:
+                        break
+                    # Check downstream production recipe raw-resource ingredients
+                    if nb_b.category == "production" and nb_b.recipe_class:
+                        rec = catalog.recipes.get(short_class_name(nb_b.recipe_class))
+                        if rec:
+                            raw_ings = [
+                                ing["item_class"]
+                                for ing in rec.get("ingredients", [])
+                                if ing.get("item_class") in _RAW_SOLID_RESOURCE_CLASSES
+                            ]
+                            if len(raw_ings) == 1:
+                                found_rc = raw_ings[0]
+                                break
+                    elif nb_b.category == "generator" and nb_b.current_fuel_class:
+                        fc_short = short_class_name(nb_b.current_fuel_class)
+                        if fc_short in _RAW_SOLID_RESOURCE_CLASSES:
+                            found_rc = fc_short
+                            break
+                    if nb_b.category in ("production", "generator", "extractor", "sink"):
+                        continue
+                q.append((nb, depth + 1))
+        if found_rc:
+            resolved[ext.actor_id] = found_rc
+
+    return resolved
+
+
 def analyze_resources(
     world: SaveWorld,
     catalog: GameCatalog,
@@ -154,6 +348,7 @@ def analyze_resources(
     save_hash: str = "",
     lookup: dict[str, dict[str, str]] | None = None,
     buildings: list[FactoryBuildingData] | None = None,
+    factories_result: Any | None = None,
 ) -> ResourcesAuditResponse:
     """Audit all persistent resource nodes, geysers, fracking wells, and attached miners."""
     nodes: list[ResourceNodeData] = extract_resource_nodes(world)
@@ -189,6 +384,33 @@ def analyze_resources(
                     best_node = node
             if best_node is not None:
                 extractor_by_node[best_node.actor_id] = ext
+
+    # Pre-resolve resource_class for tapped extractors lacking lookup & output_inventory
+    unpowered_ids: set[str] = set()
+    if factories_result is not None:
+        unpowered_ids = set(getattr(factories_result, "unpowered_machine_ids", None) or ())
+
+    unresolved_tapped: list[FactoryBuildingData] = []
+    for node in nodes:
+        ext = extractor_by_node.get(node.actor_id) or extractor_by_node.get(
+            short_class_name(node.actor_id)
+        )
+        if ext is None:
+            continue
+        l_entry = _lookup_node_entry(node_lookup, node.actor_id)
+        has_lookup_rc = bool(l_entry and l_entry.get("resource_class", ""))
+        if (
+            not has_lookup_rc
+            and not node.resource_class_override
+            and not ext.output_inventory
+            and ext.short_class
+            not in ("Build_OilPump_C", "Build_WaterPump_C", "Build_GeneratorGeoThermal_C")
+        ):
+            unresolved_tapped.append(ext)
+
+    traced_ext_resources = _resolve_traced_extractor_resources(
+        world, catalog, all_buildings, unresolved_tapped, factories_result
+    )
 
     node_details: list[ResourceNodeDetail] = []
     tapped_count = 0
@@ -261,11 +483,16 @@ def analyze_resources(
                     res_class = "Desc_Water_C"
                 elif ext.short_class == "Build_GeneratorGeoThermal_C":
                     res_class = "Geothermal"
+                elif ext.actor_id in traced_ext_resources:
+                    res_class = traced_ext_resources[ext.actor_id]
 
             base_rate, is_fluid_ext = _extractor_base_rate(ext.short_class, catalog)
             purity_mult = PURITY_MULTIPLIERS.get(purity, 1.0)
-            if base_rate > 0.0 and not ext.is_production_paused:
-                current_rate = round(base_rate * purity_mult * max(0.0, ext.current_potential), 2)
+            if base_rate > 0.0:
+                duty = _extractor_live_duty_cycle(ext, unpowered_ids)
+                current_rate = round(
+                    base_rate * purity_mult * max(0.0, ext.current_potential) * duty, 2
+                )
 
             # Upgrade opportunity detection: Mk.1/Mk.2 miners or under-clocked (<245%) extractors
             if ext.short_class in ("Build_MinerMk1_C", "Build_MinerMk2_C"):
@@ -301,7 +528,7 @@ def analyze_resources(
         elif not is_tapped:
             res_name = "Untapped (purity unmapped)"
         else:
-            res_name = "Tapped (resource unmapped)"
+            res_name = "Tapped (unmapped resource)"
 
         detail = ResourceNodeDetail(
             actor_id=node.actor_id,
@@ -322,14 +549,27 @@ def analyze_resources(
         )
         node_details.append(detail)
 
-        # Aggregate summary by resource_class
-        sum_key = res_class or (
-            "Geothermal" if node.node_kind == "geyser" else "unmapped"
-        )
+        # Aggregate summary by resource_class (never label is_tapped=True buckets "Untapped")
+        if res_class:
+            sum_key = res_class
+        elif node.node_kind == "geyser":
+            sum_key = "Geothermal"
+        elif is_tapped:
+            sum_key = "tapped_unmapped"
+        else:
+            sum_key = "unmapped"
         acc = summary_acc[sum_key]
         if not acc["resource_name"]:
             if sum_key == "unmapped":
                 acc["resource_name"] = "Untapped (purity unmapped)"
+            elif sum_key == "tapped_unmapped":
+                acc["resource_name"] = "Tapped (unmapped resource)"
+                if ext is not None and ext.short_class in (
+                    "Build_OilPump_C",
+                    "Build_WaterPump_C",
+                    "Build_FrackingExtractor_C",
+                ):
+                    acc["unit"] = "m3/min"
             elif sum_key == "Geothermal":
                 acc["resource_name"] = "Geothermal Geyser"
             elif sum_key in catalog.items:
@@ -357,7 +597,13 @@ def analyze_resources(
         )
         for rc, acc in sorted(
             summary_acc.items(),
-            key=lambda kv: (kv[0] == "unmapped", -kv[1]["tapped_nodes"], -kv[1]["total_nodes"], kv[0]),
+            key=lambda kv: (
+                kv[0] in ("unmapped", "tapped_unmapped"),
+                kv[0] == "unmapped",
+                -kv[1]["tapped_nodes"],
+                -kv[1]["total_nodes"],
+                kv[0],
+            ),
         )
     ]
 

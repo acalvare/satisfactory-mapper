@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+import inspect
 from typing import Any
 
 from app.analysis.factories import PlanScope, compute_plan_scope
@@ -22,6 +23,7 @@ from app.analysis.power import (
     _compute_generator_rated_mw,
     _estimate_generator_fuel_demand_per_min,
 )
+from app.analysis.resources import PURITY_MULTIPLIERS, _extractor_base_rate
 from app.infra.catalog import GameCatalog
 from app.infra.db import Database
 from app.parser.domain_extract import (
@@ -30,6 +32,8 @@ from app.parser.domain_extract import (
     TrainPlatformData,
     TrainStationData,
     extract_factory_buildings,
+    extract_pipe_connections,
+    extract_pipe_networks,
     extract_train_platforms,
     extract_train_stations,
     extract_trains,
@@ -51,6 +55,18 @@ from app.schemas import (
 )
 
 FG_NONE_DESCRIPTOR = "FGNoneDescriptor"
+
+# Nuclear Power Plant radioactive waste outputs at 100% clock (items/min)
+NUCLEAR_GENERATOR_WASTE_PER_MIN: dict[str, tuple[str, float]] = {
+    "Desc_NuclearFuelRod_C": ("Desc_NuclearWaste_C", 10.0),
+    "Desc_PlutoniumFuelRod_C": ("Desc_PlutoniumWaste_C", 1.0),
+}
+
+
+def _is_legacy_name(name: str | None) -> bool:
+    """Return True if a station or train display name indicates legacy/obsolete infrastructure."""
+    low = (name or "").strip().lower()
+    return "legacy" in low or "obsolete" in low
 
 
 @dataclass
@@ -74,32 +90,38 @@ def _machine_live_efficiency(b: FactoryBuildingData) -> float:
 def _extractor_rate_per_min(
     b: FactoryBuildingData,
     catalog: GameCatalog,
-    resource_rate_by_miner: dict[str, tuple[str | None, float]],
+    resource_info_by_miner: dict[str, tuple[str | None, str]],
+    extractor_resource_by_id: dict[str, str] | None = None,
+    extractor_purity_by_id: dict[str, str] | None = None,
 ) -> tuple[str | None, float]:
-    """Return (item_class, max_rate_per_min) for an extractor building."""
-    if b.actor_id in resource_rate_by_miner:
-        rc, rate = resource_rate_by_miner[b.actor_id]
-        if rc and rate > 0.0:
-            return rc, rate
+    """Return (item_class, theoretical_clocked_max_rate_per_min) for an extractor building."""
+    node_rc, node_purity = resource_info_by_miner.get(b.actor_id, (None, ""))
+    item_cls: str | None = node_rc
+    if not item_cls:
+        if b.short_class == "Build_WaterPump_C":
+            item_cls = "Desc_Water_C"
+        elif b.short_class == "Build_OilPump_C":
+            item_cls = "Desc_LiquidOil_C"
+        elif b.output_inventory:
+            item_cls = b.output_inventory[0].item_short_class
+        elif extractor_resource_by_id and b.actor_id in extractor_resource_by_id:
+            item_cls = extractor_resource_by_id[b.actor_id]
 
-    meta = catalog.buildings.get(b.short_class, {})
-    base = float(meta.get("base_rate_per_min", 0.0))
+    if not item_cls:
+        return None, 0.0
+
+    purity = node_purity or (extractor_purity_by_id or {}).get(b.actor_id, "")
+    purity_mult = PURITY_MULTIPLIERS.get(purity, 1.0)
+    base_rate, _is_fluid_ext = _extractor_base_rate(b.short_class, catalog)
     clock = max(0.0, float(b.current_potential))
-
-    if b.short_class == "Build_WaterPump_C":
-        rate_m3 = (base / 1000.0 if base > 1000.0 else (base or 120.0)) * clock
-        return "Desc_Water_C", rate_m3
-    if b.short_class == "Build_OilPump_C":
-        rate_m3 = (base / 1000.0 if base > 1000.0 else (base or 120.0)) * clock
-        return "Desc_LiquidOil_C", rate_m3
-    if b.output_inventory:
-        item_cls = b.output_inventory[0].item_short_class
+    if base_rate <= 0.0:
+        meta = catalog.buildings.get(b.short_class, {})
+        raw_base = float(meta.get("base_rate_per_min", 0.0) or 0.0)
         if catalog.is_fluid(item_cls):
-            rate = (base / 1000.0 if base > 1000.0 else (base or 60.0)) * clock
+            base_rate = raw_base / 1000.0 if raw_base > 1000.0 else (raw_base or 60.0)
         else:
-            rate = (base or 60.0) * clock
-        return item_cls, rate
-    return None, 0.0
+            base_rate = raw_base or 60.0
+    return item_cls, base_rate * purity_mult * clock
 
 
 def enrich_balance_with_history(
@@ -107,9 +129,32 @@ def enrich_balance_with_history(
     db: Database | None,
     *,
     window_snapshots: int = 16,
+    hide_legacy: bool = False,
+    plan_only: bool = False,
 ) -> BalanceSheetResponse:
     """Populate sparkline series and rolling deltas on BalanceSheetResponse items from SQLite."""
-    if db is None or not response.items:
+    if not response.items:
+        return response
+
+    effective_plan_only = bool(plan_only or getattr(response, "plan_only", False))
+    effective_hide_legacy = bool(hide_legacy or getattr(response, "hide_legacy", False))
+
+    if effective_plan_only:
+        cleared = [
+            item.model_copy(
+                update={
+                    "sparkline_live_prod": [],
+                    "sparkline_net": [],
+                    "delta_live_prod": None,
+                    "delta_net": None,
+                    "history_snapshot_count": 0,
+                }
+            )
+            for item in response.items
+        ]
+        return response.model_copy(update={"items": cleared})
+
+    if db is None:
         return response
 
     snaps_desc = db.list_snapshots(limit=window_snapshots)
@@ -129,7 +174,19 @@ def enrich_balance_with_history(
     if hist_count == 0:
         return response
 
-    history_by_item = db.get_item_metric_history_bulk(snap_ids)
+    used_active_scoped_db = False
+    history_by_item: dict[str, list[dict[str, Any]]]
+    if effective_hide_legacy and hasattr(db, "get_active_item_metric_history_bulk"):
+        history_by_item = db.get_active_item_metric_history_bulk(snap_ids)
+        used_active_scoped_db = True
+    elif effective_hide_legacy and "hide_legacy" in inspect.signature(
+        db.get_item_metric_history_bulk
+    ).parameters:
+        history_by_item = db.get_item_metric_history_bulk(snap_ids, hide_legacy=True)  # type: ignore[call-arg]
+        used_active_scoped_db = True
+    else:
+        history_by_item = db.get_item_metric_history_bulk(snap_ids)
+
     enriched_items: list[ItemBalanceRow] = []
 
     for item in response.items:
@@ -151,6 +208,28 @@ def enrich_balance_with_history(
             else:
                 spark_live.append(0.0)
                 spark_net.append(0.0)
+
+        # When hide_legacy=True and SQLite only stores global (hide_legacy=False) item metrics,
+        # align the final sparkline point to the active-scoped row and shift earlier points by
+        # the current snapshot's legacy offset so sparkline endpoints and deltas do not contradict
+        # the filtered row.
+        if effective_hide_legacy and not used_active_scoped_db and spark_live:
+            cur_lp = round(float(item.live_prod), 2)
+            cur_net = round(float(item.net_live), 2)
+            lp_offset = spark_live[-1] - cur_lp
+            net_offset = spark_net[-1] - cur_net
+            if abs(lp_offset) >= 0.01:
+                spark_live = [
+                    max(0.0, round(v - lp_offset, 2)) for v in spark_live[:-1]
+                ] + [cur_lp]
+            else:
+                spark_live[-1] = cur_lp
+            if abs(net_offset) >= 0.01:
+                spark_net = [
+                    round(v - net_offset, 2) for v in spark_net[:-1]
+                ] + [cur_net]
+            else:
+                spark_net[-1] = cur_net
 
         delta_live: float | None = None
         delta_net: float | None = None
@@ -205,12 +284,18 @@ def analyze_balance(
         else extract_factory_buildings(world, include_inventories=True)
     )
 
-    # Factory membership, legacy status, and optional plan scope
+    # Factory membership, legacy status, linked extractors, stations, and optional plan scope
     machine_to_factory: dict[str, str] = {}
     factory_names: dict[str, str] = {}
     legacy_factory_ids: set[str] = set()
+    extractor_to_factories: dict[str, set[str]] = defaultdict(set)
+    extractor_resource_by_id: dict[str, str] = {}
+    extractor_purity_by_id: dict[str, str] = {}
+    station_to_factories: dict[str, set[str]] = defaultdict(set)
+    net_item_flows: dict[str, dict[str, dict[str, float]]] = {}
     if factories_result is not None:
         machine_to_factory = dict(getattr(factories_result, "machine_to_factory", {}) or {})
+        net_item_flows = dict(getattr(factories_result, "net_item_flows", None) or {})
         fac_iter = (
             getattr(factories_result, "all_factories", None)
             or getattr(factories_result, "summaries", None)
@@ -221,6 +306,32 @@ def analyze_balance(
             factory_names[f.factory_id] = f.name
             if getattr(f, "is_legacy", False):
                 legacy_factory_ids.add(f.factory_id)
+            for sid in getattr(f, "attached_station_ids", None) or []:
+                if sid:
+                    station_to_factories[str(sid)].add(f.factory_id)
+                    station_to_factories[short_class_name(str(sid))].add(f.factory_id)
+        for st_key, fid_st in (getattr(factories_result, "station_to_factory", None) or {}).items():
+            if st_key and fid_st:
+                station_to_factories[str(st_key)].add(str(fid_st))
+                station_to_factories[short_class_name(str(st_key))].add(str(fid_st))
+        for fid_st, st_list in (getattr(factories_result, "factory_stations", None) or {}).items():
+            for st_key in st_list or []:
+                if st_key:
+                    station_to_factories[str(st_key)].add(str(fid_st))
+                    station_to_factories[short_class_name(str(st_key))].add(str(fid_st))
+        for fid_ext, ext_list in (getattr(factories_result, "factory_extractors", None) or {}).items():
+            for fe in ext_list or []:
+                eaid = getattr(fe, "actor_id", None)
+                if not eaid:
+                    continue
+                eaid_s = str(eaid)
+                extractor_to_factories[eaid_s].add(str(fid_ext))
+                rc = getattr(fe, "resource_class", None)
+                if rc and eaid_s not in extractor_resource_by_id:
+                    extractor_resource_by_id[eaid_s] = short_class_name(str(rc))
+                pur = str(getattr(fe, "purity", "") or "").strip().lower()
+                if pur in PURITY_MULTIPLIERS and eaid_s not in extractor_purity_by_id:
+                    extractor_purity_by_id[eaid_s] = pur
 
     scope: PlanScope | None = None
     if plan_only:
@@ -229,15 +340,72 @@ def analyze_balance(
             trains_result=trains_result,
         )
 
-    # Resource audit rates by miner actor_id
-    resource_rate_by_miner: dict[str, tuple[str | None, float]] = {}
+    # Resource audit metadata (resource_class, purity) by miner actor_id
+    resource_info_by_miner: dict[str, tuple[str | None, str]] = {}
     if resources_result is not None:
         for node in getattr(resources_result, "nodes", []) or []:
             if node.miner_actor_id and node.resource_class and node.resource_class != "Geothermal":
-                resource_rate_by_miner[node.miner_actor_id] = (
+                resource_info_by_miner[node.miner_actor_id] = (
                     node.resource_class,
-                    float(node.current_rate_per_min),
+                    str(getattr(node, "purity", "") or "").strip().lower(),
                 )
+
+    # Resolve pipe-network fluid class per actor for fluid buffers (Build_IndustrialTank_C, Build_PipeStorageTank_C)
+    extracted_cache = getattr(factories_result, "extracted", None) if factories_result is not None else None
+    pipe_fluid_by_actor: dict[str, str] = {}
+    has_fluid_buffer_stock = any(
+        b.category == "fluid_buffer" and b.fluid_box_m3 is not None and b.fluid_box_m3 > 0.0
+        for b in all_buildings
+    )
+    if has_fluid_buffer_stock:
+        if extracted_cache is not None:
+            pipe_networks = extracted_cache.pipe_networks
+            pipe_connections = extracted_cache.pipe_connections
+        elif hasattr(world, "decode_class"):
+            pipe_networks = extract_pipe_networks(world)
+            pipe_connections = extract_pipe_connections(world)
+        else:
+            pipe_networks = []
+            pipe_connections = []
+        net_id_to_fluid: dict[int, str] = {
+            pn.pipe_network_id: short_class_name(pn.fluid_descriptor)
+            for pn in pipe_networks
+            if pn.fluid_descriptor
+        }
+        for pc in pipe_connections:
+            if pc.pipe_network_id in net_id_to_fluid and pc.outer_path:
+                pipe_fluid_by_actor[pc.outer_path] = net_id_to_fluid[pc.pipe_network_id]
+        for pn in pipe_networks:
+            if pn.fluid_descriptor:
+                fl = short_class_name(pn.fluid_descriptor)
+                for ref in pn.integrant_refs:
+                    pipe_fluid_by_actor.setdefault(ref, fl)
+                    if "." in ref:
+                        pipe_fluid_by_actor.setdefault(ref.rsplit(".", 1)[0], fl)
+
+    # Map producing AWESOME Sinks to incoming traced belts (for belt-estimated sink_rate)
+    sink_incoming_belts: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    if extracted_cache is not None:
+        belt_item_map = getattr(factories_result, "belt_item_map", None) or {}
+        if belt_item_map:
+            sink_ids = {b.actor_id for b in all_buildings if b.category == "sink"}
+            if sink_ids:
+                fc_by_id = {c.component_id: c for c in extracted_cache.factory_connections}
+                for fc in extracted_cache.factory_connections:
+                    if fc.outer_path not in sink_ids or not fc.connected_component:
+                        continue
+                    other = fc_by_id.get(fc.connected_component)
+                    if other is None or not other.outer_path:
+                        continue
+                    tr_ic = belt_item_map.get(other.outer_path)
+                    if not tr_ic or tr_ic in _SPECIAL_FILTER_DESCRIPTORS:
+                        continue
+                    belt_obj = extracted_cache.belts_by_id.get(other.outer_path)
+                    lift_obj = extracted_cache.lifts_by_id.get(other.outer_path)
+                    tier = belt_obj.tier if belt_obj is not None else (lift_obj.tier if lift_obj is not None else 1)
+                    sink_incoming_belts[fc.outer_path].append(
+                        (tr_ic, _BELT_TIER_RATE_PER_MIN.get(tier, 60.0))
+                    )
 
     stats: dict[str, dict[str, Any]] = defaultdict(
         lambda: {
@@ -259,21 +427,54 @@ def analyze_balance(
             return catalog.get_inventory_unit(item_cls)
         return "items"
 
-    def _is_excluded_building(actor_id: str) -> bool:
-        fid = machine_to_factory.get(actor_id)
+    def _is_excluded_building(b: FactoryBuildingData) -> bool:
+        fid = machine_to_factory.get(b.actor_id)
+        ext_fids = extractor_to_factories.get(b.actor_id, set())
         if plan_only:
             assert scope is not None
-            return fid is None or fid not in scope.factory_ids
+            if fid is not None and fid in scope.factory_ids:
+                return False
+            if ext_fids and (ext_fids & scope.factory_ids):
+                return False
+            return True
         if hide_legacy:
-            return fid is not None and fid in legacy_factory_ids
+            if fid is not None:
+                if fid in legacy_factory_ids:
+                    if b.category == "extractor" and any(
+                        ef not in legacy_factory_ids for ef in ext_fids
+                    ):
+                        return False
+                    return True
+                return False
+            if ext_fids and ext_fids <= legacy_factory_ids:
+                return True
         return False
+
+    def _resolve_building_factory_id(b: FactoryBuildingData) -> str | None:
+        fid = machine_to_factory.get(b.actor_id)
+        if fid is not None:
+            if not plan_only or (scope is not None and fid in scope.factory_ids):
+                if not hide_legacy or fid not in legacy_factory_ids:
+                    return fid
+        ext_fids = extractor_to_factories.get(b.actor_id)
+        if ext_fids:
+            if plan_only and scope is not None:
+                in_scope = sorted(ext_fids & scope.factory_ids)
+                if in_scope:
+                    return in_scope[0]
+            if hide_legacy:
+                active_fids = sorted(ef for ef in ext_fids if ef not in legacy_factory_ids)
+                if active_fids:
+                    return active_fids[0]
+            return sorted(ext_fids)[0]
+        return fid
 
     # 1. Production buildings, extractors, generators, storage, fluid buffers, sinks
     for b in all_buildings:
-        if _is_excluded_building(b.actor_id):
+        if _is_excluded_building(b):
             continue
 
-        fid = machine_to_factory.get(b.actor_id)
+        fid = _resolve_building_factory_id(b)
         fname = factory_names.get(fid) if fid else None
         x_m, y_m, z_m = unreal_cm_to_m(b.pos_cm)
         pos_vec = Vec3M(x=round(x_m, 2), y=round(y_m, 2), z=round(z_m, 2))
@@ -284,11 +485,30 @@ def analyze_balance(
         for inv in (*b.input_inventory, *b.output_inventory):
             stored_by_item[inv.item_short_class] += inv.quantity
 
+        # Include fluid buffer tank contents (Build_IndustrialTank_C, Build_PipeStorageTank_C)
+        if b.category == "fluid_buffer" and b.fluid_box_m3 is not None and b.fluid_box_m3 > 0.0:
+            fl_cls = pipe_fluid_by_actor.get(b.actor_id)
+            if fl_cls and stored_by_item.get(fl_cls, 0.0) <= 0.0:
+                stored_by_item[fl_cls] += max(0.0, float(b.fluid_box_m3))
+
+        # Include Coal/Nuclear generator fluid_box_m3 fallback when Water is absent from input_inventory
+        if (
+            b.category == "generator"
+            and b.short_class in GENERATOR_SUPPLEMENTAL_WATER_M3_MIN
+            and b.fluid_box_m3 is not None
+            and b.fluid_box_m3 > 0.0
+            and stored_by_item.get("Desc_Water_C", 0.0) <= 0.0
+        ):
+            stored_by_item["Desc_Water_C"] += max(0.0, float(b.fluid_box_m3))
+
+        recorded_stored_items: set[str] = set()
+
         for item_cls, qty in stored_by_item.items():
             if qty <= 0.0:
                 continue
             stats[item_cls]["stored_total"] += qty
             if b.category in ("storage", "fluid_buffer"):
+                recorded_stored_items.add(item_cls)
                 locations[item_cls].append(
                     ItemLocationEntry(
                         kind="storage",
@@ -306,63 +526,74 @@ def analyze_balance(
         if b.category == "production" and b.recipe_class:
             rec_short = short_class_name(b.recipe_class)
             rec = catalog.recipes.get(rec_short)
-            if rec is None:
-                continue
-            clock = max(0.0, float(b.current_potential))
-            boost = max(1.0, float(b.current_production_boost))
-            eff = _machine_live_efficiency(b)
+            if rec is not None:
+                clock = max(0.0, float(b.current_potential))
+                boost = max(1.0, float(b.current_production_boost))
+                eff = _machine_live_efficiency(b)
 
-            for prod in rec.get("products", []):
-                ic = prod["item_class"]
-                max_r = float(prod.get("per_min", 0.0)) * clock * boost
-                live_r = max_r * eff
-                stats[ic]["max_prod"] += max_r
-                stats[ic]["live_prod"] += live_r
-                stats[ic]["producer_count"] += 1
-                locations[ic].append(
-                    ItemLocationEntry(
-                        kind="producer",
-                        entity_id=b.actor_id,
-                        label=f"{b_name} ({rec.get('display_name', rec_short)})",
-                        factory_id=fid,
-                        factory_name=fname,
-                        pos_m=pos_vec,
-                        rate_per_min=round(live_r, 2),
-                        stored_units=round(stored_by_item.get(ic, 0.0), 2),
-                        unit="m3" if _unit_inv(ic) == "m3" else "items",
+                for prod in rec.get("products", []):
+                    ic = prod["item_class"]
+                    max_r = float(prod.get("per_min", 0.0)) * clock * boost
+                    live_r = max_r * eff
+                    stats[ic]["max_prod"] += max_r
+                    stats[ic]["live_prod"] += live_r
+                    stats[ic]["producer_count"] += 1
+                    st_qty = stored_by_item.get(ic, 0.0) if ic not in recorded_stored_items else 0.0
+                    recorded_stored_items.add(ic)
+                    locations[ic].append(
+                        ItemLocationEntry(
+                            kind="producer",
+                            entity_id=b.actor_id,
+                            label=f"{b_name} ({rec.get('display_name', rec_short)})",
+                            factory_id=fid,
+                            factory_name=fname,
+                            pos_m=pos_vec,
+                            rate_per_min=round(live_r, 2),
+                            stored_units=round(st_qty, 2),
+                            unit="m3" if _unit_inv(ic) == "m3" else "items",
+                        )
                     )
-                )
 
-            for ing in rec.get("ingredients", []):
-                ic = ing["item_class"]
-                # Somersloop boosts output only, NOT ingredient consumption
-                max_r = float(ing.get("per_min", 0.0)) * clock
-                live_r = max_r * eff
-                stats[ic]["max_cons"] += max_r
-                stats[ic]["live_cons"] += live_r
-                stats[ic]["consumer_count"] += 1
-                locations[ic].append(
-                    ItemLocationEntry(
-                        kind="consumer",
-                        entity_id=b.actor_id,
-                        label=f"{b_name} ({rec.get('display_name', rec_short)})",
-                        factory_id=fid,
-                        factory_name=fname,
-                        pos_m=pos_vec,
-                        rate_per_min=round(live_r, 2),
-                        stored_units=round(stored_by_item.get(ic, 0.0), 2),
-                        unit="m3" if _unit_inv(ic) == "m3" else "items",
+                for ing in rec.get("ingredients", []):
+                    ic = ing["item_class"]
+                    # Somersloop boosts output only, NOT ingredient consumption
+                    max_r = float(ing.get("per_min", 0.0)) * clock
+                    live_r = max_r * eff
+                    stats[ic]["max_cons"] += max_r
+                    stats[ic]["live_cons"] += live_r
+                    stats[ic]["consumer_count"] += 1
+                    st_qty = stored_by_item.get(ic, 0.0) if ic not in recorded_stored_items else 0.0
+                    recorded_stored_items.add(ic)
+                    locations[ic].append(
+                        ItemLocationEntry(
+                            kind="consumer",
+                            entity_id=b.actor_id,
+                            label=f"{b_name} ({rec.get('display_name', rec_short)})",
+                            factory_id=fid,
+                            factory_name=fname,
+                            pos_m=pos_vec,
+                            rate_per_min=round(live_r, 2),
+                            stored_units=round(st_qty, 2),
+                            unit="m3" if _unit_inv(ic) == "m3" else "items",
+                        )
                     )
-                )
 
         elif b.category == "extractor":
-            ic, max_r = _extractor_rate_per_min(b, catalog, resource_rate_by_miner)
+            ic, max_r = _extractor_rate_per_min(
+                b,
+                catalog,
+                resource_info_by_miner,
+                extractor_resource_by_id=extractor_resource_by_id,
+                extractor_purity_by_id=extractor_purity_by_id,
+            )
             if ic and max_r > 0.0:
                 eff = _machine_live_efficiency(b)
                 live_r = max_r * eff
                 stats[ic]["max_prod"] += max_r
                 stats[ic]["live_prod"] += live_r
                 stats[ic]["producer_count"] += 1
+                st_qty = stored_by_item.get(ic, 0.0) if ic not in recorded_stored_items else 0.0
+                recorded_stored_items.add(ic)
                 locations[ic].append(
                     ItemLocationEntry(
                         kind="producer",
@@ -372,7 +603,7 @@ def analyze_balance(
                         factory_name=fname,
                         pos_m=pos_vec,
                         rate_per_min=round(live_r, 2),
-                        stored_units=round(stored_by_item.get(ic, 0.0), 2),
+                        stored_units=round(st_qty, 2),
                         unit="m3" if _unit_inv(ic) == "m3" else "items",
                     )
                 )
@@ -380,6 +611,11 @@ def analyze_balance(
         elif b.category == "generator":
             rated_mw = _compute_generator_rated_mw(b, catalog)
             fuel_short = short_class_name(b.current_fuel_class) if b.current_fuel_class else None
+            if not fuel_short:
+                for inv in b.input_inventory:
+                    if inv.item_short_class != "Desc_Water_C":
+                        fuel_short = inv.item_short_class
+                        break
             if fuel_short and rated_mw > 0.0:
                 dem = _estimate_generator_fuel_demand_per_min(b, catalog, fuel_short, rated_mw)
                 if dem > 0.0:
@@ -387,6 +623,12 @@ def analyze_balance(
                     stats[fuel_short]["max_cons"] += dem
                     stats[fuel_short]["live_cons"] += live_dem
                     stats[fuel_short]["consumer_count"] += 1
+                    st_qty = (
+                        stored_by_item.get(fuel_short, 0.0)
+                        if fuel_short not in recorded_stored_items
+                        else 0.0
+                    )
+                    recorded_stored_items.add(fuel_short)
                     locations[fuel_short].append(
                         ItemLocationEntry(
                             kind="consumer",
@@ -396,10 +638,12 @@ def analyze_balance(
                             factory_name=fname,
                             pos_m=pos_vec,
                             rate_per_min=round(live_dem, 2),
-                            stored_units=round(stored_by_item.get(fuel_short, 0.0), 2),
+                            stored_units=round(st_qty, 2),
                             unit="m3" if _unit_inv(fuel_short) == "m3" else "items",
                         )
                     )
+
+            # Supplemental Water consumption + location entry for Coal / Nuclear generators
             water_rate = GENERATOR_SUPPLEMENTAL_WATER_M3_MIN.get(b.short_class, 0.0)
             if water_rate > 0.0:
                 max_w = water_rate * max(0.0, b.current_potential)
@@ -407,32 +651,152 @@ def analyze_balance(
                 stats["Desc_Water_C"]["max_cons"] += max_w
                 stats["Desc_Water_C"]["live_cons"] += live_w
                 stats["Desc_Water_C"]["consumer_count"] += 1
-                if b.fluid_box_m3:
-                    stats["Desc_Water_C"]["stored_total"] += max(0.0, b.fluid_box_m3)
-
-        elif b.category == "sink":
-            # Sinks consume items from incoming belts; record any items seen in input buffer or traced belt
-            for inv in b.input_inventory:
-                ic = inv.item_short_class
-                stats[ic]["sink_rate"] += inv.quantity
-                locations[ic].append(
+                w_stored = (
+                    stored_by_item.get("Desc_Water_C", 0.0)
+                    if "Desc_Water_C" not in recorded_stored_items
+                    else 0.0
+                )
+                recorded_stored_items.add("Desc_Water_C")
+                locations["Desc_Water_C"].append(
                     ItemLocationEntry(
-                        kind="sink",
+                        kind="consumer",
                         entity_id=b.actor_id,
                         label=b_name,
                         factory_id=fid,
                         factory_name=fname,
                         pos_m=pos_vec,
-                        rate_per_min=round(inv.quantity, 2),
-                        stored_units=round(inv.quantity, 2),
+                        rate_per_min=round(live_w, 2),
+                        stored_units=round(w_stored, 2),
+                        unit="m3",
+                    )
+                )
+
+            # Nuclear Power Plant radioactive waste outputs (Uranium -> 10/min, Plutonium -> 1/min)
+            if (
+                b.short_class == "Build_GeneratorNuclear_C"
+                and fuel_short in NUCLEAR_GENERATOR_WASTE_PER_MIN
+            ):
+                waste_cls, base_waste_rate = NUCLEAR_GENERATOR_WASTE_PER_MIN[fuel_short]
+                clock = max(0.0, float(b.current_potential))
+                eff = _machine_live_efficiency(b)
+                max_waste = base_waste_rate * clock
+                live_waste = max_waste * eff
+                stats[waste_cls]["max_prod"] += max_waste
+                stats[waste_cls]["live_prod"] += live_waste
+                stats[waste_cls]["producer_count"] += 1
+                w_st_qty = (
+                    stored_by_item.get(waste_cls, 0.0)
+                    if waste_cls not in recorded_stored_items
+                    else 0.0
+                )
+                recorded_stored_items.add(waste_cls)
+                locations[waste_cls].append(
+                    ItemLocationEntry(
+                        kind="producer",
+                        entity_id=b.actor_id,
+                        label=b_name,
+                        factory_id=fid,
+                        factory_name=fname,
+                        pos_m=pos_vec,
+                        rate_per_min=round(live_waste, 2),
+                        stored_units=round(w_st_qty, 2),
                         unit="items",
+                    )
+                )
+
+        elif b.category == "sink":
+            # Never add static input_inventory counts into sink_rate (items/min).
+            # Estimate sink_rate only from connected traced belts on actively producing sinks.
+            if b.is_producing and not b.is_production_paused:
+                for ic, belt_cap in sink_incoming_belts.get(b.actor_id, ()):
+                    fac_flows = net_item_flows.get(fid, {}) if fid else {}
+                    fac_live_out = float(fac_flows.get("live_outputs", {}).get(ic, 0.0))
+                    fac_max_out = float(fac_flows.get("max_outputs", {}).get(ic, 0.0))
+                    if fac_live_out > 0.0:
+                        est_rate = min(belt_cap, fac_live_out)
+                    elif fac_max_out > 0.0:
+                        est_rate = min(belt_cap, fac_max_out)
+                    else:
+                        est_rate = belt_cap
+                    stats[ic]["sink_rate"] += est_rate
+                    st_qty = stored_by_item.get(ic, 0.0) if ic not in recorded_stored_items else 0.0
+                    recorded_stored_items.add(ic)
+                    locations[ic].append(
+                        ItemLocationEntry(
+                            kind="sink",
+                            entity_id=b.actor_id,
+                            label=b_name,
+                            factory_id=fid,
+                            factory_name=fname,
+                            pos_m=pos_vec,
+                            rate_per_min=round(est_rate, 2),
+                            stored_units=round(st_qty, 2),
+                            unit="items",
+                        )
+                    )
+            for inv in b.input_inventory:
+                ic = inv.item_short_class
+                if ic not in recorded_stored_items and stored_by_item.get(ic, 0.0) > 0.0:
+                    recorded_stored_items.add(ic)
+                    locations[ic].append(
+                        ItemLocationEntry(
+                            kind="sink",
+                            entity_id=b.actor_id,
+                            label=b_name,
+                            factory_id=fid,
+                            factory_name=fname,
+                            pos_m=pos_vec,
+                            rate_per_min=0.0,
+                            stored_units=round(stored_by_item[ic], 2),
+                            unit="items",
+                        )
+                    )
+
+        # Record any remaining non-zero machine/generator buffers so stored_total reconciles with locations
+        for item_cls, qty in stored_by_item.items():
+            if qty > 0.0 and item_cls not in recorded_stored_items:
+                locations[item_cls].append(
+                    ItemLocationEntry(
+                        kind="storage",
+                        entity_id=b.actor_id,
+                        label=f"{b_name} (Buffer)",
+                        factory_id=fid,
+                        factory_name=fname,
+                        pos_m=pos_vec,
+                        rate_per_min=0.0,
+                        stored_units=round(qty, 2),
+                        unit="m3" if _unit_inv(item_cls) == "m3" else "items",
                     )
                 )
 
     # 2. Train platforms & freight cars (stored totals, locations, rail transport capacity)
     if trains_result is not None and getattr(trains_result, "stations", None):
-        station_by_id_schema = {s.station_id: s for s in trains_result.stations}
+        legacy_station_keys: set[str] = set()
         for st in trains_result.stations:
+            attached_fids: set[str] = set()
+            if st.parent_factory_id:
+                attached_fids.add(st.parent_factory_id)
+            for key in (st.station_id, st.actor_id, short_class_name(st.actor_id)):
+                if key:
+                    attached_fids.update(station_to_factories.get(key, ()))
+            st_is_legacy = _is_legacy_name(st.name) or (
+                bool(attached_fids) and attached_fids <= legacy_factory_ids
+            )
+            if st_is_legacy:
+                for key in (
+                    st.station_id,
+                    st.actor_id,
+                    short_class_name(st.actor_id),
+                    st.identifier_path,
+                ):
+                    if key:
+                        legacy_station_keys.add(key)
+
+        for st in trains_result.stations:
+            if hide_legacy and (
+                st.station_id in legacy_station_keys or st.actor_id in legacy_station_keys
+            ):
+                continue
             if plan_only:
                 assert scope is not None
                 if (
@@ -459,13 +823,29 @@ def analyze_balance(
                         )
                     )
         for tr in getattr(trains_result, "trains", []) or []:
+            if hide_legacy:
+                if _is_legacy_name(tr.name):
+                    continue
+                tr_stops = list(getattr(tr, "stops", None) or [])
+                if tr_stops and all(
+                    (
+                        (s.station_id and s.station_id in legacy_station_keys)
+                        or (
+                            s.station_identifier_path
+                            and s.station_identifier_path in legacy_station_keys
+                        )
+                    )
+                    for s in tr_stops
+                ):
+                    continue
             if plan_only:
                 assert scope is not None
                 if tr.train_id not in scope.train_ids and tr.actor_id not in scope.train_ids:
                     continue
-            for car_cap in tr.car_capacities:
-                if car_cap.item_class and car_cap.max_throughput_per_min > 0.0:
-                    stats[car_cap.item_class]["rail_capacity"] += car_cap.max_throughput_per_min
+            if tr.self_driving_enabled and not tr.is_derailed:
+                for car_cap in tr.car_capacities:
+                    if car_cap.item_class and car_cap.max_throughput_per_min > 0.0:
+                        stats[car_cap.item_class]["rail_capacity"] += car_cap.max_throughput_per_min
             for veh in tr.vehicles:
                 for inv in veh.inventory:
                     ic = inv.item_class
@@ -483,7 +863,6 @@ def analyze_balance(
                             unit=inv.unit,
                         )
                     )
-        _ = station_by_id_schema
     else:
         # Standalone extraction when analysis/trains.py is not provided
         raw_platforms = (
@@ -496,13 +875,32 @@ def analyze_balance(
             trains if trains is not None else extract_trains(world, include_inventories=True)
         )
 
+        raw_legacy_station_keys: set[str] = set()
         station_for_plat: dict[str, tuple[TrainStationData, int]] = {}
         for st in raw_stations:
+            attached_fids = set()
+            for key in (st.actor_id, short_class_name(st.actor_id), st.identifier_path):
+                if key:
+                    attached_fids.update(station_to_factories.get(key, ()))
+            st_is_legacy = _is_legacy_name(st.name) or (
+                bool(attached_fids) and attached_fids <= legacy_factory_ids
+            )
+            if st_is_legacy:
+                for key in (st.actor_id, short_class_name(st.actor_id), st.identifier_path):
+                    if key:
+                        raw_legacy_station_keys.add(key)
             for bay_idx, p_id in enumerate(st.platform_chain, start=1):
                 station_for_plat[p_id] = (st, bay_idx)
 
         for plat in raw_platforms:
             st_info = station_for_plat.get(plat.actor_id)
+            if hide_legacy and st_info is not None:
+                st_obj = st_info[0]
+                if (
+                    st_obj.actor_id in raw_legacy_station_keys
+                    or short_class_name(st_obj.actor_id) in raw_legacy_station_keys
+                ):
+                    continue
             if plan_only:
                 assert scope is not None
                 if st_info is None:
@@ -536,6 +934,14 @@ def analyze_balance(
 
         # Estimate rail capacity per item carried on trains (fallback loop time 6.0 min)
         for tr in raw_trains:
+            if hide_legacy:
+                if _is_legacy_name(tr.name):
+                    continue
+                tt_stops = list(tr.timetable.stops) if tr.timetable else []
+                if tt_stops and all(
+                    s.station_identifier_path in raw_legacy_station_keys for s in tt_stops
+                ):
+                    continue
             if plan_only:
                 assert scope is not None
                 visits_plan = bool(
@@ -548,6 +954,7 @@ def analyze_balance(
                 if not visits_plan and tr.actor_id not in scope.train_ids:
                     continue
             est_loop_min = max(2.0, 2.0 * max(1, len(tr.timetable.stops) if tr.timetable else 1))
+            active_train = bool(tr.is_self_driving_enabled and not tr.is_derailed)
             for slot_idx, veh in enumerate(tr.vehicles):
                 if veh.vehicle_kind != "freight_wagon":
                     continue
@@ -571,10 +978,11 @@ def analyze_balance(
                             unit=inv.unit,
                         )
                     )
-                for ic in car_items:
-                    if ic in catalog.items:
-                        cap, _u = catalog.get_freight_car_capacity(ic)
-                        stats[ic]["rail_capacity"] += cap / est_loop_min
+                if active_train:
+                    for ic in car_items:
+                        if ic in catalog.items:
+                            cap, _u = catalog.get_freight_car_capacity(ic)
+                            stats[ic]["rail_capacity"] += cap / est_loop_min
 
     # 3. Assemble ItemBalanceRow list
     rows: list[ItemBalanceRow] = []
@@ -644,7 +1052,9 @@ def analyze_balance(
         items=rows,
     )
     if db is not None:
-        response = enrich_balance_with_history(response, db)
+        response = enrich_balance_with_history(
+            response, db, hide_legacy=hide_legacy, plan_only=plan_only
+        )
     return BalanceAnalysisResult(response=response, locations_by_item=dict(locations))
 
 
@@ -1223,6 +1633,7 @@ def build_macro_graph(
     nodes_by_id: dict[str, MacroGraphNode] = {}
     station_to_node: dict[str, str] = {}
     hidden_factory_ids: set[str] = set()
+    hidden_station_keys: set[str] = set()
 
     scope: PlanScope | None = None
     if plan_only:
@@ -1260,13 +1671,33 @@ def build_macro_graph(
                 machine_count=f.machine_count,
             )
         for st_id, fac_id in raw_st_to_fac.items():
-            if fac_id not in hidden_factory_ids and fac_id in nodes_by_id:
+            if fac_id in hidden_factory_ids:
+                hidden_station_keys.add(st_id)
+                hidden_station_keys.add(short_class_name(st_id))
+            elif fac_id in nodes_by_id:
                 station_to_node[st_id] = fac_id
+                station_to_node[short_class_name(st_id)] = fac_id
 
     # 2. Load stations and trains (prefer trains_result, else direct domain extraction)
     station_meta: dict[str, tuple[str, Vec2M, dict[int, bool | None], dict[int, list[str]]]] = {}
     if trains_result is not None and getattr(trains_result, "stations", None):
         for st in trains_result.stations:
+            st_hidden = (
+                (st.parent_factory_id in hidden_factory_ids)
+                or (st.station_id in hidden_station_keys)
+                or (st.actor_id in hidden_station_keys)
+                or (short_class_name(st.actor_id) in hidden_station_keys)
+                or (hide_legacy and _is_legacy_name(st.name))
+            )
+            if st_hidden:
+                for key in (
+                    st.station_id,
+                    st.actor_id,
+                    short_class_name(st.actor_id),
+                    st.identifier_path,
+                ):
+                    if key:
+                        hidden_station_keys.add(key)
             modes = {p.bay_index: p.is_load_mode for p in st.platforms}
             plat_items = {
                 p.bay_index: [i.item_class for i in p.inventory] for p in st.platforms
@@ -1275,13 +1706,22 @@ def build_macro_graph(
             station_meta[st.station_id] = (st.name, pos_2d, modes, plat_items)
             if st.identifier_path:
                 station_meta[st.identifier_path] = (st.name, pos_2d, modes, plat_items)
-                if st.station_id in station_to_node:
+                if st.station_id in station_to_node and not st_hidden:
                     station_to_node[st.identifier_path] = station_to_node[st.station_id]
     else:
         raw_plats = extract_train_platforms(world, include_inventories=True)
         plat_by_id = {p.actor_id: p for p in raw_plats}
         raw_stations = extract_train_stations(world, platforms=raw_plats)
         for st in raw_stations:
+            st_hidden = (
+                (st.actor_id in hidden_station_keys)
+                or (short_class_name(st.actor_id) in hidden_station_keys)
+                or (hide_legacy and _is_legacy_name(st.name))
+            )
+            if st_hidden:
+                for key in (st.actor_id, short_class_name(st.actor_id), st.identifier_path):
+                    if key:
+                        hidden_station_keys.add(key)
             modes: dict[int, bool | None] = {}
             plat_items: dict[int, list[str]] = {}
             for idx, pid in enumerate(st.platform_chain, start=1):
@@ -1294,8 +1734,12 @@ def build_macro_graph(
             station_meta[st.actor_id] = (st.name, pos_2d, modes, plat_items)
             if st.identifier_path:
                 station_meta[st.identifier_path] = (st.name, pos_2d, modes, plat_items)
+                if st.actor_id in station_to_node and not st_hidden:
+                    station_to_node[st.identifier_path] = station_to_node[st.actor_id]
 
     def _ensure_station_node(st_key: str) -> str | None:
+        if st_key in hidden_station_keys or short_class_name(st_key) in hidden_station_keys:
+            return None
         if st_key in station_to_node:
             return station_to_node[st_key]
         if plan_only:
@@ -1304,6 +1748,8 @@ def build_macro_graph(
         if info is None:
             return None
         st_name, pos_2d, _modes, _pitems = info
+        if hide_legacy and _is_legacy_name(st_name):
+            return None
         node_id = f"st:{short_class_name(st_key)}"
         if node_id not in nodes_by_id:
             nodes_by_id[node_id] = MacroGraphNode(
@@ -1432,6 +1878,8 @@ def build_macro_graph(
 
     if trains_result is not None and getattr(trains_result, "trains", None):
         for tr in trains_result.trains:
+            if hide_legacy and _is_legacy_name(tr.name):
+                continue
             stops_info = []
             for s in tr.stops:
                 lf, lf_none = _parse_filter_descriptors(s.docking_rule_set.load_filter_descriptors)
@@ -1460,6 +1908,8 @@ def build_macro_graph(
     else:
         raw_trains = extract_trains(world, include_inventories=True)
         for tr in raw_trains:
+            if hide_legacy and _is_legacy_name(tr.name):
+                continue
             if not tr.timetable or len(tr.timetable.stops) < 2:
                 continue
             stops_info = []

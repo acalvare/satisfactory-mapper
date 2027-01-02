@@ -71,6 +71,7 @@ _LOOP_SAVINGS_RE = re.compile(r"shortened by ([0-9]+(?:\.[0-9]+)?)\s*km\s*\(([0-
 # Signal hygiene thresholds
 _BIOMASS_GENERATOR_CLASSES: frozenset[str] = frozenset(
     {
+        "Build_GeneratorBiomass_C",
         "Build_GeneratorBiomass_Automated_C",
         "Build_GeneratorIntegratedBiomass_C",
     }
@@ -782,9 +783,12 @@ def _build_factory_alerts(
     station_lookup, trains_by_station = _index_stations_and_trains(trains_result)
 
     power_resp = getattr(power_result, "response", None) if power_result is not None else None
-    circuits_by_id: dict[int, Any] = {
-        c.circuit_id: c for c in (getattr(power_resp, "circuits", None) or [])
-    }
+    circuits_list = list(getattr(power_resp, "circuits", None) or [])
+    circuits_by_id: dict[int, Any] = {c.circuit_id: c for c in circuits_list}
+    primary_grid_capacity_mw = max(
+        (float(c.capacity_mw) for c in circuits_list),
+        default=0.0,
+    )
     starved_gens_by_circuit: Counter[int] = Counter()
     if power_result is not None:
         for g in getattr(power_result, "starved_generators", []) or []:
@@ -929,7 +933,21 @@ def _build_factory_alerts(
             )
 
         # 2. Starving Factory (near-100% hysteresis floor suppresses >= 97.5% cycle-boundary blips)
-        if starving_count > 0 and float(getattr(fac, "avg_efficiency", 0.0)) < _NEAR_100_HYSTERESIS_EFF_PCT:
+        is_biomass_only_factory = bool(machines) and all(
+            str(getattr(m, "building_class", "")) in _BIOMASS_GENERATOR_CLASSES for m in machines
+        )
+        is_integrated_biomass_only = bool(machines) and all(
+            str(getattr(m, "building_class", "")) == "Build_GeneratorIntegratedBiomass_C"
+            for m in machines
+        )
+        suppress_biomass_starving = is_integrated_biomass_only or (
+            is_biomass_only_factory and primary_grid_capacity_mw >= _BIOMASS_SUPPRESSION_GRID_MW
+        )
+        if (
+            starving_count > 0
+            and not suppress_biomass_starving
+            and float(getattr(fac, "avg_efficiency", 0.0)) < _NEAR_100_HYSTERESIS_EFF_PCT
+        ):
             # Tally low-fill input items across starving machines
             low_item_counts: Counter[str] = Counter()
             item_fill_sums: dict[str, list[float]] = {}
