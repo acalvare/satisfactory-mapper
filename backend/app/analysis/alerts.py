@@ -22,6 +22,7 @@ from typing import Any
 from app.analysis.factories import (
     PlanScope,
     compute_plan_scope,
+    find_causal_internal_machine_ids,
     find_harmless_internal_bp_machine_ids,
     find_terminal_machine_ids,
 )
@@ -819,15 +820,26 @@ def _build_factory_alerts(
         )
         fac_avg_eff = float(getattr(fac, "avg_efficiency", 0.0))
         # Internal (non-terminal) machines only raise warnings when top-level
-        # product/generator efficiency is actually dropping (< 97.5%).
-        suppress_internal_warnings = bool(terminal_ids) and (
-            fac_avg_eff >= _NEAR_100_HYSTERESIS_EFF_PCT
-        )
-        eval_machines = (
-            [m for m in machines if str(getattr(m, "actor_id", "")) in terminal_ids]
-            if suppress_internal_warnings
-            else machines
-        )
+        # efficiency is dropping (< 97.5%) AND they are actually on the causal
+        # upstream shortage chain for an underperforming terminal output.
+        if terminal_ids:
+            causal_internal_ids = find_causal_internal_machine_ids(
+                machines,
+                terminal_ids,
+                resolved_catalog,
+                harmless_internal_bp_ids=harmless_internal_bp_ids,
+                top_level_eff_pct=fac_avg_eff,
+            )
+            allowed_ids = (
+                terminal_ids
+                if fac_avg_eff >= _NEAR_100_HYSTERESIS_EFF_PCT
+                else (terminal_ids | causal_internal_ids)
+            )
+            eval_machines = [
+                m for m in machines if str(getattr(m, "actor_id", "")) in allowed_ids
+            ]
+        else:
+            eval_machines = machines
 
         starving_machines = [m for m in eval_machines if getattr(m, "health_status", "") == "starving"]
         bp_machines = [

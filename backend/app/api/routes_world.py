@@ -14,7 +14,12 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from fastapi.responses import FileResponse, StreamingResponse
 
 from app.analysis.diff import _dict_to_snapshot_summary
-from app.analysis.factories import compute_plan_scope, find_terminal_machine_ids
+from app.analysis.factories import (
+    compute_plan_scope,
+    find_causal_internal_machine_ids,
+    find_harmless_internal_bp_machine_ids,
+    find_terminal_machine_ids,
+)
 from app.analysis.fluid_diagnostics import (
     _generator_fuel_rate_per_min,
     analyze_fluid_and_power_diagnostics,
@@ -297,12 +302,30 @@ def _compute_factory_hover_bottlenecks(
         catalog,
         buildings_by_id=buildings_by_id,
     )
+    harmless_bp_ids = find_harmless_internal_bp_machine_ids(
+        machines,
+        leaving_output_items,
+        catalog,
+    )
     fac_eff = float(
         getattr(summary, "avg_efficiency", None)
         if (summary is not None and getattr(summary, "avg_efficiency", None) is not None)
         else getattr(detail, "avg_efficiency", 0.0)
     )
-    suppress_internal_warnings = bool(terminal_ids) and (fac_eff >= 97.5)
+    if terminal_ids:
+        causal_internal_ids = find_causal_internal_machine_ids(
+            machines,
+            terminal_ids,
+            catalog,
+            harmless_internal_bp_ids=harmless_bp_ids,
+            buildings_by_id=buildings_by_id,
+            top_level_eff_pct=fac_eff,
+        )
+        relevant_warning_ids: set[str] | None = (
+            terminal_ids if fac_eff >= 97.5 else (terminal_ids | causal_internal_ids)
+        )
+    else:
+        relevant_warning_ids = None
 
     internally_consumed_items: set[str] = set()
     for m in machines:
@@ -364,7 +387,7 @@ def _compute_factory_hover_bottlenecks(
         if is_paused:
             paused_machines += 1
             continue
-        if suppress_internal_warnings and actor_id not in terminal_ids:
+        if relevant_warning_ids is not None and actor_id not in relevant_warning_ids:
             continue
         if is_unpowered:
             unpowered_machines += 1

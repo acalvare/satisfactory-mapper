@@ -1769,10 +1769,173 @@ def find_terminal_machine_ids(
     return terminal_ids
 
 
+def _machine_low_input_items(
+    m: MachineDetail,
+    catalog: Any,
+    buildings_by_id: dict[str, FactoryBuildingData] | None = None,
+) -> set[str]:
+    """Return short item class names for inputs that are missing or low (<50% fill / <1.5 cycles)."""
+    low: set[str] = set()
+    inv_by_cls = {
+        short_class_name(str(e.item_class)): e
+        for e in (getattr(m, "input_inventory", None) or [])
+        if getattr(e, "item_class", None)
+    }
+    recipes_map = (getattr(catalog, "recipes", None) or {}) if catalog is not None else {}
+    buildings_meta = (getattr(catalog, "buildings", None) or {}) if catalog is not None else {}
+
+    rc = getattr(m, "recipe_class", None)
+    if rc and recipes_map:
+        rec = recipes_map.get(short_class_name(str(rc))) or recipes_map.get(str(rc))
+        if rec:
+            for ing in rec.get("ingredients") or []:
+                ic = short_class_name(str(ing.get("item_class", "")))
+                if not ic:
+                    continue
+                entry = inv_by_cls.get(ic)
+                amt = float(ing.get("amount", 0.0) or 0.0)
+                if entry is None:
+                    low.add(ic)
+                elif entry.fill_pct is not None and float(entry.fill_pct) < 50.0:
+                    low.add(ic)
+                elif amt > 0.0 and float(entry.quantity) < amt * 1.5:
+                    low.add(ic)
+            return low
+
+    # Power generators or machines without a recipe_class
+    for ic, entry in inv_by_cls.items():
+        if entry.fill_pct is None or float(entry.fill_pct) < 50.0:
+            low.add(ic)
+
+    aid = str(getattr(m, "actor_id", ""))
+    b = buildings_by_id.get(aid) if (buildings_by_id is not None and aid) else None
+    bcls = str(getattr(m, "building_class", "") or (getattr(b, "short_class", "") if b else ""))
+    bmeta = buildings_meta.get(bcls) or {}
+
+    if b is not None and getattr(b, "category", None) == "generator":
+        fuel_cls = short_class_name(str(getattr(b, "current_fuel_class", None) or ""))
+        if fuel_cls:
+            entry = inv_by_cls.get(fuel_cls)
+            if entry is None or entry.fill_pct is None or float(entry.fill_pct) < 50.0:
+                low.add(fuel_cls)
+            for f_entry in bmeta.get("fuels") or []:
+                if short_class_name(str(f_entry.get("fuel_class", ""))) == fuel_cls:
+                    supp = short_class_name(str(f_entry.get("supplemental_class", "")))
+                    if supp:
+                        s_entry = inv_by_cls.get(supp)
+                        if s_entry is None or s_entry.fill_pct is None or float(s_entry.fill_pct) < 50.0:
+                            low.add(supp)
+                    break
+    elif not inv_by_cls and bmeta.get("category") == "generator":
+        for f_entry in bmeta.get("fuels") or []:
+            fc = short_class_name(str(f_entry.get("fuel_class", "")))
+            if fc:
+                low.add(fc)
+            supp = short_class_name(str(f_entry.get("supplemental_class", "")))
+            if supp:
+                low.add(supp)
+
+    return low
+
+
+def find_causal_internal_machine_ids(
+    machines: list[MachineDetail],
+    terminal_machine_ids: set[str],
+    catalog: Any,
+    *,
+    harmless_internal_bp_ids: set[str] | None = None,
+    buildings_by_id: dict[str, FactoryBuildingData] | None = None,
+    top_level_eff_pct: float | None = None,
+) -> set[str]:
+    """Trace backwards from underperforming terminal machines to find ONLY internal
+    machines that are actually causing a top-level input shortage.
+
+    An internal (non-terminal) machine is causal iff:
+      1. Top-level terminal efficiency has actually dropped (< 97.5%),
+      2. An underperforming terminal machine (or an already-causal internal machine)
+         is missing or low on an input item X that this internal machine produces, AND
+      3. This internal machine is itself underperforming/unpowered/starving (excluding
+         standby, no_recipe, and harmless single-output back-pressured machines whose
+         output slot is already full of X).
+    """
+    if not machines or not terminal_machine_ids or catalog is None:
+        return set()
+    if top_level_eff_pct is not None and top_level_eff_pct >= 97.5:
+        return set()
+
+    recipes_map = getattr(catalog, "recipes", None) or {}
+    if not recipes_map:
+        return set()
+
+    harmless_bp = harmless_internal_bp_ids or set()
+
+    # Seed short items from underperforming terminal machines (not back_pressured/unpowered/standby)
+    queue: deque[str] = deque()
+    seen_items: set[str] = set()
+    for m in machines:
+        aid = str(getattr(m, "actor_id", ""))
+        if aid not in terminal_machine_ids:
+            continue
+        hs = str(getattr(m, "health_status", ""))
+        if hs in ("standby", "no_recipe", "back_pressured", "unpowered"):
+            continue
+        eff = float(getattr(m, "efficiency_5m", 0.0) or 0.0)
+        if eff < 97.5 or hs in ("starving", "degraded"):
+            for ic in _machine_low_input_items(m, catalog, buildings_by_id=buildings_by_id):
+                if ic not in seen_items:
+                    seen_items.add(ic)
+                    queue.append(ic)
+
+    if not queue:
+        return set()
+
+    # Index internal machines by the items they produce
+    producers_by_item: dict[str, list[MachineDetail]] = defaultdict(list)
+    for m in machines:
+        aid = str(getattr(m, "actor_id", ""))
+        if not aid or aid in terminal_machine_ids or aid in harmless_bp:
+            continue
+        hs = str(getattr(m, "health_status", ""))
+        if hs in ("standby", "no_recipe"):
+            continue
+        rc = getattr(m, "recipe_class", None)
+        if not rc:
+            continue
+        rec = recipes_map.get(short_class_name(str(rc))) or recipes_map.get(str(rc))
+        if not rec:
+            continue
+        for prod in rec.get("products") or []:
+            prod_cls = short_class_name(str(prod.get("item_class", "")))
+            if prod_cls:
+                producers_by_item[prod_cls].append(m)
+
+    causal_ids: set[str] = set()
+    while queue:
+        ic = queue.popleft()
+        for m in producers_by_item.get(ic, ()):
+            aid = str(getattr(m, "actor_id", ""))
+            if aid in causal_ids:
+                continue
+            hs = str(getattr(m, "health_status", ""))
+            eff = float(getattr(m, "efficiency_5m", 0.0) or 0.0)
+            if eff < 97.5 or hs in ("starving", "degraded", "unpowered", "back_pressured"):
+                causal_ids.add(aid)
+                if hs not in ("unpowered", "back_pressured"):
+                    for next_ic in _machine_low_input_items(
+                        m, catalog, buildings_by_id=buildings_by_id
+                    ):
+                        if next_ic not in seen_items:
+                            seen_items.add(next_ic)
+                            queue.append(next_ic)
+
+    return causal_ids
+
+
 def _rollup_factory_health(
     machines: list[MachineDetail],
     harmless_internal_bp_ids: set[str] | None = None,
     terminal_machine_ids: set[str] | None = None,
+    causal_internal_machine_ids: set[str] | None = None,
 ) -> tuple[FactoryHealthStatus, list[str], float, int]:
     if not machines:
         return "idle", [], 0.0, 0
@@ -1826,14 +1989,22 @@ def _rollup_factory_health(
         )
         avg_eff = health_eff
 
-    # Internal (non-terminal) machines only raise factory health warnings if top-level
-    # terminal efficiency is actually dropping (< 97.5%).
-    suppress_internal_warnings = bool(terminal_eff_machines) and (health_eff >= 97.5)
-    warn_machines = (
-        [m for m in machines if m.actor_id in terminal_machine_ids]
-        if (suppress_internal_warnings and terminal_machine_ids)
-        else machines
-    )
+    # Internal (non-terminal) machines only raise factory health warnings if they are
+    # on the causal upstream shortage chain for an underperforming terminal output.
+    if terminal_machine_ids:
+        if causal_internal_machine_ids is not None:
+            allowed_warn_ids = (
+                set(terminal_machine_ids)
+                if health_eff >= 97.5
+                else (set(terminal_machine_ids) | set(causal_internal_machine_ids))
+            )
+            warn_machines = [m for m in machines if m.actor_id in allowed_warn_ids]
+        elif terminal_eff_machines and health_eff >= 97.5:
+            warn_machines = [m for m in machines if m.actor_id in terminal_machine_ids]
+        else:
+            warn_machines = machines
+    else:
+        warn_machines = machines
     warn_status_counts = Counter(m.health_status for m in warn_machines)
     effective_bp_count = sum(
         1
@@ -3501,10 +3672,18 @@ def analyze_factories(
             catalog,
             buildings_by_id=extracted.buildings_by_id,
         )
+        causal_internal_ids = find_causal_internal_machine_ids(
+            machines,
+            terminal_machine_ids,
+            catalog,
+            harmless_internal_bp_ids=harmless_internal_bp_ids,
+            buildings_by_id=extracted.buildings_by_id,
+        )
         health_status, inferred_flags, avg_eff, active_machines = _rollup_factory_health(
             machines,
             harmless_internal_bp_ids=harmless_internal_bp_ids,
             terminal_machine_ids=terminal_machine_ids,
+            causal_internal_machine_ids=causal_internal_ids,
         )
 
         # Recipe summary grouped by (recipe_class, building_name)
@@ -3527,14 +3706,18 @@ def analyze_factories(
             )
 
         # Factory-scoped alerts (internal machines only trigger warnings when
-        # top-level terminal product efficiency is actually dropping < 97.5%)
+        # top-level terminal efficiency is dropping < 97.5% AND they are on the
+        # causal upstream shortage chain for an underperforming terminal output)
         alerts: list[FactoryAlertRef] = []
-        suppress_internal_alerts = bool(terminal_machine_ids) and (avg_eff >= 97.5)
-        alert_machines = (
-            [m for m in machines if m.actor_id in terminal_machine_ids]
-            if suppress_internal_alerts
-            else machines
-        )
+        if terminal_machine_ids:
+            allowed_alert_ids = (
+                terminal_machine_ids
+                if avg_eff >= 97.5
+                else (terminal_machine_ids | causal_internal_ids)
+            )
+            alert_machines = [m for m in machines if m.actor_id in allowed_alert_ids]
+        else:
+            alert_machines = machines
         by_status: dict[str, list[MachineDetail]] = defaultdict(list)
         for m in alert_machines:
             by_status[m.health_status].append(m)
@@ -3765,6 +3948,7 @@ __all__ = [
     "compute_physical_direction",
     "compute_plan_scope",
     "compute_platform_fill_pct",
+    "find_causal_internal_machine_ids",
     "find_harmless_internal_bp_machine_ids",
     "find_terminal_machine_ids",
     "normalize_station_base_name",

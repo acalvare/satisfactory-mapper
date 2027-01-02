@@ -20,6 +20,7 @@ from app.analysis.balance import analyze_balance
 from app.analysis.factories import (
     _rollup_factory_health,
     analyze_factories,
+    find_causal_internal_machine_ids,
     find_harmless_internal_bp_machine_ids,
     find_terminal_machine_ids,
 )
@@ -28,7 +29,14 @@ from app.infra.catalog import GameCatalog
 from app.infra.plan_loader import parse_and_validate_plan
 from app.parser.domain_extract import short_class_name
 from app.parser.save_model import SaveWorld
-from app.schemas import FactoryDetail, FactorySummary, ItemRate, MachineDetail, Vec3M
+from app.schemas import (
+    FactoryDetail,
+    FactorySummary,
+    InventoryEntry,
+    ItemRate,
+    MachineDetail,
+    Vec3M,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LATEST_SAVE = REPO_ROOT / "data" / "test-saves" / "latest.sav"
@@ -315,6 +323,7 @@ def _make_synth_machine(
     recipe_name: str,
     eff: float,
     health: str,
+    input_inventory: list[InventoryEntry] | None = None,
 ) -> MachineDetail:
     return MachineDetail(
         actor_id=actor_id,
@@ -330,14 +339,31 @@ def _make_synth_machine(
         efficiency_5m=eff,
         power_mw=15.0 if health != "unpowered" else 0.0,
         health_status=health,  # type: ignore[arg-type]
+        input_inventory=input_inventory or [],
     )
 
 
-def test_internal_machines_only_warn_when_top_level_efficiency_drops(
+def _inv(item_class: str, display_name: str, qty: float, fill_pct: float) -> InventoryEntry:
+    return InventoryEntry(
+        item_class=item_class,
+        display_name=display_name,
+        quantity=qty,
+        unit="items",
+        fill_pct=fill_pct,
+    )
+
+
+def test_internal_machines_only_warn_when_causally_starving_top_level(
     catalog: GameCatalog,
 ) -> None:
-    """Starving/unpowered internal feeder machines must NOT warn when top-level output is >= 97.5%,
-    but MUST surface warnings as soon as top-level efficiency drops below 97.5%."""
+    """Internal feeder machines must ONLY trigger warnings when they are actually on the
+    causal input-shortage chain pulling top-level product efficiency down:
+      - Case A: Top-level 100% healthy -> broken internal Copper Smelters stay silent.
+      - Case B: Top-level drops to 80% due to imported Steel Pipe (RIP is 100% full) ->
+                unrelated broken internal Copper Smelters STILL stay silent.
+      - Case C: Top-level drops to 80% due to RIP -> Wire -> Copper Ingot chain ->
+                causal internal Smelters DO surface FACTORY_UNPOWERED / FACTORY_STARVING.
+    """
     leaving = {"Desc_ModularFrame_C"}
     outputs = [
         ItemRate(
@@ -348,19 +374,7 @@ def test_internal_machines_only_warn_when_top_level_efficiency_drops(
         )
     ]
 
-    # Case A: Top-level Steeled Frame assemblers running at 100%, internal Copper Smelters broken
-    machines_healthy_top = [
-        _make_synth_machine(
-            f"asm_{i}",
-            "Build_AssemblerMk1_C",
-            "Assembler",
-            "Recipe_Alternate_ModularFrame_C",
-            "Alternate: Steeled Frame",
-            100.0,
-            "healthy",
-        )
-        for i in range(4)
-    ] + [
+    broken_copper_smelters = [
         _make_synth_machine(
             "smelter_unp",
             "Build_SmelterMk1_C",
@@ -378,17 +392,41 @@ def test_internal_machines_only_warn_when_top_level_efficiency_drops(
             "Copper Ingot",
             35.0,
             "starving",
+            input_inventory=[_inv("Desc_OreCopper_C", "Copper Ore", 0.0, 0.0)],
         ),
     ]
 
-    harmless_a = find_harmless_internal_bp_machine_ids(machines_healthy_top, leaving, catalog)
-    terminal_a = find_terminal_machine_ids(machines_healthy_top, leaving, catalog)
+    # Case A: Top-level Steeled Frame assemblers running at 100%, internal Copper Smelters broken
+    machines_a = [
+        _make_synth_machine(
+            f"asm_{i}",
+            "Build_AssemblerMk1_C",
+            "Assembler",
+            "Recipe_Alternate_ModularFrame_C",
+            "Alternate: Steeled Frame",
+            100.0,
+            "healthy",
+            input_inventory=[
+                _inv("Desc_IronPlateReinforced_C", "Reinforced Iron Plate", 100.0, 100.0),
+                _inv("Desc_SteelPipe_C", "Steel Pipe", 200.0, 100.0),
+            ],
+        )
+        for i in range(4)
+    ] + broken_copper_smelters
+
+    harmless_a = find_harmless_internal_bp_machine_ids(machines_a, leaving, catalog)
+    terminal_a = find_terminal_machine_ids(machines_a, leaving, catalog)
+    causal_a = find_causal_internal_machine_ids(
+        machines_a, terminal_a, catalog, harmless_internal_bp_ids=harmless_a
+    )
     assert terminal_a == {f"asm_{i}" for i in range(4)}
+    assert causal_a == set()
 
     health_a, flags_a, eff_a, _ = _rollup_factory_health(
-        machines_healthy_top,
+        machines_a,
         harmless_internal_bp_ids=harmless_a,
         terminal_machine_ids=terminal_a,
+        causal_internal_machine_ids=causal_a,
     )
     assert eff_a == pytest.approx(100.0)
     assert health_a == "healthy"
@@ -398,14 +436,14 @@ def test_internal_machines_only_warn_when_top_level_efficiency_drops(
         factory_id="fac-synth-mf-healthy",
         name="Synthetic Modular Frame",
         centroid_m=Vec3M(x=0.0, y=0.0, z=0.0),
-        machine_count=len(machines_healthy_top),
+        machine_count=len(machines_a),
         active_machines=4,
         avg_efficiency=eff_a,
         health_status=health_a,
         inferred_flags=flags_a,
         power_mw=60.0,
         outputs=outputs,
-        machines=machines_healthy_top,
+        machines=machines_a,
     )
     alerts_a = analyze_alerts(
         factories_result=_FakeFactoriesContainer(
@@ -416,8 +454,9 @@ def test_internal_machines_only_warn_when_top_level_efficiency_drops(
     codes_a = {a.code for a in alerts_a.alerts}
     assert not (codes_a & {"FACTORY_UNPOWERED", "FACTORY_STARVING", "FACTORY_BACK_PRESSURED", "FACTORY_WARNING"})
 
-    # Case B: Top-level Steeled Frame assemblers drop to 80% -> internal broken Smelters MUST warn!
-    machines_degraded_top = [
+    # Case B: Top-level Steeled Frame drops to 80% because of STEEL PIPE (RIP is 100% full!).
+    # Unrelated broken Copper Smelters must STILL be ignored (noise, not cause).
+    machines_b = [
         _make_synth_machine(
             f"asm_{i}",
             "Build_AssemblerMk1_C",
@@ -425,34 +464,43 @@ def test_internal_machines_only_warn_when_top_level_efficiency_drops(
             "Recipe_Alternate_ModularFrame_C",
             "Alternate: Steeled Frame",
             80.0,
-            "degraded",
+            "starving",
+            input_inventory=[
+                _inv("Desc_IronPlateReinforced_C", "Reinforced Iron Plate", 100.0, 100.0),
+                _inv("Desc_SteelPipe_C", "Steel Pipe", 2.0, 1.0),
+            ],
         )
         for i in range(4)
-    ] + machines_healthy_top[4:]
+    ] + broken_copper_smelters
 
-    harmless_b = find_harmless_internal_bp_machine_ids(machines_degraded_top, leaving, catalog)
-    terminal_b = find_terminal_machine_ids(machines_degraded_top, leaving, catalog)
+    harmless_b = find_harmless_internal_bp_machine_ids(machines_b, leaving, catalog)
+    terminal_b = find_terminal_machine_ids(machines_b, leaving, catalog)
+    causal_b = find_causal_internal_machine_ids(
+        machines_b, terminal_b, catalog, harmless_internal_bp_ids=harmless_b
+    )
+    assert causal_b == set()
+
     health_b, flags_b, eff_b, _ = _rollup_factory_health(
-        machines_degraded_top,
+        machines_b,
         harmless_internal_bp_ids=harmless_b,
         terminal_machine_ids=terminal_b,
+        causal_internal_machine_ids=causal_b,
     )
     assert eff_b == pytest.approx(80.0)
-    assert health_b == "warning"
-    assert "unpowered_inferred" in flags_b
+    assert "unpowered_inferred" not in flags_b
 
     fac_b = FactoryDetail(
-        factory_id="fac-synth-mf-degraded",
+        factory_id="fac-synth-mf-steel-pipe",
         name="Synthetic Modular Frame",
         centroid_m=Vec3M(x=0.0, y=0.0, z=0.0),
-        machine_count=len(machines_degraded_top),
+        machine_count=len(machines_b),
         active_machines=4,
         avg_efficiency=eff_b,
         health_status=health_b,
         inferred_flags=flags_b,
         power_mw=60.0,
         outputs=outputs,
-        machines=machines_degraded_top,
+        machines=machines_b,
     )
     alerts_b = analyze_alerts(
         factories_result=_FakeFactoriesContainer(
@@ -461,6 +509,92 @@ def test_internal_machines_only_warn_when_top_level_efficiency_drops(
         catalog=catalog,
     )
     codes_b = {a.code for a in alerts_b.alerts}
-    assert "FACTORY_UNPOWERED" in codes_b
+    assert "FACTORY_UNPOWERED" not in codes_b
     assert "FACTORY_STARVING" in codes_b
+
+    # Case C: Top-level Steeled Frame drops to 80% because RIP is empty ->
+    # Stitched Iron Plate is starving for Wire -> Wire is starving for Copper Ingot ->
+    # broken Copper Smelters ARE the true cause and MUST surface!
+    machines_c = [
+        _make_synth_machine(
+            f"asm_{i}",
+            "Build_AssemblerMk1_C",
+            "Assembler",
+            "Recipe_Alternate_ModularFrame_C",
+            "Alternate: Steeled Frame",
+            80.0,
+            "degraded",
+            input_inventory=[
+                _inv("Desc_IronPlateReinforced_C", "Reinforced Iron Plate", 1.0, 1.0),
+                _inv("Desc_SteelPipe_C", "Steel Pipe", 200.0, 100.0),
+            ],
+        )
+        for i in range(4)
+    ] + [
+        _make_synth_machine(
+            "rip_1",
+            "Build_AssemblerMk1_C",
+            "Assembler",
+            "Recipe_Alternate_ReinforcedIronPlate_2_C",
+            "Alternate: Stitched Iron Plate",
+            70.0,
+            "starving",
+            input_inventory=[
+                _inv("Desc_IronPlate_C", "Iron Plate", 200.0, 100.0),
+                _inv("Desc_Wire_C", "Wire", 5.0, 1.0),
+            ],
+        ),
+        _make_synth_machine(
+            "wire_1",
+            "Build_ConstructorMk1_C",
+            "Constructor",
+            "Recipe_Wire_C",
+            "Wire",
+            60.0,
+            "starving",
+            input_inventory=[
+                _inv("Desc_CopperIngot_C", "Copper Ingot", 0.0, 0.0),
+            ],
+        ),
+    ] + broken_copper_smelters
+
+    harmless_c = find_harmless_internal_bp_machine_ids(machines_c, leaving, catalog)
+    terminal_c = find_terminal_machine_ids(machines_c, leaving, catalog)
+    causal_c = find_causal_internal_machine_ids(
+        machines_c, terminal_c, catalog, harmless_internal_bp_ids=harmless_c
+    )
+    assert causal_c == {"rip_1", "wire_1", "smelter_unp", "smelter_starv"}
+
+    health_c, flags_c, eff_c, _ = _rollup_factory_health(
+        machines_c,
+        harmless_internal_bp_ids=harmless_c,
+        terminal_machine_ids=terminal_c,
+        causal_internal_machine_ids=causal_c,
+    )
+    assert eff_c == pytest.approx(80.0)
+    assert health_c == "warning"
+    assert "unpowered_inferred" in flags_c
+
+    fac_c = FactoryDetail(
+        factory_id="fac-synth-mf-causal-chain",
+        name="Synthetic Modular Frame",
+        centroid_m=Vec3M(x=0.0, y=0.0, z=0.0),
+        machine_count=len(machines_c),
+        active_machines=4,
+        avg_efficiency=eff_c,
+        health_status=health_c,
+        inferred_flags=flags_c,
+        power_mw=60.0,
+        outputs=outputs,
+        machines=machines_c,
+    )
+    alerts_c = analyze_alerts(
+        factories_result=_FakeFactoriesContainer(
+            summaries=[], all_factories=[fac_c], factories=[fac_c]
+        ),
+        catalog=catalog,
+    )
+    codes_c = {a.code for a in alerts_c.alerts}
+    assert "FACTORY_UNPOWERED" in codes_c
+    assert "FACTORY_STARVING" in codes_c
 
