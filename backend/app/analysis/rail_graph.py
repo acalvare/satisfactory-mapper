@@ -17,9 +17,11 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from app.analysis.regions import classify_region_label
 from app.parser.domain_extract import (
     PlatformConnectionData,
     RailSignalData,
@@ -29,6 +31,7 @@ from app.parser.domain_extract import (
     TrainData,
     TrainPlatformData,
     TrainStationData,
+    extract_controlled_rail_connections,
     extract_platform_connections,
     extract_rail_signals,
     extract_rail_tracks,
@@ -44,6 +47,9 @@ from app.parser.domain_extract import (
 )
 from app.parser.save_model import SaveWorld
 from app.schemas import (
+    AlertSeverity,
+    MissingSwitchBranchDetail,
+    MissingSwitchControlDetail,
     RailDiagnosticsResponse,
     RailSegmentSummary,
     RailSignalIssue,
@@ -221,6 +227,7 @@ class RailGraph:
         stations: list[TrainStationData],
         platform_conns: dict[str, PlatformConnectionData],
         trains: list[TrainData] | None = None,
+        controlled_connections: set[str] | None = None,
     ) -> None:
         self.snapshot_id = snapshot_id
         self.save_hash = save_hash
@@ -232,7 +239,14 @@ class RailGraph:
         self.signals: list[RailSignalData] = list(signals)
         self.stations_raw: list[TrainStationData] = list(stations)
         self.platform_conns: dict[str, PlatformConnectionData] = platform_conns
-        self._trains_for_audit: list[TrainData] = list(trains) if trains is not None else []
+        self._trains_for_audit: list[Any] = list(trains) if trains is not None else []
+        self.controlled_connections: set[str] | None = (
+            set(controlled_connections) if controlled_connections is not None else None
+        )
+        self._stations_context: list[Any] | None = None
+        self._factories_context: Any | None = None
+        self._missing_switch_controls_cache: list[MissingSwitchControlDetail] | None = None
+        self._switch_direct_factory_ids: dict[str, set[str]] = {}
 
         # Track Hermite arc lengths (m), polylines, and connection endpoints
         self.track_lengths_m: dict[str, float] = {}
@@ -603,10 +617,604 @@ class RailGraph:
         self._corridor_heatmap = counts
         return counts
 
-    def attach_trains_for_audit(self, trains: Iterable[TrainData]) -> None:
-        """Attach trains so signal diagnostics include UNREACHABLE_STOP checks."""
+    def attach_trains_for_audit(self, trains: Iterable[Any]) -> None:
+        """Attach trains so signal diagnostics include UNREACHABLE_STOP and missing switch checks."""
         self._trains_for_audit = list(trains)
         self._diagnostics_cache = None
+        self._missing_switch_controls_cache = None
+
+    def attach_switch_audit_context(
+        self,
+        *,
+        trains: Any | None = None,
+        stations: list[Any] | None = None,
+        factories_result: Any | None = None,
+    ) -> None:
+        """Attach trains, stations, and factories context for missing switch blast-radius checks."""
+        if trains is not None:
+            self._trains_for_audit = (
+                list(trains.trains) if hasattr(trains, "trains") else list(trains)
+            )
+        if stations is not None:
+            self._stations_context = list(stations)
+        if factories_result is not None:
+            self._factories_context = factories_result
+        self._diagnostics_cache = None
+        self._missing_switch_controls_cache = None
+
+    def _connection_world_pos_and_out_tangent(
+        self, conn_id: str
+    ) -> tuple[Vec3M, tuple[float, float]] | None:
+        """Return exact spline-endpoint world position (m) and unit 2D outward tangent."""
+        tid = self._conn_to_track.get(conn_id)
+        tr = self.tracks.get(tid) if tid else None
+        if tr is None:
+            return None
+        is_c0 = tr.connection_0 == conn_id
+        if tr.spline_data:
+            sp = tr.spline_data[0 if is_c0 else -1]
+            w_cm = local_to_world_unreal(tr.pos_cm, tr.quat, sp.location)
+            raw_t = sp.leave_tangent if is_c0 else sp.arrive_tangent
+            wt = quat_rotate_vec(tr.quat, raw_t)
+            if is_c0:
+                wt = (-wt[0], -wt[1], -wt[2])
+            norm = math.hypot(wt[0], wt[1])
+            out_t = (wt[0] / norm, wt[1] / norm) if norm > 1e-6 else (0.0, 0.0)
+        else:
+            w_cm = tr.pos_cm
+            out_t = (0.0, 0.0)
+        px, py, pz = unreal_cm_to_m(w_cm)
+        return Vec3M(x=round(px, 2), y=round(py, 2), z=round(pz, 2)), out_t
+
+    def _collect_branch_polyline_and_stations(
+        self,
+        branch_conn_id: str,
+        parent_conn_id: str,
+        parent_track_id: str,
+        *,
+        max_poly_tracks: int = 3,
+        max_station_hops: int = 10,
+    ) -> tuple[list[Vec2M], list[str], set[str]]:
+        """Build short 2D spline polyline along a branch and collect nearby station names/IDs."""
+        polyline: list[Vec2M] = []
+        cur_entry = branch_conn_id
+        seen_poly_tracks: set[str] = {parent_track_id}
+        for step in range(max_poly_tracks):
+            oe = self._other_end.get(cur_entry)
+            if oe is None:
+                break
+            far_exit, tid, is_fwd_spline = oe
+            if tid in seen_poly_tracks:
+                break
+            seen_poly_tracks.add(tid)
+            pts = self.track_polylines_2d.get(tid, [])
+            ordered = pts if is_fwd_spline else list(reversed(pts))
+            for pt in ordered:
+                if (
+                    not polyline
+                    or abs(polyline[-1].x - pt.x) > 0.05
+                    or abs(polyline[-1].y - pt.y) > 0.05
+                ):
+                    polyline.append(pt)
+            tr = self.tracks.get(tid)
+            if tr is not None and tr.is_integrated:
+                break
+            far_obj = self.connections.get(far_exit)
+            if far_obj is None or len(far_obj.connected_components) != 1:
+                break
+            nxt_entry = far_obj.connected_components[0]
+            if nxt_entry == parent_conn_id:
+                break
+            cur_entry = nxt_entry
+
+        # Map track_id -> StationOrientation for station discovery down this branch
+        station_by_track: dict[str, StationOrientation] = {
+            orient.track_id: orient
+            for orient in self.station_orientations.values()
+            if orient.track_id
+        }
+
+        def _bfs_stations(*, respect_signals: bool, hop_limit: int) -> tuple[list[str], set[str]]:
+            names: list[str] = []
+            sids: set[str] = set()
+            q: deque[tuple[str, int]] = deque([(branch_conn_id, 0)])
+            visited: set[str] = {branch_conn_id, parent_conn_id}
+            while q:
+                entry_c, depth = q.popleft()
+                if depth > hop_limit:
+                    continue
+                oe = self._other_end.get(entry_c)
+                if oe is None:
+                    continue
+                far_c, tid, _ = oe
+                if tid == parent_track_id:
+                    continue
+                st_orient = station_by_track.get(tid)
+                if st_orient is not None and st_orient.station_id not in sids:
+                    sids.add(st_orient.station_id)
+                    names.append(st_orient.name)
+                    continue
+                if depth >= hop_limit:
+                    continue
+                far_obj = self.connections.get(far_c)
+                if far_obj is None:
+                    continue
+                for nb in far_obj.connected_components:
+                    if nb in visited:
+                        continue
+                    if respect_signals and (far_c, nb) in self.blocked_transitions:
+                        continue
+                    visited.add(nb)
+                    q.append((nb, depth + 1))
+            return names, sids
+
+        st_names, st_ids = _bfs_stations(respect_signals=True, hop_limit=max_station_hops)
+        if not st_names:
+            st_names, st_ids = _bfs_stations(respect_signals=False, hop_limit=min(5, max_station_hops))
+        return polyline, st_names, st_ids
+
+    @staticmethod
+    def _extract_train_audit_records(trains_input: Any) -> list[dict[str, Any]]:
+        """Normalize TrainDetail or TrainData objects into uniform dicts for switch pruning."""
+        if trains_input is None:
+            return []
+        if hasattr(trains_input, "trains"):
+            items = list(trains_input.trains)
+        else:
+            items = list(trains_input)
+
+        records: list[dict[str, Any]] = []
+        for tr in items:
+            tid = getattr(tr, "train_id", None) or short_class_name(getattr(tr, "actor_id", ""))
+            tname = str(getattr(tr, "name", tid))
+            is_push_pull = bool(getattr(tr, "is_push_pull", False))
+            self_driving = bool(
+                getattr(tr, "self_driving_enabled", getattr(tr, "is_self_driving_enabled", False))
+            )
+            cur_stop_idx = 0
+            stop_refs: list[str] = []
+            if hasattr(tr, "stops") and tr.stops:
+                stop_refs = [
+                    str(getattr(s, "station_id", "") or getattr(s, "station_identifier_path", ""))
+                    for s in tr.stops
+                ]
+                cur_stop_idx = int(getattr(tr, "current_stop_index", 0) or 0)
+            elif hasattr(tr, "timetable") and tr.timetable and tr.timetable.stops:
+                stop_refs = [str(s.station_identifier_path) for s in tr.timetable.stops]
+                cur_stop_idx = int(getattr(tr.timetable, "current_stop", 0) or 0)
+
+            records.append(
+                {
+                    "train_id": str(tid),
+                    "name": tname,
+                    "is_push_pull": is_push_pull,
+                    "self_driving": self_driving,
+                    "current_stop_index": cur_stop_idx,
+                    "stop_refs": stop_refs,
+                }
+            )
+        return records
+
+    def detect_missing_switch_controls(
+        self,
+        *,
+        trains: Any | None = None,
+        stations: list[Any] | None = None,
+        factories_result: Any | None = None,
+    ) -> list[MissingSwitchControlDetail]:
+        """Detect diverging Y-splits missing Build_RailroadSwitchControl_C and compute blast radius."""
+        if self.controlled_connections is None:
+            return []
+
+        use_cache = trains is None and stations is None and factories_result is None
+        if use_cache and self._missing_switch_controls_cache is not None:
+            return list(self._missing_switch_controls_cache)
+
+        controlled = self.controlled_connections
+        audit_trains = self._extract_train_audit_records(
+            trains if trains is not None else self._trains_for_audit
+        )
+        stations_ctx = stations if stations is not None else self._stations_context
+        fac_ctx = factories_result if factories_result is not None else self._factories_context
+
+        # Build station -> factory and station direction lookups for starved factory impact
+        station_to_factory: dict[str, str] = {}
+        station_direction: dict[str, str] = {}
+        fac_by_id: dict[str, Any] = {}
+        if fac_ctx is not None:
+            raw_s2f = getattr(fac_ctx, "station_to_factory", None) or {}
+            if isinstance(raw_s2f, dict):
+                for sk, fid in raw_s2f.items():
+                    rsid = self.resolve_station_id(str(sk)) or short_class_name(str(sk))
+                    station_to_factory[rsid] = str(fid)
+                    station_to_factory[str(sk)] = str(fid)
+            fac_list = (
+                getattr(fac_ctx, "all_factories", None)
+                or getattr(fac_ctx, "factories", None)
+                or getattr(fac_ctx, "summaries", None)
+                or []
+            )
+            for fac in fac_list:
+                fid = str(getattr(fac, "factory_id", ""))
+                if fid:
+                    fac_by_id[fid] = fac
+                    for st_ref in list(getattr(fac, "attached_station_ids", None) or []) + list(
+                        getattr(fac, "serving_stations", None) or []
+                    ):
+                        rsid = self.resolve_station_id(str(st_ref)) or short_class_name(str(st_ref))
+                        station_to_factory.setdefault(rsid, fid)
+        if stations_ctx:
+            for st in stations_ctx:
+                sid = str(getattr(st, "station_id", ""))
+                if not sid:
+                    continue
+                pfid = getattr(st, "parent_factory_id", None)
+                if pfid:
+                    station_to_factory[sid] = str(pfid)
+                pdir = getattr(st, "physical_direction", None)
+                if pdir:
+                    station_direction[sid] = str(pdir)
+
+        # Pre-resolve unpruned train leg reachability once (reuses self._dijkstra_cache)
+        resolved_train_legs: list[tuple[dict[str, Any], list[tuple[str, str]]]] = []
+        for rec in audit_trains:
+            srefs = rec["stop_refs"]
+            if len(srefs) < 2:
+                continue
+            sids = [self.resolve_station_id(r) for r in srefs]
+            valid_legs: list[tuple[str, str]] = []
+            n = len(sids)
+            for i in range(n):
+                s1 = sids[i]
+                s2 = sids[(i + 1) % n]
+                if not s1 or not s2 or s1 == s2:
+                    continue
+                p = self.shortest_path(
+                    s1,
+                    s2,
+                    allow_reverse_departure=rec["is_push_pull"],
+                    include_polyline=False,
+                )
+                if p is not None:
+                    valid_legs.append((s1, s2))
+            if valid_legs:
+                resolved_train_legs.append((rec, valid_legs))
+
+        detected: list[MissingSwitchControlDetail] = []
+        direct_fids_map: dict[str, set[str]] = {}
+
+        # Sort deterministically by connection component_id
+        for conn_id in sorted(self.connections.keys()):
+            conn = self.connections[conn_id]
+            if len(conn.connected_components) < 2:
+                continue
+            if conn_id in controlled:
+                continue
+            parent_track_id = self._conn_to_track.get(conn_id)
+            if not parent_track_id or parent_track_id not in self.tracks:
+                continue
+
+            # Exclude joints already controlled on a directly connected stem connection
+            if any(nb in controlled for nb in conn.connected_components):
+                continue
+
+            geom = self._connection_world_pos_and_out_tangent(conn_id)
+            if geom is None:
+                continue
+            pos_m, out_t = geom
+
+            # Strictly require a facing diverging split in the directed rail graph:
+            # 1) Traffic can enter parent_track from opposite(conn_id) (or it is a terminus start),
+            # 2) At least 2 distinct branches in mConnectedComponents continue forward (dot > 0.25)
+            #    AND are reachable via legal outgoing directed edges (conn_id -> nb) respecting
+            #    one-way signals. Trailing-point merges (where signals block outgoing travel from
+            #    conn_id into the branches, such as VF's south exit 2146745162.TrackConnection1)
+            #    have 0 legal outgoing branches and are cleanly ignored.
+            opp_info = self._other_end.get(conn_id)
+            if opp_info is not None:
+                opp_conn_id = opp_info[0]
+                opp_obj = self.connections.get(opp_conn_id)
+                if opp_obj is not None and opp_obj.connected_components:
+                    can_enter_from_opp = any(
+                        (prev_c, opp_conn_id) not in self.blocked_transitions
+                        for prev_c in opp_obj.connected_components
+                    )
+                    if not can_enter_from_opp:
+                        continue
+
+            legal_forward_branches = 0
+            for nb in conn.connected_components:
+                if (conn_id, nb) in self.blocked_transitions:
+                    continue
+                nb_geom = self._connection_world_pos_and_out_tangent(nb)
+                if nb_geom is None:
+                    continue
+                _, nb_out_t = nb_geom
+                if out_t == (0.0, 0.0) or nb_out_t == (0.0, 0.0):
+                    legal_forward_branches += 1
+                else:
+                    dot = -(out_t[0] * nb_out_t[0] + out_t[1] * nb_out_t[1])
+                    if dot > 0.25:
+                        legal_forward_branches += 1
+            if legal_forward_branches < 2:
+                continue
+
+            # Detect signals sitting on or referencing this joint (<= 5.5m)
+            nearby_sig_ids: list[str] = []
+            seen_sigs: set[str] = set()
+            for sig in self.signals_by_guarded.get(conn_id, []):
+                if sig.actor_id not in seen_sigs:
+                    seen_sigs.add(sig.actor_id)
+                    nearby_sig_ids.append(sig.actor_id)
+            for sig in self.signals_by_observed.get(conn_id, []):
+                if sig.actor_id not in seen_sigs:
+                    seen_sigs.add(sig.actor_id)
+                    nearby_sig_ids.append(sig.actor_id)
+            for sig in self.signals:
+                if sig.actor_id in seen_sigs:
+                    continue
+                sx, sy, _sz = unreal_cm_to_m(sig.pos_cm)
+                if math.hypot(sx - pos_m.x, sy - pos_m.y) <= 5.5:
+                    seen_sigs.add(sig.actor_id)
+                    nearby_sig_ids.append(sig.actor_id)
+            has_signal_on_joint = bool(nearby_sig_ids)
+
+            # Build branch details (Branch 0 = forced default, Branch 1+ = blocked)
+            branches: list[MissingSwitchBranchDetail] = []
+            branch_1_plus_sids: set[str] = set()
+            for b_idx, nb_conn_id in enumerate(conn.connected_components):
+                b_track_id = self._conn_to_track.get(nb_conn_id, "")
+                poly, sample_names, b_sids = self._collect_branch_polyline_and_stations(
+                    nb_conn_id, conn_id, parent_track_id
+                )
+                if b_idx >= 1:
+                    branch_1_plus_sids.update(b_sids)
+                branches.append(
+                    MissingSwitchBranchDetail(
+                        branch_index=b_idx,
+                        track_actor_id=b_track_id,
+                        connection_id=nb_conn_id,
+                        is_forced_default=(b_idx == 0),
+                        is_blocked=(b_idx >= 1),
+                        polyline_m=poly,
+                        sample_station_names=sample_names,
+                    )
+                )
+
+            # Prune outgoing diverging edges (conn_id -> branches[1..])
+            pruned_edges = {(conn_id, nb) for nb in conn.connected_components[1:]}
+
+            # Temporarily prune Branch 1+ outgoing edges without losing unpruned cache
+            cutoff_sid_set: set[str] = set()
+            cutoff_station_ids: list[str] = []
+            trapped_train_ids: list[str] = []
+            trapped_train_names: list[str] = []
+            trapped_train_recs: list[dict[str, Any]] = []
+            seen_trapped_tids: set[str] = set()
+
+            orig_blocked = self.blocked_transitions
+            orig_cache = self._dijkstra_cache
+            try:
+                self.blocked_transitions = orig_blocked | pruned_edges
+                self._dijkstra_cache = {}
+
+                for rec, valid_legs in resolved_train_legs:
+                    train_broken = False
+                    for s1, s2 in valid_legs:
+                        p_after = self.shortest_path(
+                            s1,
+                            s2,
+                            allow_reverse_departure=rec["is_push_pull"],
+                            include_polyline=False,
+                        )
+                        if p_after is None:
+                            train_broken = True
+                            cut_sid = (
+                                s1
+                                if (s1 in branch_1_plus_sids and s2 not in branch_1_plus_sids)
+                                else s2
+                            )
+                            if cut_sid not in cutoff_sid_set:
+                                cutoff_sid_set.add(cut_sid)
+                                cutoff_station_ids.append(cut_sid)
+
+                    if train_broken and rec["self_driving"] and rec["train_id"] not in seen_trapped_tids:
+                        seen_trapped_tids.add(rec["train_id"])
+                        trapped_train_ids.append(rec["train_id"])
+                        trapped_train_names.append(rec["name"])
+                        trapped_train_recs.append(rec)
+
+                # Also check unrouted stations down Branch 1+ against an external anchor station
+                remaining_b1_sids = [
+                    sid for sid in sorted(branch_1_plus_sids) if sid not in cutoff_sid_set
+                ]
+                if remaining_b1_sids:
+                    anchor_sids = [
+                        sid
+                        for sid in self.station_orientations
+                        if sid not in branch_1_plus_sids
+                    ][:4]
+                    for b1_sid in remaining_b1_sids:
+                        was_connected = False
+                        still_connected = False
+                        for anc in anchor_sids:
+                            self.blocked_transitions = orig_blocked
+                            self._dijkstra_cache = orig_cache
+                            p_in_before = self.shortest_path(anc, b1_sid, include_polyline=False)
+                            self.blocked_transitions = orig_blocked | pruned_edges
+                            self._dijkstra_cache = {}
+                            if p_in_before is not None:
+                                was_connected = True
+                                if self.shortest_path(anc, b1_sid, include_polyline=False) is not None:
+                                    still_connected = True
+                                break
+                        if was_connected and not still_connected:
+                            cutoff_sid_set.add(b1_sid)
+                            cutoff_station_ids.append(b1_sid)
+            finally:
+                self.blocked_transitions = orig_blocked
+                self._dijkstra_cache = orig_cache
+
+            # Classification gate (zero false positives on benign merges / bypass splits):
+            # Require either a signal directly on the split joint OR at least one cut-off station.
+            if not has_signal_on_joint and not cutoff_station_ids:
+                continue
+
+            cutoff_station_names = [
+                self.station_orientations[sid].name
+                if sid in self.station_orientations
+                else sid
+                for sid in cutoff_station_ids
+            ]
+
+            # Highlight self-driving trains whose current_stop_index actively targets a cut-off station
+            actively_targeting: list[str] = []
+            for rec in trapped_train_recs:
+                srefs = rec["stop_refs"]
+                cidx = rec["current_stop_index"]
+                if srefs and 0 <= cidx < len(srefs):
+                    cur_sid = self.resolve_station_id(srefs[cidx])
+                    if cur_sid and cur_sid in cutoff_sid_set:
+                        actively_targeting.append(rec["name"])
+
+            # Collect downstream starved factories
+            starved_factory_ids: list[str] = []
+            starved_factory_names: list[str] = []
+            seen_fids: set[str] = set()
+            direct_fids: set[str] = set()
+
+            def _is_factory_starved(fac_obj: Any, *, allow_warning: bool) -> bool:
+                if fac_obj is None or bool(getattr(fac_obj, "is_legacy", False)):
+                    return False
+                health = str(getattr(fac_obj, "health_status", "healthy"))
+                avg_eff = float(getattr(fac_obj, "avg_efficiency", 100.0))
+                machines = getattr(fac_obj, "machines", None) or []
+                has_starving_m = any(
+                    getattr(m, "health_status", "") == "starving" for m in machines
+                )
+                if has_starving_m or health in ("critical", "degraded") or avg_eff < 50.0:
+                    return True
+                if allow_warning and health == "warning":
+                    return True
+                return False
+
+            # 1. Factories directly attached to cut-off stations
+            for csid in cutoff_station_ids:
+                fid = station_to_factory.get(csid)
+                if not fid or fid in seen_fids:
+                    continue
+                fac_obj = fac_by_id.get(fid)
+                if _is_factory_starved(fac_obj, allow_warning=True):
+                    seen_fids.add(fid)
+                    direct_fids.add(fid)
+                    starved_factory_ids.append(fid)
+                    starved_factory_names.append(str(getattr(fac_obj, "name", fid)))
+
+            # 2. Factories whose import/mixed stations are served by trapped trains and currently starving
+            for rec in trapped_train_recs:
+                for sref in rec["stop_refs"]:
+                    sid = self.resolve_station_id(sref)
+                    if not sid:
+                        continue
+                    sdir = station_direction.get(sid, "")
+                    if sdir and sdir not in ("import", "mixed"):
+                        continue
+                    fid = station_to_factory.get(sid)
+                    if not fid or fid in seen_fids:
+                        continue
+                    fac_obj = fac_by_id.get(fid)
+                    if _is_factory_starved(fac_obj, allow_warning=False):
+                        seen_fids.add(fid)
+                        starved_factory_ids.append(fid)
+                        starved_factory_names.append(str(getattr(fac_obj, "name", fid)))
+
+            region_label = classify_region_label(pos_m.x, pos_m.y)
+            severity: AlertSeverity = "critical" if trapped_train_ids else "warning"
+            switch_id = f"{short_class_name(parent_track_id)}:{short_class_name(conn_id)}"
+            direct_fids_map[switch_id] = direct_fids
+
+            # Plain-English summary (strictly zero em-dashes)
+            loc_anchor = (
+                starved_factory_names[0]
+                if starved_factory_names
+                else (
+                    cutoff_station_names[0]
+                    if cutoff_station_names
+                    else (region_label or f"({pos_m.x:.0f}m, {pos_m.y:.0f}m)")
+                )
+            )
+            sig_clause = (
+                f" (signal {short_class_name(nearby_sig_ids[0])} sits directly on the fork)"
+                if nearby_sig_ids
+                else ""
+            )
+            b0_label = (
+                ", ".join(branches[0].sample_station_names[:2])
+                if branches and branches[0].sample_station_names
+                else short_class_name(branches[0].track_actor_id)
+                if branches
+                else "Branch 0"
+            )
+            b1_label = (
+                ", ".join(cutoff_station_names[:2])
+                if cutoff_station_names
+                else (
+                    ", ".join(branches[1].sample_station_names[:2])
+                    if len(branches) > 1 and branches[1].sample_station_names
+                    else "Branch 1+"
+                )
+            )
+            impact_parts: list[str] = []
+            if trapped_train_names:
+                t_preview = ", ".join(trapped_train_names[:4])
+                impact_parts.append(f"{len(trapped_train_names)} trapped train(s) ({t_preview})")
+            if starved_factory_names:
+                f_preview = ", ".join(starved_factory_names[:4])
+                impact_parts.append(f"{len(starved_factory_names)} starved factory(s) ({f_preview})")
+            impact_str = (
+                f" Impacting {' and '.join(impact_parts)}."
+                if impact_parts
+                else " No active train timetable currently routes through the blocked branch."
+            )
+            summary = (
+                f"Broken Y-switch near {loc_anchor}: missing Railroad Switch Control{sig_clause}. "
+                f"Trains are forced down Branch 0 ({b0_label}), cutting off Branch 1+ ({b1_label})."
+                f"{impact_str}"
+            )
+
+            detected.append(
+                MissingSwitchControlDetail(
+                    switch_id=switch_id,
+                    connection_id=conn_id,
+                    parent_track_id=parent_track_id,
+                    pos_m=pos_m,
+                    region_label=region_label,
+                    severity=severity,
+                    nearby_signal_ids=nearby_sig_ids,
+                    branches=branches,
+                    cutoff_station_ids=cutoff_station_ids,
+                    cutoff_station_names=cutoff_station_names,
+                    trapped_train_ids=trapped_train_ids,
+                    trapped_train_names=trapped_train_names,
+                    actively_targeting_train_names=actively_targeting,
+                    starved_factory_ids=starved_factory_ids,
+                    starved_factory_names=starved_factory_names,
+                    summary=summary,
+                )
+            )
+
+        detected.sort(
+            key=lambda sw: (
+                0 if sw.severity == "critical" else 1,
+                -len(sw.trapped_train_ids),
+                -len(sw.starved_factory_ids),
+                sw.switch_id,
+            )
+        )
+        self._switch_direct_factory_ids = direct_fids_map
+        if use_cache:
+            self._missing_switch_controls_cache = list(detected)
+        return detected
 
     def _compute_two_way_tracks(self) -> set[str]:
         """Identify tracks that are reachable in both travel directions or carry bidirectional signals."""
@@ -908,6 +1516,29 @@ class RailGraph:
                         )
                     )
 
+        # Rule 7: MISSING_RAILROAD_SWITCH_CONTROL (static Y-split detector + graph pruning)
+        missing_switches = self.detect_missing_switch_controls(
+            trains=trains if trains is not None else None,
+        )
+        for sw in missing_switches:
+            issues.append(
+                RailSignalIssue(
+                    code="MISSING_RAILROAD_SWITCH_CONTROL",
+                    severity=sw.severity,
+                    title=f"Missing Railroad Switch Control ({sw.switch_id})",
+                    detail=sw.summary,
+                    inferred=False,
+                    pos_m=sw.pos_m,
+                    actor_id=sw.parent_track_id,
+                    station_id=sw.cutoff_station_ids[0] if sw.cutoff_station_ids else None,
+                    train_id=sw.trapped_train_ids[0] if sw.trapped_train_ids else None,
+                )
+            )
+            issue_track_ids.add(sw.parent_track_id)
+            for b in sw.branches:
+                if b.track_actor_id:
+                    issue_track_ids.add(b.track_actor_id)
+
         # Build segment summaries
         segments: list[RailSegmentSummary] = []
         total_length_m = 0.0
@@ -936,6 +1567,7 @@ class RailGraph:
             stations_count=len(self.stations_raw),
             issues=issues,
             segments=segments,
+            missing_switch_controls=missing_switches,
         )
         if trains is None:
             self._diagnostics_cache = resp
@@ -993,6 +1625,7 @@ def build_rail_graph(
     platforms: list[TrainPlatformData] | None = None,
     platform_conns: dict[str, PlatformConnectionData] | None = None,
     trains: list[TrainData] | None = None,
+    controlled_connections: set[str] | None = None,
 ) -> RailGraph:
     """Build an exact directed RailGraph from a SaveWorld."""
     p_conns = (
@@ -1011,6 +1644,11 @@ def build_rail_graph(
     tr_list = tracks if tracks is not None else extract_rail_tracks(world)
     conn_list = connections if connections is not None else extract_track_connections(world)
     sig_list = signals if signals is not None else extract_rail_signals(world)
+    ctrl_conns = (
+        controlled_connections
+        if controlled_connections is not None
+        else extract_controlled_rail_connections(world)
+    )
 
     return RailGraph(
         snapshot_id=snapshot_id,
@@ -1021,6 +1659,7 @@ def build_rail_graph(
         stations=st_list,
         platform_conns=p_conns,
         trains=trains,
+        controlled_connections=ctrl_conns,
     )
 
 

@@ -1353,6 +1353,17 @@ def extract_track_connections(world: SaveWorld) -> list[RailTrackConnectionData]
     return conns
 
 
+def extract_controlled_rail_connections(world: SaveWorld) -> set[str]:
+    """Extract all track connection paths controlled by Build_RailroadSwitchControl_C actors."""
+    buf = world.body
+    controlled: set[str] = set()
+    for dec in world.decode_class("Build_RailroadSwitchControl_C"):
+        for ref in prop_obj_ref_array(buf, dec.properties, "mControlledConnections"):
+            if ref.path:
+                controlled.add(ref.path)
+    return controlled
+
+
 def extract_rail_signals(world: SaveWorld) -> list[RailSignalData]:
     """Extract all block and path rail signals with guarded/observed connections and mIsBiDirectional."""
     buf = world.body

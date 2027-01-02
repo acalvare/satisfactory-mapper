@@ -59,6 +59,7 @@ from app.schemas import (
     AlertListResponse,
     EventPayload,
     MacroGraphResponse,
+    MissingSwitchControlDetail,
     PlanCompareResponse,
     RailDiagnosticsResponse,
     ResourcesAuditResponse,
@@ -172,6 +173,40 @@ def build_snapshot_alert_rows(
                 "entity_id": alert.entity_id or "",
                 "related_factory_id": alert.related_factory_id,
                 "metrics": metrics,
+            }
+        )
+    return rows
+
+
+def build_snapshot_train_runtime_rows(trains_res: Any | None) -> list[dict[str, Any]]:
+    """Extract compact per-train runtime rows for snapshot_train_runtime persistence."""
+    if trains_res is None:
+        return []
+    precomputed = getattr(trains_res, "train_runtime_rows", None)
+    if precomputed:
+        return list(precomputed)
+    rows: list[dict[str, Any]] = []
+    for tr in getattr(trains_res, "trains", None) or []:
+        cargo: dict[str, float] = {}
+        for veh in getattr(tr, "vehicles", None) or []:
+            if getattr(veh, "vehicle_kind", None) != "freight_wagon":
+                continue
+            for entry in getattr(veh, "inventory", None) or []:
+                if entry.quantity > 0:
+                    cargo[entry.item_class] = cargo.get(entry.item_class, 0.0) + float(
+                        entry.quantity
+                    )
+        cargo_sig = {k: round(v, 2) for k, v in sorted(cargo.items())}
+        pos = getattr(tr, "pos_m", None)
+        rows.append(
+            {
+                "train_id": str(tr.train_id),
+                "current_stop_index": int(getattr(tr, "current_stop_index", 0) or 0),
+                "pos_x_m": round(float(pos.x), 2) if pos is not None else 0.0,
+                "pos_y_m": round(float(pos.y), 2) if pos is not None else 0.0,
+                "cargo_signature": cargo_sig,
+                "is_self_driving": bool(getattr(tr, "self_driving_enabled", False)),
+                "is_docked": bool(getattr(tr, "is_docked", False)),
             }
         )
     return rows
@@ -663,6 +698,9 @@ class AppRuntime:
                     for t in tr_list
                 ],
             )
+            self.db.save_snapshot_train_runtime(
+                snap_id, build_snapshot_train_runtime_rows(trains_res)
+            )
         else:
             raw_trains = extract_trains(world, include_inventories=False)
             train_count = len(raw_trains)
@@ -735,11 +773,12 @@ class AppRuntime:
         self.db.save_snapshot_factory_topology(snapshot_id, topo_rows)
 
     def _backfill_snapshot_history_if_needed(self, snapshot_id: int) -> bool:
-        """Populate snapshot_alerts and snapshot_factory_topology if missing (e.g. post-migration)."""
+        """Populate snapshot_alerts, snapshot_factory_topology, and snapshot_train_runtime if missing."""
         if self.world is None:
             return False
         existing_topo = self.db.get_topology_for_snapshots([snapshot_id]).get(snapshot_id, {})
         existing_alerts = self.db.get_snapshot_alerts(snapshot_id)
+        existing_train_rt = self.db.get_snapshot_train_runtime(snapshot_id)
         meta = self.db.get_snapshot(snapshot_id) or {}
         needs_topo = (not existing_topo) and (int(meta.get("factory_count", 0)) > 0 or not existing_alerts)
         needs_alerts = (not existing_alerts) and (
@@ -747,17 +786,24 @@ class AppRuntime:
             or int(meta.get("alert_count_warning", 0)) > 0
             or needs_topo
         )
-        if not needs_topo and not needs_alerts:
+        needs_train_rt = (not existing_train_rt) and int(meta.get("train_count", 0)) > 0
+        if not needs_topo and not needs_alerts and not needs_train_rt:
             return False
-        power_res = self.get_power()
-        factories_res = self.get_factories(hide_legacy=False)
-        alerts_all_res = self.get_alerts(hide_legacy=False, include_muted=True)
-        self._persist_snapshot_history(
-            snapshot_id,
-            factories_res=factories_res,
-            power_res=power_res,
-            alerts_all_res=alerts_all_res,
-        )
+        if needs_topo or needs_alerts:
+            power_res = self.get_power()
+            factories_res = self.get_factories(hide_legacy=False)
+            alerts_all_res = self.get_alerts(hide_legacy=False, include_muted=True)
+            self._persist_snapshot_history(
+                snapshot_id,
+                factories_res=factories_res,
+                power_res=power_res,
+                alerts_all_res=alerts_all_res,
+            )
+        if needs_train_rt:
+            trains_res = self.get_trains()
+            rt_rows = build_snapshot_train_runtime_rows(trains_res)
+            if rt_rows:
+                self.db.save_snapshot_train_runtime(snapshot_id, rt_rows)
         return True
 
     def select_snapshot(self, snapshot_id: int) -> bool:
@@ -892,6 +938,22 @@ class AppRuntime:
             self._rail_graph_cache = build_fn(self.world)
         return self._rail_graph_cache
 
+    def _load_train_runtime_history_by_train(self) -> dict[str, list[dict[str, Any]]]:
+        """Load earlier snapshot_train_runtime rows grouped by train_id for looping checks."""
+        if self.world is None:
+            return {}
+        active_id = self.active_snapshot_id
+        current_play = int(self.world.header.play_duration_seconds)
+        rows = self.db.get_train_runtime_history(train_id=None, limit=50)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            if active_id is not None and int(row["snapshot_id"]) == int(active_id):
+                continue
+            if int(row.get("play_duration_sec", current_play)) >= current_play:
+                continue
+            grouped.setdefault(str(row["train_id"]), []).append(row)
+        return grouped
+
     def get_trains(self) -> Any | None:
         if self.world is None:
             return None
@@ -902,12 +964,14 @@ class AppRuntime:
         if analyze_fn is None or rail_graph is None:
             return None
         factories_res = self.get_factories(hide_legacy=False)
+        runtime_history = self._load_train_runtime_history_by_train()
         try:
             self._trains_cache = analyze_fn(
                 self.world,
                 self.catalog,
                 rail_graph,
                 factories_result=factories_res,
+                train_runtime_history=runtime_history,
                 snapshot_id=self.active_snapshot_id or 0,
             )
         except TypeError:
@@ -917,6 +981,7 @@ class AppRuntime:
                     self.catalog,
                     rail_graph,
                     factories_result=factories_res,
+                    snapshot_id=self.active_snapshot_id or 0,
                 )
             except TypeError:
                 self._trains_cache = analyze_fn(self.world, self.catalog, rail_graph)
@@ -935,8 +1000,11 @@ class AppRuntime:
                 stations_count=0,
                 issues=[],
                 segments=[],
+                missing_switch_controls=[],
             )
         rg = self.get_rail_graph()
+        # Ensure trains & factories are analyzed so switch blast radius is populated
+        self.get_trains()
         if rg is not None and hasattr(rg, "get_diagnostics"):
             diag = rg.get_diagnostics()
             if isinstance(diag, RailDiagnosticsResponse):
@@ -961,7 +1029,12 @@ class AppRuntime:
             stations_count=len(stations),
             issues=[],
             segments=[],
+            missing_switch_controls=[],
         )
+
+    def get_missing_switch_controls(self) -> list[MissingSwitchControlDetail]:
+        """Return detected missing railroad switch controls for the active snapshot."""
+        return list(self.get_rail_diagnostics().missing_switch_controls)
 
     def get_resources(self) -> ResourcesAuditResponse:
         if self.world is None:

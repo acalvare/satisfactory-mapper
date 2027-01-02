@@ -87,6 +87,9 @@ FREIGHT_PLATFORM_SLOTS = 48
 FLUID_CAR_CAPACITY_M3 = 1600.0
 FLUID_PLATFORM_CAPACITY_M3 = 2400.0
 STALLED_INFERRED_MIN_DT_SEC = 180.0
+LOOPING_MIN_DT_SEC = 600
+LOOPING_MIN_MOVEMENT_M = 20.0
+LOOPING_MIN_VELOCITY_M_S = 1.0
 
 # Speed model constants (calibrated around Satisfactory 1.2.6 locomotive physics)
 EFFECTIVE_CRUISE_SPEED_M_S = 26.0  # ~93.6 km/h average accounting for grades & signals
@@ -1064,6 +1067,102 @@ class TrainAnalysisResult:
     stations: list[StationDetail]
     diagnostics: list[TrainDiagnostic]
     train_snapshots: dict[str, Any] = field(default_factory=dict)
+    train_runtime_rows: list[dict[str, Any]] = field(default_factory=list)
+
+
+def compute_train_cargo_signature(vehicles: list[TrainVehicleSlot]) -> dict[str, float]:
+    """Compute deterministic total freight wagon item quantities by item_class."""
+    totals: dict[str, float] = {}
+    for veh in vehicles:
+        if veh.vehicle_kind != "freight_wagon":
+            continue
+        for entry in veh.inventory:
+            if entry.quantity <= 0:
+                continue
+            totals[entry.item_class] = totals.get(entry.item_class, 0.0) + float(entry.quantity)
+    return {k: round(v, 2) for k, v in sorted(totals.items())}
+
+
+def _cargo_signatures_equal(sig_a: dict[str, Any], sig_b: dict[str, Any]) -> bool:
+    if len(sig_a) != len(sig_b):
+        return False
+    for k, va in sig_a.items():
+        if k not in sig_b:
+            return False
+        if abs(float(va) - float(sig_b[k])) > 0.01:
+            return False
+    return True
+
+
+def detect_looping_without_docking(
+    *,
+    is_self_driving: bool,
+    is_docked: bool,
+    stop_count: int,
+    current_stop_index: int,
+    pos_x_m: float,
+    pos_y_m: float,
+    velocity_m_s: float,
+    est_loop_min: float,
+    cargo_signature: dict[str, float],
+    current_play_sec: int,
+    history_rows: list[dict[str, Any]],
+) -> tuple[bool, int | None, float]:
+    """Detect a moving self-driving train looping without docking across unpaused play time.
+
+    Strictly measures elapsed time via in-game `play_duration_sec` from save headers,
+    NEVER wall-clock timestamps.
+
+    Returns `(is_looping, delta_play_sec, moved_m)`.
+    """
+    if (
+        not is_self_driving
+        or is_docked
+        or stop_count < 2
+        or est_loop_min <= 0.0
+        or not history_rows
+    ):
+        return False, None, 0.0
+
+    threshold_sec = max(LOOPING_MIN_DT_SEC, int(1.2 * est_loop_min * 60.0))
+
+    # Filter to strictly earlier play_duration_sec rows, sorted newest-first
+    earlier = [
+        row
+        for row in history_rows
+        if row.get("play_duration_sec") is not None
+        and int(row["play_duration_sec"]) < int(current_play_sec)
+    ]
+    if not earlier:
+        return False, None, 0.0
+    earlier.sort(key=lambda r: (int(r["play_duration_sec"]), int(r.get("snapshot_id", 0))), reverse=True)
+
+    # Walk backwards from most recent prior snapshot; break as soon as we see evidence
+    # that the train docked, changed stop index, or changed cargo in between.
+    best_match: tuple[int, float] | None = None
+    for row in earlier:
+        prev_play = int(row["play_duration_sec"])
+        delta_play = int(current_play_sec) - prev_play
+        prev_stop = int(row.get("current_stop_index", -1))
+        prev_docked = bool(row.get("is_docked", False))
+        prev_cargo = row.get("cargo_signature") or {}
+
+        if prev_docked or prev_stop != int(current_stop_index) or not _cargo_signatures_equal(
+            cargo_signature, prev_cargo
+        ):
+            break
+
+        if delta_play >= threshold_sec:
+            prev_x = float(row.get("pos_x_m", pos_x_m))
+            prev_y = float(row.get("pos_y_m", pos_y_m))
+            moved_m = math.hypot(pos_x_m - prev_x, pos_y_m - prev_y)
+            if moved_m >= LOOPING_MIN_MOVEMENT_M or abs(velocity_m_s) >= LOOPING_MIN_VELOCITY_M_S:
+                best_match = (delta_play, round(moved_m, 1))
+                break
+
+    if best_match is not None:
+        return True, best_match[0], best_match[1]
+    return False, None, 0.0
 
 
 def _infer_wagon_planned_item(
@@ -1198,6 +1297,7 @@ def analyze_trains(
     *,
     factories_result: Any = None,
     prev_train_snapshot: dict[str, Any] | None = None,
+    train_runtime_history: dict[str, list[dict[str, Any]]] | None = None,
     snapshot_id: int = 0,
 ) -> TrainAnalysisResult:
     """Analyze all trains, stations, platforms, consists, throughput, and diagnostics."""
@@ -1542,6 +1642,8 @@ def analyze_trains(
     train_details: list[TrainDetail] = []
     all_diagnostics: list[TrainDiagnostic] = []
     current_trains_snap: dict[str, Any] = {}
+    current_runtime_rows: list[dict[str, Any]] = []
+    runtime_history_map = train_runtime_history or {}
 
     for tr in raw_trains:
         tid = canonical_train_id(tr.actor_id)
@@ -2081,6 +2183,57 @@ def analyze_trains(
                     )
                 )
 
+        # Multi-snapshot runtime detection: TRAIN_LOOPING_WITHOUT_DOCKING
+        # Strictly gated on in-game PlayDurationSeconds (never wall-clock timestamps).
+        cargo_sig = compute_train_cargo_signature(veh_slots)
+        velocity_m_s = abs(float(tr.velocity)) / 100.0
+        current_runtime_rows.append(
+            {
+                "train_id": tid,
+                "current_stop_index": current_stop_idx,
+                "pos_x_m": round(vx, 2),
+                "pos_y_m": round(vy, 2),
+                "cargo_signature": cargo_sig,
+                "is_self_driving": bool(tr.is_self_driving_enabled),
+                "is_docked": bool(is_docked),
+            }
+        )
+        looping_without_docking, loop_dt_sec, loop_moved_m = detect_looping_without_docking(
+            is_self_driving=bool(tr.is_self_driving_enabled),
+            is_docked=bool(is_docked),
+            stop_count=n_stops,
+            current_stop_index=current_stop_idx,
+            pos_x_m=vx,
+            pos_y_m=vy,
+            velocity_m_s=velocity_m_s,
+            est_loop_min=est_loop_min,
+            cargo_signature=cargo_sig,
+            current_play_sec=play_duration_sec,
+            history_rows=runtime_history_map.get(tid, []),
+        )
+        if looping_without_docking and loop_dt_sec is not None:
+            target_stop = (
+                stop_details[current_stop_idx]
+                if 0 <= current_stop_idx < len(stop_details)
+                else None
+            )
+            target_name = target_stop.station_name if target_stop else f"stop {current_stop_idx}"
+            tr_diags.append(
+                TrainDiagnostic(
+                    code="TRAIN_LOOPING_WITHOUT_DOCKING",
+                    severity="critical",
+                    message=(
+                        f"Train {tr.name} has been moving for {loop_dt_sec}s of unpaused play time "
+                        f"(est. loop {est_loop_min:.1f} min, moved {loop_moved_m:.0f}m, speed {velocity_m_s:.1f} m/s) "
+                        f"without docking at {target_name} or changing cargo. Check diverging switches "
+                        "for missing Railroad Switch Controls or misconfigured signals."
+                    ),
+                    inferred=True,
+                    stop_index=current_stop_idx,
+                    station_id=target_stop.station_id if target_stop else None,
+                )
+            )
+
         # Issue count excludes purely informational DOCKED_AT_SAVE notices
         actionable_issues = sum(1 for d in tr_diags if d.severity in ("critical", "warning"))
         all_diagnostics.extend(tr_diags)
@@ -2105,6 +2258,7 @@ def analyze_trains(
                 docked_station_id=docked_sid,
                 is_derailed=tr.is_derailed,
                 stalled_inferred=stalled_inferred,
+                looping_without_docking=looping_without_docking,
                 loop_distance_m=round(total_loop_dist_m, 2),
                 est_loop_min=est_loop_min,
                 max_car_fill_pct=round(max_car_fill_pct, 1),
@@ -2124,9 +2278,46 @@ def analyze_trains(
             )
         )
 
-    # Update rail_graph audit trains & traffic corridor heatmap
-    rail_graph.attach_trains_for_audit(raw_trains)
+    # Update rail_graph audit context & traffic corridor heatmap
+    rail_graph.attach_switch_audit_context(
+        trains=train_details,
+        stations=station_details,
+        factories_result=factories_result,
+    )
     rail_graph.compute_corridor_heatmap(train_details)
+
+    # Surface MISSING_RAILROAD_SWITCH_CONTROL directly on trapped trains for MCP inspect_train / list_trains
+    missing_switches = rail_graph.detect_missing_switch_controls()
+    if missing_switches:
+        train_detail_by_id = {t.train_id: t for t in train_details}
+        for sw in missing_switches:
+            cutoff_sid = sw.cutoff_station_ids[0] if sw.cutoff_station_ids else None
+            cutoff_names = ", ".join(sw.cutoff_station_names[:2]) if sw.cutoff_station_names else "branch 1+"
+            for trapped_tid in sw.trapped_train_ids:
+                td = train_detail_by_id.get(trapped_tid)
+                if td is None:
+                    continue
+                stop_idx = next(
+                    (s.stop_index for s in td.stops if s.station_id in sw.cutoff_station_ids),
+                    None,
+                )
+                sw_diag = TrainDiagnostic(
+                    code="MISSING_RAILROAD_SWITCH_CONTROL",
+                    severity="critical",
+                    message=(
+                        f"Missing Railroad Switch Control at ({sw.pos_m.x:.1f}m, {sw.pos_m.y:.1f}m) "
+                        f"({sw.switch_id}) blocks access to {cutoff_names}. "
+                        f"Train {td.name} is forced down Branch 0 and cannot reach its cut-off stop."
+                    ),
+                    inferred=False,
+                    stop_index=stop_idx,
+                    station_id=cutoff_sid,
+                )
+                td.diagnostics.append(sw_diag)
+                td.issue_count = sum(
+                    1 for d in td.diagnostics if d.severity in ("critical", "warning")
+                )
+                all_diagnostics.append(sw_diag)
 
     snapshot_out = {
         "play_duration_sec": play_duration_sec,
@@ -2141,6 +2332,7 @@ def analyze_trains(
         stations=station_details,
         diagnostics=all_diagnostics,
         train_snapshots=snapshot_out,
+        train_runtime_rows=current_runtime_rows,
     )
 
 

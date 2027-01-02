@@ -45,6 +45,7 @@ import {
   HealthBadge,
   InferredBadge,
   LegacyBadge,
+  SeverityBadge,
   formatMw,
   formatNumber,
   formatRate,
@@ -144,9 +145,50 @@ interface RenderedFlowArcHit {
   pillH: number;
 }
 
+interface MissingSwitchBranchDetail {
+  branch_index: number;
+  track_actor_id: string;
+  connection_id: string;
+  is_forced_default?: boolean;
+  is_blocked?: boolean;
+  polyline_m?: Array<{ x: number; y: number }>;
+  sample_station_names?: string[];
+}
+
+interface MissingSwitchControlDetail {
+  switch_id: string;
+  connection_id: string;
+  parent_track_id: string;
+  pos_m: { x: number; y: number; z: number };
+  region_label?: string | null;
+  severity?: 'critical' | 'warning' | 'info' | (string & {});
+  nearby_signal_ids?: string[];
+  branches?: MissingSwitchBranchDetail[];
+  cutoff_station_ids?: string[];
+  cutoff_station_names?: string[];
+  trapped_train_ids?: string[];
+  trapped_train_names?: string[];
+  actively_targeting_train_names?: string[];
+  starved_factory_ids?: string[];
+  starved_factory_names?: string[];
+  summary?: string;
+}
+
+type WorldMapWithMissingSwitches = Omit<WorldMapResponse, 'missing_switch_controls'> & {
+  missing_switch_controls?: MissingSwitchControlDetail[];
+};
+
+function normalizeSwitchSeverity(
+  severity: string | null | undefined,
+): 'critical' | 'warning' | 'info' {
+  if (severity === 'warning' || severity === 'info') return severity;
+  return 'critical';
+}
+
 type HoveredEntity =
   | { kind: 'factory'; data: MapFactoryFootprint }
   | { kind: 'flow_arc'; data: FactoryFlowArc }
+  | { kind: 'missing_switch'; data: MissingSwitchControlDetail }
   | { kind: 'train'; data: MapActiveTrain }
   | { kind: 'station'; data: MapTrainStation }
   | { kind: 'signal'; data: MapRailSignal }
@@ -950,6 +992,10 @@ export function MapCanvas() {
 
   const railTracks = worldMap?.rail_tracks ?? [];
   const railSignals = worldMap?.rail_signals ?? [];
+  const missingSwitchControls = useMemo<MissingSwitchControlDetail[]>(
+    () => (worldMap as WorldMapWithMissingSwitches | null)?.missing_switch_controls ?? [],
+    [worldMap],
+  );
   const stations = worldMap?.stations ?? [];
   const trains = worldMap?.trains ?? [];
   const powerCircuits = worldMap?.power_circuits ?? [];
@@ -1294,6 +1340,14 @@ export function MapCanvas() {
         }
       }
 
+      // 0.5. Missing railroad switch controls (always visible critical rail fault beacons)
+      for (const sw of missingSwitchControls) {
+        const p = toScreen(sw.pos_m.x, sw.pos_m.y);
+        if (Math.hypot(p.x - sx, p.y - sy) <= 16) {
+          return { kind: 'missing_switch', data: sw };
+        }
+      }
+
       // 1. Active trains
       if (layers.trains) {
         for (const train of trains) {
@@ -1424,6 +1478,7 @@ export function MapCanvas() {
     },
     [
       layers,
+      missingSwitchControls,
       trains,
       stations,
       visibleFactories,
@@ -2161,6 +2216,55 @@ export function MapCanvas() {
         }
       }
 
+      // 8.5. Missing railroad switch branch polylines (always drawn even if layers.railSignals is OFF)
+      if (missingSwitchControls.length > 0) {
+        for (const sw of missingSwitchControls) {
+          const branches = sw.branches ?? [];
+          for (const branch of branches) {
+            const pts = branch.polyline_m ?? [];
+            if (pts.length < 2) continue;
+
+            ctx.save();
+            ctx.beginPath();
+            pts.forEach((pt, idx) => {
+              const px = wxToSx(pt.x);
+              const py = wyToSy(pt.y);
+              if (idx === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            });
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+
+            if (branch.is_forced_default) {
+              // Branch 0: forced default path (solid amber 3px with soft glow casing)
+              ctx.strokeStyle = 'rgba(245, 158, 11, 0.28)';
+              ctx.lineWidth = 6.5;
+              ctx.stroke();
+
+              ctx.strokeStyle = '#f59e0b';
+              ctx.lineWidth = 3;
+              ctx.stroke();
+            } else if (branch.is_blocked) {
+              // Branch 1+: cut-off blocked branch (dashed crimson red 3px with subtle halo)
+              ctx.strokeStyle = 'rgba(239, 68, 68, 0.24)';
+              ctx.lineWidth = 6;
+              ctx.stroke();
+
+              ctx.strokeStyle = '#ef4444';
+              ctx.lineWidth = 3;
+              ctx.setLineDash([6, 4]);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            } else {
+              ctx.strokeStyle = 'rgba(245, 158, 11, 0.75)';
+              ctx.lineWidth = 2.5;
+              ctx.stroke();
+            }
+            ctx.restore();
+          }
+        }
+      }
+
       // 9. Stations layer with semantic zoom (shown only when layers.stations is ON, or for selected factory/train/station)
       for (const st of stations) {
         const isSelected = st.station_id === selectedStationId;
@@ -2881,6 +2985,97 @@ export function MapCanvas() {
         renderedFlowArcsRef.current = [];
       }
 
+      // 10.6. Missing railroad switch pulsing warning diamond beacons (always on top of tracks & trains)
+      if (missingSwitchControls.length > 0) {
+        for (const sw of missingSwitchControls) {
+          const sx = wxToSx(sw.pos_m.x);
+          const sy = wyToSy(sw.pos_m.y);
+          if (sx < -90 || sx > width + 90 || sy < -90 || sy > height + 90) continue;
+
+          const isHovered =
+            hovered?.entity.kind === 'missing_switch' &&
+            hovered.entity.data.switch_id === sw.switch_id;
+          const pulseCycle = (now % 1600) / 1600;
+          const haloR = 11 + pulseCycle * 17;
+          const haloAlpha = (1 - pulseCycle) * 0.82;
+          const ringR = isHovered ? 15.5 : 13;
+          const diamondR = isHovered ? 10 : 8.5;
+
+          ctx.save();
+
+          // Expanding crimson pulse halo
+          ctx.beginPath();
+          ctx.arc(sx, sy, haloR, 0, Math.PI * 2);
+          ctx.strokeStyle = `rgba(239, 68, 68, ${haloAlpha})`;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+
+          // Steady red outer warning ring
+          ctx.beginPath();
+          ctx.arc(sx, sy, ringR, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.16)';
+          ctx.fill();
+          ctx.strokeStyle = isHovered ? '#fca5a5' : '#ef4444';
+          ctx.lineWidth = isHovered ? 2.2 : 1.8;
+          ctx.stroke();
+
+          // High-contrast warning diamond
+          ctx.save();
+          ctx.shadowColor = '#ef4444';
+          ctx.shadowBlur = isHovered ? 14 : 9;
+          ctx.beginPath();
+          ctx.moveTo(sx, sy - diamondR);
+          ctx.lineTo(sx + diamondR, sy);
+          ctx.lineTo(sx, sy + diamondR);
+          ctx.lineTo(sx - diamondR, sy);
+          ctx.closePath();
+          ctx.fillStyle = '#dc2626';
+          ctx.fill();
+          ctx.lineWidth = 1.8;
+          ctx.strokeStyle = '#fef2f2';
+          ctx.stroke();
+          ctx.restore();
+
+          // Crisp exclamation mark inside diamond
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '800 10.5px JetBrains Mono, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('!', sx, sy + 0.5);
+
+          // Compact "Missing Switch" label pill when zoomed in or hovered
+          if (cam.zoom >= 0.22 || isHovered) {
+            const pillText = 'Missing Switch';
+            ctx.font = '700 9.5px JetBrains Mono, monospace';
+            const textW = ctx.measureText(pillText).width;
+            const pillW = textW + 18;
+            const pillH = 18;
+            const px = sx - pillW / 2;
+            const py = sy - ringR - pillH - 6;
+
+            ctx.fillStyle = 'rgba(24, 9, 14, 0.94)';
+            ctx.strokeStyle = isHovered ? '#fca5a5' : '#ef4444';
+            ctx.lineWidth = isHovered ? 1.5 : 1.1;
+            ctx.beginPath();
+            ctx.roundRect(px, py, pillW, pillH, 4);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.arc(px + 7.5, py + pillH / 2, 2.5, 0, Math.PI * 2);
+            ctx.fillStyle = '#ef4444';
+            ctx.fill();
+
+            ctx.fillStyle = '#fecaca';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(pillText, px + 13, py + pillH / 2 + 0.5);
+          }
+
+          ctx.restore();
+        }
+      }
+
       // 11. Programmatic focus radar ping
       const ping = focusPingRef.current;
       if (ping) {
@@ -2916,6 +3111,7 @@ export function MapCanvas() {
     renderOrderedFactories,
     railTracks,
     railSignals,
+    missingSwitchControls,
     stations,
     trains,
     powerCircuits,
@@ -3164,6 +3360,14 @@ export function MapCanvas() {
       ) {
         animateCameraTo(peerWorld.x, peerWorld.y, cam.zoom);
       }
+    } else if (hit.kind === 'missing_switch') {
+      const targetZoom = Math.max(cameraRef.current.zoom, 0.75);
+      animateCameraTo(hit.data.pos_m.x, hit.data.pos_m.y, targetZoom);
+      focusPingRef.current = {
+        x: hit.data.pos_m.x,
+        y: hit.data.pos_m.y,
+        startTime: performance.now(),
+      };
     } else if (hit.kind === 'factory') {
       setSelectedFactoryId(hit.data.factory_id);
     } else if (hit.kind === 'train') {
@@ -3584,8 +3788,10 @@ export function MapCanvas() {
       {/* Hover Telemetry Tooltip */}
       {hovered && (() => {
         const isWideTooltip =
-          hovered.entity.kind === 'factory' || hovered.entity.kind === 'flow_arc';
-        const estWidth = isWideTooltip ? 284 : 256;
+          hovered.entity.kind === 'factory' ||
+          hovered.entity.kind === 'flow_arc' ||
+          hovered.entity.kind === 'missing_switch';
+        const estWidth = hovered.entity.kind === 'missing_switch' ? 304 : isWideTooltip ? 284 : 256;
         let estHeight = 190;
         if (hovered.entity.kind === 'factory') {
           const fac: HoverFactoryFootprint = hovered.entity.data;
@@ -3604,6 +3810,13 @@ export function MapCanvas() {
           const arc = hovered.entity.data;
           const hasStations = Boolean(arc.sourceStationName || arc.targetStationName);
           estHeight = 128 + (hasStations ? 20 : 0) + Math.min(8, arc.items.length) * 20;
+        } else if (hovered.entity.kind === 'missing_switch') {
+          const sw = hovered.entity.data;
+          const hasTrains =
+            (sw.trapped_train_names ?? []).length > 0 ||
+            (sw.actively_targeting_train_names ?? []).length > 0;
+          const hasFactories = (sw.starved_factory_names ?? []).length > 0;
+          estHeight = 230 + (hasTrains ? 36 : 0) + (hasFactories ? 36 : 0);
         }
         const clampedDrawerW = Math.min(
           factoryDrawerWidth,
@@ -3624,13 +3837,150 @@ export function MapCanvas() {
           <div
             ref={tooltipRef}
             className={`cad-panel pointer-events-none absolute z-40 max-h-[calc(100%-24px)] overflow-y-auto rounded-md p-2.5 text-xs shadow-2xl ${
-              isWideTooltip ? 'w-[284px] max-w-[296px]' : 'w-64'
+              hovered.entity.kind === 'missing_switch'
+                ? 'w-[304px] max-w-[316px] border-rose-500/50'
+                : isWideTooltip
+                  ? 'w-[284px] max-w-[296px]'
+                  : 'w-64'
             }`}
             style={{
               left: initialPos.left,
               top: initialPos.top,
             }}
           >
+            {hovered.entity.kind === 'missing_switch' && (() => {
+              const sw = hovered.entity.data;
+              const severity = normalizeSwitchSeverity(sw.severity);
+              const nearbySignals = sw.nearby_signal_ids ?? [];
+              const branches = sw.branches ?? [];
+              const forcedBranches = branches.filter((b) => b.is_forced_default);
+              const blockedBranches = branches.filter((b) => b.is_blocked);
+              const forcedStations = Array.from(
+                new Set(forcedBranches.flatMap((b) => b.sample_station_names ?? [])),
+              );
+              const cutoffStations =
+                (sw.cutoff_station_names ?? []).length > 0
+                  ? (sw.cutoff_station_names ?? [])
+                  : Array.from(
+                      new Set(blockedBranches.flatMap((b) => b.sample_station_names ?? [])),
+                    );
+              const trappedTrains = Array.from(
+                new Set([
+                  ...(sw.trapped_train_names ?? []),
+                  ...(sw.actively_targeting_train_names ?? []),
+                ]),
+              );
+              const starvedFactories = sw.starved_factory_names ?? [];
+
+              return (
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-semibold text-rose-100">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                        <span>Missing Railroad Switch</span>
+                      </div>
+                      {sw.region_label && (
+                        <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                          {sw.region_label}
+                        </div>
+                      )}
+                    </div>
+                    <SeverityBadge severity={severity} />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                    <span className="cad-num rounded border border-[#243349] bg-[#0d1523] px-1.5 py-0.5 text-slate-300">
+                      ({Math.round(sw.pos_m.x)}, {Math.round(sw.pos_m.y)})
+                    </span>
+                    {nearbySignals.length > 0 && (
+                      <span className="rounded border border-amber-500/50 bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-200">
+                        Signal on fork
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5 border-y border-[#1e2a3d] py-1.5 font-mono text-[10px]">
+                    <div className="flex items-start gap-2">
+                      <span className="mt-1 h-1.5 w-4 shrink-0 rounded-full bg-amber-500" />
+                      <div className="min-w-0 flex-1">
+                        <span className="font-semibold text-amber-200">Branch 0 (Forced)</span>
+                        {forcedStations.length > 0 && (
+                          <span className="text-slate-300">
+                            : -&gt; {forcedStations.slice(0, 3).join(', ')}
+                            {forcedStations.length > 3 ? ` +${forcedStations.length - 3}` : ''}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <span className="mt-1 w-4 shrink-0 border-t-2 border-dashed border-rose-500" />
+                      <div className="min-w-0 flex-1">
+                        <span className="font-semibold text-rose-200">Branch 1+ (Blocked)</span>
+                        {cutoffStations.length > 0 && (
+                          <span className="text-rose-100/90">
+                            : -&gt; {cutoffStations.slice(0, 3).join(', ')}
+                            {cutoffStations.length > 3 ? ` +${cutoffStations.length - 3}` : ''}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {trappedTrains.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-mono text-[9px] uppercase tracking-wider text-slate-400">
+                        Trapped Trains
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {trappedTrains.slice(0, 4).map((name) => (
+                          <span
+                            key={`sw-tr-${name}`}
+                            className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-100"
+                          >
+                            <TrainFront className="h-2.5 w-2.5 text-amber-300" />
+                            {name}
+                          </span>
+                        ))}
+                        {trappedTrains.length > 4 && (
+                          <span className="font-mono text-[9px] text-slate-400">
+                            +{trappedTrains.length - 4} more
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {starvedFactories.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-mono text-[9px] uppercase tracking-wider text-slate-400">
+                        Starved Factories
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {starvedFactories.slice(0, 4).map((name) => (
+                          <span
+                            key={`sw-fac-${name}`}
+                            className="rounded border border-rose-500/45 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] text-rose-100"
+                          >
+                            {name}
+                          </span>
+                        ))}
+                        {starvedFactories.length > 4 && (
+                          <span className="font-mono text-[9px] text-slate-400">
+                            +{starvedFactories.length - 4} more
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="rounded border border-amber-500/30 bg-amber-950/25 px-2 py-1.5 text-[11px] leading-snug text-amber-100/95">
+                    Delete the signal on the fork, rebuild both branching tracks so the switch arrow spawns, then place signals away from the split.
+                  </div>
+                </div>
+              );
+            })()}
+
             {hovered.entity.kind === 'flow_arc' && (() => {
               const arc = hovered.entity.data;
               const isIncoming = arc.direction === 'incoming';

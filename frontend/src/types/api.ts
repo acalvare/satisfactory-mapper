@@ -174,6 +174,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/rail/signals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Rail Signals */
+        get: operations["get_rail_signals_api_rail_signals_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/macro-graph": {
         parameters: {
             query?: never;
@@ -3302,6 +3319,61 @@ export interface components {
             /** Notes */
             notes?: string | null;
         };
+        /** MissingSwitchBranchDetail */
+        MissingSwitchBranchDetail: {
+            /** Branch Index */
+            branch_index: number;
+            /** Track Actor Id */
+            track_actor_id: string;
+            /** Connection Id */
+            connection_id: string;
+            /** Is Forced Default */
+            is_forced_default: boolean;
+            /** Is Blocked */
+            is_blocked: boolean;
+            /** Polyline M */
+            polyline_m?: components["schemas"]["Vec2M"][];
+            /** Sample Station Names */
+            sample_station_names?: string[];
+        };
+        /** MissingSwitchControlDetail */
+        MissingSwitchControlDetail: {
+            /** Switch Id */
+            switch_id: string;
+            /** Connection Id */
+            connection_id: string;
+            /** Parent Track Id */
+            parent_track_id: string;
+            pos_m: components["schemas"]["Vec3M"];
+            /** Region Label */
+            region_label?: string | null;
+            /**
+             * Severity
+             * @default critical
+             * @enum {string}
+             */
+            severity: "critical" | "warning" | "info";
+            /** Nearby Signal Ids */
+            nearby_signal_ids?: string[];
+            /** Branches */
+            branches?: components["schemas"]["MissingSwitchBranchDetail"][];
+            /** Cutoff Station Ids */
+            cutoff_station_ids?: string[];
+            /** Cutoff Station Names */
+            cutoff_station_names?: string[];
+            /** Trapped Train Ids */
+            trapped_train_ids?: string[];
+            /** Trapped Train Names */
+            trapped_train_names?: string[];
+            /** Actively Targeting Train Names */
+            actively_targeting_train_names?: string[];
+            /** Starved Factory Ids */
+            starved_factory_ids?: string[];
+            /** Starved Factory Names */
+            starved_factory_names?: string[];
+            /** Summary */
+            summary: string;
+        };
         /** OptimizeLoopRequest */
         OptimizeLoopRequest: {
             /**
@@ -4117,6 +4189,8 @@ export interface components {
             issues?: components["schemas"]["RailSignalIssue"][];
             /** Segments */
             segments?: components["schemas"]["RailSegmentSummary"][];
+            /** Missing Switch Controls */
+            missing_switch_controls?: components["schemas"]["MissingSwitchControlDetail"][];
         };
         /** RailSegmentSummary */
         RailSegmentSummary: {
@@ -4146,7 +4220,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "MISSING_PATH_BEFORE_JUNCTION" | "MISSING_BLOCK_AFTER_JUNCTION" | "UNPAIRED_TWO_WAY_SIGNAL" | "MISSING_STATION_EXIT_SIGNAL" | "UNREACHABLE_STOP" | "AMBIGUOUS_STATION_DIRECTION";
+            code: "MISSING_PATH_BEFORE_JUNCTION" | "MISSING_BLOCK_AFTER_JUNCTION" | "UNPAIRED_TWO_WAY_SIGNAL" | "MISSING_STATION_EXIT_SIGNAL" | "UNREACHABLE_STOP" | "AMBIGUOUS_STATION_DIRECTION" | "MISSING_RAILROAD_SWITCH_CONTROL";
             /**
              * Severity
              * @enum {string}
@@ -5294,6 +5368,11 @@ export interface components {
              */
             stalled_inferred: boolean;
             /**
+             * Looping Without Docking
+             * @default false
+             */
+            looping_without_docking: boolean;
+            /**
              * Loop Distance M
              * @default 0
              */
@@ -5349,7 +5428,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "FLIPPED_PLATFORM_MODE" | "NOOP_STOP" | "MISSING_NONE_FILTER" | "CAR_BAY_MISMATCH" | "THROUGHPUT_SHORTFALL" | "BACKTRACKING_LOOP" | "UNREACHABLE_STOP" | "SELF_DRIVING_DISABLED" | "DERAILED" | "STALLED" | "DOCKED_AT_SAVE";
+            code: "FLIPPED_PLATFORM_MODE" | "NOOP_STOP" | "MISSING_NONE_FILTER" | "CAR_BAY_MISMATCH" | "THROUGHPUT_SHORTFALL" | "BACKTRACKING_LOOP" | "UNREACHABLE_STOP" | "SELF_DRIVING_DISABLED" | "DERAILED" | "STALLED" | "DOCKED_AT_SAVE" | "MISSING_RAILROAD_SWITCH_CONTROL" | "TRAIN_LOOPING_WITHOUT_DOCKING";
             /**
              * Severity
              * @enum {string}
@@ -5465,6 +5544,11 @@ export interface components {
              * @default false
              */
             stalled_inferred: boolean;
+            /**
+             * Looping Without Docking
+             * @default false
+             */
+            looping_without_docking: boolean;
             /**
              * Loop Distance M
              * @default 0
@@ -5612,6 +5696,8 @@ export interface components {
             expected_overbuild?: components["schemas"]["TriageIncident"][];
             /** Advisory */
             advisory?: components["schemas"]["TriageIncident"][];
+            /** Missing Switch Controls */
+            missing_switch_controls?: components["schemas"]["MissingSwitchControlDetail"][];
         };
         /** TriageSummary */
         TriageSummary: {
@@ -5700,6 +5786,8 @@ export interface components {
             rail_tracks?: components["schemas"]["MapRailTrack"][];
             /** Rail Signals */
             rail_signals?: components["schemas"]["MapRailSignal"][];
+            /** Missing Switch Controls */
+            missing_switch_controls?: components["schemas"]["MissingSwitchControlDetail"][];
             /** Stations */
             stations?: components["schemas"]["MapTrainStation"][];
             /** Trains */
@@ -6005,6 +6093,26 @@ export interface operations {
         };
     };
     get_rail_diagnostics_api_rails_diagnostics_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RailDiagnosticsResponse"];
+                };
+            };
+        };
+    };
+    get_rail_signals_api_rail_signals_get: {
         parameters: {
             query?: never;
             header?: never;

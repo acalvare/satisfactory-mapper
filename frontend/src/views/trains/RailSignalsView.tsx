@@ -4,13 +4,16 @@ import {
   AlertTriangle,
   ArrowUpDown,
   CheckCircle2,
+  Factory,
   GitFork,
   Loader2,
   Map as MapIcon,
+  MapPin,
   Radio,
   RefreshCw,
   Search,
   TrainFront,
+  Wrench,
   X,
 } from 'lucide-react';
 import {
@@ -18,6 +21,7 @@ import {
   type MapRailTrack,
   type RailDiagnosticsResponse,
   type StationDetail,
+  type WorldMapResponse,
 } from '../../api/client';
 import { useAppStore } from '../../store';
 import {
@@ -36,12 +40,60 @@ import {
   type RailSignalIssue,
 } from './trainUtils';
 
-type IssueCode = RailSignalIssue['code'];
+interface MissingSwitchBranchDetail {
+  branch_index: number;
+  track_actor_id: string;
+  connection_id: string;
+  is_forced_default?: boolean;
+  is_blocked?: boolean;
+  polyline_m?: Array<{ x: number; y: number }>;
+  sample_station_names?: string[];
+}
 
-const ISSUE_RULE_META: Record<
-  IssueCode,
-  { label: string; shortLabel: string; description: string }
-> = {
+interface MissingSwitchControlDetail {
+  switch_id: string;
+  connection_id: string;
+  parent_track_id: string;
+  pos_m: { x: number; y: number; z: number };
+  region_label?: string | null;
+  severity?: 'critical' | 'warning' | 'info' | (string & {});
+  nearby_signal_ids?: string[];
+  branches?: MissingSwitchBranchDetail[];
+  cutoff_station_ids?: string[];
+  cutoff_station_names?: string[];
+  trapped_train_ids?: string[];
+  trapped_train_names?: string[];
+  actively_targeting_train_names?: string[];
+  starved_factory_ids?: string[];
+  starved_factory_names?: string[];
+  summary?: string;
+}
+
+type RailDiagnosticsWithSwitches = Omit<RailDiagnosticsResponse, 'missing_switch_controls'> & {
+  missing_switch_controls?: MissingSwitchControlDetail[];
+};
+
+type WorldMapWithSwitches = Omit<WorldMapResponse, 'missing_switch_controls'> & {
+  missing_switch_controls?: MissingSwitchControlDetail[];
+};
+
+function normalizeSwitchSeverity(
+  severity: string | null | undefined,
+): 'critical' | 'warning' | 'info' {
+  if (severity === 'warning' || severity === 'info') return severity;
+  return 'critical';
+}
+
+const MISSING_SWITCH_FIX_STEPS: ReadonlyArray<string> = [
+  'Delete any rail signal placed directly on the split joint.',
+  'Dismantle both branching track segments at the fork.',
+  'Rebuild both branching tracks from the parent rail until the yellow switch arrow spawns.',
+  'Place Block or Path signals back on the tracks away from the split joint.',
+];
+
+type IssueRuleMeta = { label: string; shortLabel: string; description: string };
+
+const ISSUE_RULE_META: Record<string, IssueRuleMeta> = {
   MISSING_PATH_BEFORE_JUNCTION: {
     label: 'Path Signal Before Junction',
     shortLabel: 'Path Before Jct',
@@ -72,9 +124,14 @@ const ISSUE_RULE_META: Record<
     shortLabel: 'Ambiguous Stn',
     description: 'Station forward orientation could not be unambiguously aligned with connected track.',
   },
+  MISSING_RAILROAD_SWITCH_CONTROL: {
+    label: 'Missing Railroad Switch',
+    shortLabel: 'Missing Switch',
+    description: 'Diverging rail split has no switch control arrow, forcing trains onto Branch 0.',
+  },
 };
 
-const ALL_ISSUE_CODES: IssueCode[] = [
+const BASE_ISSUE_CODES: ReadonlyArray<string> = [
   'MISSING_PATH_BEFORE_JUNCTION',
   'MISSING_BLOCK_AFTER_JUNCTION',
   'UNPAIRED_TWO_WAY_SIGNAL',
@@ -83,15 +140,36 @@ const ALL_ISSUE_CODES: IssueCode[] = [
   'AMBIGUOUS_STATION_DIRECTION',
 ];
 
+function getIssueRuleMeta(code: string): IssueRuleMeta {
+  if (code in ISSUE_RULE_META) {
+    return ISSUE_RULE_META[code];
+  }
+  const readable = code
+    .toLowerCase()
+    .split('_')
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+  return {
+    label: readable || code,
+    shortLabel: readable || code,
+    description: 'Rail signaling diagnostic rule.',
+  };
+}
+
 export function RailSignalsView() {
   const dataVersion = useAppStore((s) => s.dataVersion);
   const focusMapOn = useAppStore((s) => s.focusMapOn);
   const setLayerVisibility = useAppStore((s) => s.setLayerVisibility);
   const setHighlightedRoute = useAppStore((s) => s.setHighlightedRoute);
+  const setSelectedFactoryId = useAppStore((s) => s.setSelectedFactoryId);
   const setSelectedTrainId = useAppStore((s) => s.setSelectedTrainId);
   const setActiveView = useAppStore((s) => s.setActiveView);
 
-  const [data, setData] = useState<RailDiagnosticsResponse | null>(null);
+  const [data, setData] = useState<RailDiagnosticsWithSwitches | null>(null);
+  const [missingSwitchControls, setMissingSwitchControls] = useState<
+    MissingSwitchControlDetail[]
+  >([]);
   const [tracksByActorId, setTracksByActorId] = useState<Map<string, MapRailTrack>>(
     () => new Map(),
   );
@@ -102,7 +180,7 @@ export function RailSignalsView() {
   const [error, setError] = useState<string | null>(null);
 
   // Filters for audit findings
-  const [selectedCode, setSelectedCode] = useState<IssueCode | 'ALL'>('ALL');
+  const [selectedCode, setSelectedCode] = useState<string>('ALL');
   const [selectedSeverity, setSelectedSeverity] = useState<'ALL' | 'critical' | 'warning' | 'info'>(
     'ALL',
   );
@@ -122,7 +200,14 @@ export function RailSignalsView() {
         api.listStations(signal).catch(() => null),
       ]);
       if (signal?.aborted) return;
-      setData(diagRes);
+      const diagWithSwitches = diagRes as RailDiagnosticsWithSwitches;
+      const mapWithSwitches = mapRes as WorldMapWithSwitches | null;
+      setData(diagWithSwitches);
+      const switchesFromDiag = diagWithSwitches.missing_switch_controls ?? [];
+      const switchesFromMap = mapWithSwitches?.missing_switch_controls ?? [];
+      setMissingSwitchControls(
+        switchesFromDiag.length > 0 ? switchesFromDiag : switchesFromMap,
+      );
       if (mapRes?.rail_tracks) {
         const trackMap = new Map<string, MapRailTrack>();
         for (const trk of mapRes.rail_tracks) {
@@ -155,20 +240,29 @@ export function RailSignalsView() {
   const segments = data?.segments ?? [];
 
   const issueCountsByCode = useMemo(() => {
-    const counts: Record<IssueCode, number> = {
+    const counts: Record<string, number> = {
       MISSING_PATH_BEFORE_JUNCTION: 0,
       MISSING_BLOCK_AFTER_JUNCTION: 0,
       UNPAIRED_TWO_WAY_SIGNAL: 0,
       MISSING_STATION_EXIT_SIGNAL: 0,
       UNREACHABLE_STOP: 0,
       AMBIGUOUS_STATION_DIRECTION: 0,
+      MISSING_RAILROAD_SWITCH_CONTROL: 0,
     };
     for (const iss of issues) {
-      if (iss.code in counts) {
-        counts[iss.code] += 1;
-      }
+      counts[iss.code] = (counts[iss.code] ?? 0) + 1;
     }
     return counts;
+  }, [issues]);
+
+  const visibleIssueCodes = useMemo(() => {
+    const codes = [...BASE_ISSUE_CODES];
+    for (const iss of issues) {
+      if (!codes.includes(iss.code)) {
+        codes.push(iss.code);
+      }
+    }
+    return codes;
   }, [issues]);
 
   const filteredIssues = useMemo(() => {
@@ -291,6 +385,30 @@ export function RailSignalsView() {
     setActiveView('trains');
   };
 
+  const handleInspectFactory = (factoryId: string) => {
+    setSelectedFactoryId(factoryId);
+    setActiveView('map');
+  };
+
+  const handleLocateMissingSwitch = (sw: MissingSwitchControlDetail) => {
+    setLayerVisibility('railTracks', true);
+    setLayerVisibility('railSignals', true);
+    setLayerVisibility('stations', true);
+    focusMapOn(
+      {
+        x: sw.pos_m.x,
+        y: sw.pos_m.y,
+        zoom: 0.9,
+        entityType: 'signal',
+        entityId: sw.switch_id,
+        label: sw.region_label
+          ? `Missing Switch (${sw.region_label})`
+          : 'Missing Railroad Switch',
+      },
+      true,
+    );
+  };
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[#080c12] text-slate-100">
       {/* Header */}
@@ -334,6 +452,238 @@ export function RailSignalsView() {
 
         {data && (
           <>
+            {/* Broken Y-Switches (Missing Switch Control) Prominent Panel */}
+            {missingSwitchControls.length > 0 && (
+              <section className="rounded-lg border border-rose-500/45 bg-gradient-to-b from-rose-950/35 via-[#140c12] to-[#0b1019] p-4 shadow-lg">
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-rose-500/25 pb-3">
+                  <div className="flex items-start gap-2.5">
+                    <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded border border-rose-500/50 bg-rose-500/15 text-rose-300">
+                      <AlertTriangle className="h-4 w-4" />
+                    </div>
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="font-mono text-xs font-bold uppercase tracking-wider text-rose-100">
+                          Broken Y-Switches (Missing Switch Control)
+                        </h2>
+                        <span className="cad-num rounded border border-rose-500/50 bg-rose-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-rose-200">
+                          {missingSwitchControls.length}{' '}
+                          {missingSwitchControls.length === 1 ? 'fault' : 'faults'}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-rose-100/75">
+                        Diverging rail splits without a switch arrow lock trains onto Branch 0 and cut off downstream stations on Branch 1+.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-3.5 space-y-3">
+                  {missingSwitchControls.map((sw) => {
+                    const severity = normalizeSwitchSeverity(sw.severity);
+                    const nearbySignals = sw.nearby_signal_ids ?? [];
+                    const branches = sw.branches ?? [];
+                    const forcedBranches = branches.filter((b) => b.is_forced_default);
+                    const blockedBranches = branches.filter((b) => b.is_blocked);
+                    const forcedStations = Array.from(
+                      new Set(forcedBranches.flatMap((b) => b.sample_station_names ?? [])),
+                    );
+                    const blockedStations =
+                      (sw.cutoff_station_names ?? []).length > 0
+                        ? (sw.cutoff_station_names ?? [])
+                        : Array.from(
+                            new Set(blockedBranches.flatMap((b) => b.sample_station_names ?? [])),
+                          );
+                    const trappedTrainNames = sw.trapped_train_names ?? [];
+                    const trappedTrainIds = sw.trapped_train_ids ?? [];
+                    const targetingOnlyNames = (sw.actively_targeting_train_names ?? []).filter(
+                      (name) => !trappedTrainNames.includes(name),
+                    );
+                    const starvedFactoryNames = sw.starved_factory_names ?? [];
+                    const starvedFactoryIds = sw.starved_factory_ids ?? [];
+
+                    return (
+                      <div
+                        key={sw.switch_id}
+                        className="rounded-md border border-rose-500/35 bg-[#0c111a]/90 p-3.5"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <SeverityBadge severity={severity} />
+                              {sw.region_label && (
+                                <span className="inline-flex items-center gap-1 rounded border border-slate-600/70 bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-200">
+                                  <MapPin className="h-2.5 w-2.5 text-rose-300" />
+                                  {sw.region_label}
+                                </span>
+                              )}
+                              <span className="cad-num rounded border border-[#243349] bg-[#0e1522] px-2 py-0.5 font-mono text-[10px] text-slate-300">
+                                ({Math.round(sw.pos_m.x)}, {Math.round(sw.pos_m.y)})
+                              </span>
+                              {nearbySignals.length > 0 && (
+                                <span className="rounded border border-amber-500/50 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-200">
+                                  Signal on split joint
+                                </span>
+                              )}
+                            </div>
+
+                            {sw.summary && (
+                              <p className="text-xs leading-relaxed text-slate-200">{sw.summary}</p>
+                            )}
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => handleLocateMissingSwitch(sw)}
+                            className="inline-flex shrink-0 items-center gap-1.5 rounded border border-rose-400/55 bg-rose-500/20 px-3 py-1.5 font-mono text-xs font-semibold text-rose-100 transition hover:bg-rose-500/30"
+                          >
+                            <MapIcon className="h-3.5 w-3.5" />
+                            Locate on Map
+                          </button>
+                        </div>
+
+                        {/* Branch 0 (Forced) vs Branch 1+ (Blocked) */}
+                        <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2">
+                          <div className="rounded border border-amber-500/35 bg-amber-950/20 px-2.5 py-2">
+                            <div className="flex items-center gap-2 font-mono text-[11px] font-semibold text-amber-200">
+                              <span className="h-1.5 w-4 shrink-0 rounded-full bg-amber-500" />
+                              <span>Branch 0 (Forced)</span>
+                            </div>
+                            <div className="mt-1 font-mono text-[11px] text-amber-100/85">
+                              {forcedStations.length > 0
+                                ? `-> ${forcedStations.join(', ')}`
+                                : 'All trains are forced down this default lane.'}
+                            </div>
+                          </div>
+
+                          <div className="rounded border border-rose-500/40 bg-rose-950/25 px-2.5 py-2">
+                            <div className="flex items-center gap-2 font-mono text-[11px] font-semibold text-rose-200">
+                              <span className="w-4 shrink-0 border-t-2 border-dashed border-rose-500" />
+                              <span>
+                                Branch 1+ (Blocked
+                                {blockedStations.length > 0
+                                  ? `: -> ${blockedStations.slice(0, 3).join(', ')}${
+                                      blockedStations.length > 3
+                                        ? ` +${blockedStations.length - 3}`
+                                        : ''
+                                    }`
+                                  : ''}
+                                )
+                              </span>
+                            </div>
+                            <div className="mt-1 font-mono text-[11px] text-rose-100/85">
+                              {blockedStations.length > 0
+                                ? `Cut-off stations: ${blockedStations.join(', ')}`
+                                : 'Diverging track is unreachable without a switch arrow.'}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Trapped trains & starved factories pills */}
+                        {(trappedTrainNames.length > 0 ||
+                          targetingOnlyNames.length > 0 ||
+                          starvedFactoryNames.length > 0) && (
+                          <div className="mt-3 flex flex-wrap items-center gap-4 border-t border-[#1c2638] pt-2.5">
+                            {(trappedTrainNames.length > 0 || targetingOnlyNames.length > 0) && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                                  Trapped Trains:
+                                </span>
+                                {trappedTrainNames.map((trainName, idx) => {
+                                  const trainId = trappedTrainIds[idx];
+                                  if (trainId) {
+                                    return (
+                                      <button
+                                        key={`${sw.switch_id}-tr-${trainId}`}
+                                        type="button"
+                                        onClick={() => handleInspectTrain(trainId)}
+                                        className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-amber-100 transition hover:bg-amber-500/25"
+                                      >
+                                        <TrainFront className="h-3 w-3 text-amber-300" />
+                                        {trainName}
+                                      </button>
+                                    );
+                                  }
+                                  return (
+                                    <span
+                                      key={`${sw.switch_id}-tr-${trainName}-${idx}`}
+                                      className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-amber-100"
+                                    >
+                                      <TrainFront className="h-3 w-3 text-amber-300" />
+                                      {trainName}
+                                    </span>
+                                  );
+                                })}
+                                {targetingOnlyNames.map((trainName) => (
+                                  <span
+                                    key={`${sw.switch_id}-tgt-${trainName}`}
+                                    className="inline-flex items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-200"
+                                  >
+                                    <TrainFront className="h-3 w-3 text-amber-300" />
+                                    {trainName}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+
+                            {starvedFactoryNames.length > 0 && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                                  Starved Factories:
+                                </span>
+                                {starvedFactoryNames.map((facName, idx) => {
+                                  const facId = starvedFactoryIds[idx];
+                                  if (facId) {
+                                    return (
+                                      <button
+                                        key={`${sw.switch_id}-fac-${facId}`}
+                                        type="button"
+                                        onClick={() => handleInspectFactory(facId)}
+                                        className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-rose-100 transition hover:bg-rose-500/25"
+                                      >
+                                        <Factory className="h-3 w-3 text-rose-300" />
+                                        {facName}
+                                      </button>
+                                    );
+                                  }
+                                  return (
+                                    <span
+                                      key={`${sw.switch_id}-fac-${facName}-${idx}`}
+                                      className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-rose-100"
+                                    >
+                                      <Factory className="h-3 w-3 text-rose-300" />
+                                      {facName}
+                                    </span>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Concise 4-step plain-English fix checklist */}
+                        <div className="mt-3 rounded border border-[#223047] bg-[#090e17] px-3 py-2.5">
+                          <div className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-amber-300">
+                            <Wrench className="h-3 w-3" />
+                            <span>4-Step In-Game Fix Checklist</span>
+                          </div>
+                          <ol className="mt-1.5 grid grid-cols-1 gap-1.5 text-xs text-slate-300 md:grid-cols-2">
+                            {MISSING_SWITCH_FIX_STEPS.map((step, stepIdx) => (
+                              <li key={`${sw.switch_id}-step-${stepIdx}`} className="flex items-start gap-2">
+                                <span className="cad-num mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-amber-500/45 bg-amber-500/15 font-mono text-[10px] font-bold text-amber-200">
+                                  {stepIdx + 1}
+                                </span>
+                                <span className="leading-snug">{step}</span>
+                              </li>
+                            ))}
+                          </ol>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
             {/* Signal & Network Telemetry Strip */}
             <section className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
               <div className="cad-surface rounded p-3">
@@ -401,10 +751,14 @@ export function RailSignalsView() {
             </section>
 
             {/* Rule Category Summary Grid */}
-            <section className="grid grid-cols-2 gap-2.5 lg:grid-cols-3 xl:grid-cols-6">
-              {ALL_ISSUE_CODES.map((code) => {
-                const meta = ISSUE_RULE_META[code];
-                const count = issueCountsByCode[code];
+            <section
+              className={`grid grid-cols-2 gap-2.5 lg:grid-cols-3 ${
+                visibleIssueCodes.length > 6 ? 'xl:grid-cols-7' : 'xl:grid-cols-6'
+              }`}
+            >
+              {visibleIssueCodes.map((code) => {
+                const meta = getIssueRuleMeta(code);
+                const count = issueCountsByCode[code] ?? 0;
                 const active = selectedCode === code;
                 return (
                   <button
@@ -497,7 +851,7 @@ export function RailSignalsView() {
                         onClick={() => setSelectedCode('ALL')}
                         className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 font-mono text-[10px] text-amber-200"
                       >
-                        {ISSUE_RULE_META[selectedCode].shortLabel}
+                        {getIssueRuleMeta(selectedCode).shortLabel}
                         <X className="h-3 w-3" />
                       </button>
                     )}

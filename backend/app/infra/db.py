@@ -222,6 +222,25 @@ MIGRATIONS: list[tuple[int, str]] = [
             ON snapshot_factory_topology (factory_key, snapshot_id);
         """,
     ),
+    (
+        5,
+        """
+        CREATE TABLE IF NOT EXISTS snapshot_train_runtime (
+            snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+            train_id TEXT NOT NULL,
+            current_stop_index INTEGER NOT NULL DEFAULT 0,
+            pos_x_m REAL NOT NULL DEFAULT 0.0,
+            pos_y_m REAL NOT NULL DEFAULT 0.0,
+            cargo_signature_json TEXT NOT NULL DEFAULT '{}',
+            is_self_driving INTEGER NOT NULL DEFAULT 0,
+            is_docked INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (snapshot_id, train_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_snapshot_train_runtime_train
+            ON snapshot_train_runtime (train_id, snapshot_id);
+        """,
+    ),
 ]
 
 
@@ -874,6 +893,114 @@ class Database:
                 d["stalled_inferred"] = bool(d["stalled_inferred"])
                 result.append(d)
             return result
+
+    # ------------------------------------------------------------------
+    # Snapshot Train Runtime (Multi-Snapshot Looping-Without-Docking)
+    # ------------------------------------------------------------------
+
+    def save_snapshot_train_runtime(
+        self, snapshot_id: int, rows: list[dict[str, Any]]
+    ) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM snapshot_train_runtime WHERE snapshot_id = ?",
+                (int(snapshot_id),),
+            )
+            conn.executemany(
+                """
+                INSERT INTO snapshot_train_runtime (
+                    snapshot_id, train_id, current_stop_index,
+                    pos_x_m, pos_y_m, cargo_signature_json,
+                    is_self_driving, is_docked
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        int(snapshot_id),
+                        str(r["train_id"]),
+                        int(r.get("current_stop_index", 0)),
+                        float(r.get("pos_x_m", 0.0)),
+                        float(r.get("pos_y_m", 0.0)),
+                        (
+                            r["cargo_signature_json"]
+                            if isinstance(r.get("cargo_signature_json"), str)
+                            else _dumps(r.get("cargo_signature") or {})
+                        ),
+                        1 if r.get("is_self_driving", False) else 0,
+                        1 if r.get("is_docked", False) else 0,
+                    )
+                    for r in rows
+                ],
+            )
+
+    @staticmethod
+    def _row_to_train_runtime(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["snapshot_id"] = int(d["snapshot_id"])
+        d["current_stop_index"] = int(d.get("current_stop_index", 0))
+        d["pos_x_m"] = float(d.get("pos_x_m", 0.0))
+        d["pos_y_m"] = float(d.get("pos_y_m", 0.0))
+        d["is_self_driving"] = bool(d.get("is_self_driving", 0))
+        d["is_docked"] = bool(d.get("is_docked", 0))
+        if "play_duration_sec" in d and d["play_duration_sec"] is not None:
+            d["play_duration_sec"] = int(d["play_duration_sec"])
+        try:
+            d["cargo_signature"] = json.loads(d.get("cargo_signature_json") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            d["cargo_signature"] = {}
+        return d
+
+    def get_snapshot_train_runtime(self, snapshot_id: int) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT r.*, s.play_duration_sec, s.save_timestamp
+                FROM snapshot_train_runtime r
+                JOIN snapshots s ON s.id = r.snapshot_id
+                WHERE r.snapshot_id = ?
+                ORDER BY r.train_id
+                """,
+                (int(snapshot_id),),
+            ).fetchall()
+            return [self._row_to_train_runtime(r) for r in rows]
+
+    def get_train_runtime_history(
+        self,
+        train_id: str | None = None,
+        *,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return chronological train runtime rows joined with snapshots.play_duration_sec."""
+        with self.connect() as conn:
+            if train_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT r.*, s.play_duration_sec, s.save_timestamp
+                    FROM snapshot_train_runtime r
+                    JOIN snapshots s ON s.id = r.snapshot_id
+                    WHERE r.train_id = ?
+                    ORDER BY s.play_duration_sec DESC, s.id DESC
+                    LIMIT ?
+                    """,
+                    (str(train_id), int(limit)),
+                ).fetchall()
+                return [self._row_to_train_runtime(r) for r in reversed(rows)]
+
+            rows = conn.execute(
+                """
+                SELECT r.*, s.play_duration_sec, s.save_timestamp
+                FROM snapshot_train_runtime r
+                JOIN snapshots s ON s.id = r.snapshot_id
+                WHERE r.snapshot_id IN (
+                    SELECT id FROM snapshots
+                    ORDER BY play_duration_sec DESC, id DESC
+                    LIMIT ?
+                )
+                ORDER BY s.play_duration_sec ASC, s.id ASC, r.train_id ASC
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [self._row_to_train_runtime(r) for r in rows]
 
     # ------------------------------------------------------------------
     # Factory Overrides

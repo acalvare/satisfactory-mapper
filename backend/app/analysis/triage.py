@@ -25,6 +25,7 @@ from app.schemas import (
     AlertItem,
     AlertListResponse,
     AlertSeverity,
+    MissingSwitchControlDetail,
     PlanCompareResponse,
     TriageBucket,
     TriageDownstreamImpact,
@@ -60,6 +61,8 @@ _CRITICAL_POWER_TRAIN_CODES: frozenset[str] = frozenset(
         "DERAILED",
         "STALLED",
         "UNREACHABLE_STOP",
+        "MISSING_RAILROAD_SWITCH_CONTROL",
+        "TRAIN_LOOPING_WITHOUT_DOCKING",
         "FLIPPED_PLATFORM_MODE",
         "THROUGHPUT_SHORTFALL",
         "CAR_BAY_MISMATCH",
@@ -94,6 +97,8 @@ _OVERBUILD_NEVER_DOWNGRADE_CODES: frozenset[str] = frozenset(
         "HEADLIFT_DEFICIT",
         "GENERATOR_ISOLATED_BURNING_FUEL",
         "FACTORY_UNPOWERED",
+        "MISSING_RAILROAD_SWITCH_CONTROL",
+        "TRAIN_LOOPING_WITHOUT_DOCKING",
     }
 )
 
@@ -138,8 +143,10 @@ _KNOWN_BYPRODUCT_NAMES: tuple[str, ...] = (
 
 # Train alert code severity for upstream root-cause preference (lower = stronger root cause)
 _TRAIN_CODE_PRIORITY: dict[str, int] = {
+    "MISSING_RAILROAD_SWITCH_CONTROL": 0,
     "DERAILED": 0,
     "STALLED": 1,
+    "TRAIN_LOOPING_WITHOUT_DOCKING": 2,
     "UNREACHABLE_STOP": 2,
     "SELF_DRIVING_DISABLED": 3,
     "FLIPPED_PLATFORM_MODE": 4,
@@ -597,9 +604,9 @@ def _classify_alert(
             plan_fac = overbuild_ok_by_fid[str(fid)]
             return "expected_overbuild", _format_overbuild_summary(plan_fac)
 
-    # 3. Rail signal hygiene -> advisory (except UNREACHABLE_STOP)
+    # 3. Rail signal hygiene -> advisory (except UNREACHABLE_STOP and MISSING_RAILROAD_SWITCH_CONTROL)
     if alert.category == "rail":
-        if alert.code == "UNREACHABLE_STOP":
+        if alert.code in ("UNREACHABLE_STOP", "MISSING_RAILROAD_SWITCH_CONTROL"):
             return "action_required", ""
         return "advisory", ""
 
@@ -714,6 +721,8 @@ def _collapse_action_required(
     macro_edges_by_target: dict[str, list[Any]],
     balance_res: Any | None,
     machine_to_factory: dict[str, str] | None = None,
+    missing_switch_controls: list[MissingSwitchControlDetail] | None = None,
+    switch_direct_factory_ids: dict[str, set[str]] | None = None,
 ) -> tuple[list[AlertItem], dict[str, list[AlertItem]]]:
     """Collapse downstream alerts onto upstream root-cause alerts.
 
@@ -733,8 +742,13 @@ def _collapse_action_required(
     train_alerts_by_id: dict[str, list[AlertItem]] = defaultdict(list)
     power_deficit_by_circuit: dict[int, AlertItem] = {}
     fuel_deficit_by_circuit: dict[int, list[AlertItem]] = defaultdict(list)
+    switch_alert_by_id: dict[str, AlertItem] = {}
 
     for a in action_alerts:
+        if a.code == "MISSING_RAILROAD_SWITCH_CONTROL":
+            if a.entity_id:
+                switch_alert_by_id[a.entity_id] = a
+            continue
         if a.category == "factory":
             fid = a.related_factory_id or a.entity_id
             if fid:
@@ -799,6 +813,31 @@ def _collapse_action_required(
 
     parent_map: dict[str, str] = {}
 
+    # Build missing-switch collapse indices:
+    # - direct cut-off station factory takes priority over indirect trapped-train factory
+    # - trapped trains collapse TRAIN_LOOPING_WITHOUT_DOCKING / STALLED onto the broken switch
+    switch_direct_by_factory: dict[str, AlertItem] = {}
+    switch_by_factory: dict[str, AlertItem] = {}
+    switch_by_train: dict[str, AlertItem] = {}
+    direct_fids_lookup = switch_direct_factory_ids or {}
+    for sw in missing_switch_controls or []:
+        sw_alert = switch_alert_by_id.get(sw.switch_id)
+        if sw_alert is None:
+            continue
+        sw_direct = direct_fids_lookup.get(sw.switch_id, set())
+        if not sw_direct and sw.cutoff_station_ids:
+            for csid in sw.cutoff_station_ids:
+                st = station_by_key.get(csid)
+                pfid = getattr(st, "parent_factory_id", None) if st is not None else None
+                if pfid:
+                    sw_direct.add(str(pfid))
+        for fid in sw.starved_factory_ids:
+            if fid in sw_direct:
+                switch_direct_by_factory.setdefault(fid, sw_alert)
+            switch_by_factory.setdefault(fid, sw_alert)
+        for tid in sw.trapped_train_ids:
+            switch_by_train.setdefault(tid, sw_alert)
+
     # Deterministic iteration order for assigning parents
     ordered_alerts = sorted(
         action_alerts,
@@ -807,6 +846,32 @@ def _collapse_action_required(
 
     for alert in ordered_alerts:
         fp = alert.fingerprint
+
+        # Case 0: Trapped trains (TRAIN_LOOPING_WITHOUT_DOCKING / STALLED) -> MISSING_RAILROAD_SWITCH_CONTROL
+        if alert.category == "train" and alert.code in (
+            "TRAIN_LOOPING_WITHOUT_DOCKING",
+            "STALLED",
+        ):
+            tid_sw = alert.related_train_id or alert.entity_id
+            if tid_sw and tid_sw in switch_by_train:
+                cand_sw = switch_by_train[tid_sw]
+                if not _creates_cycle(fp, cand_sw.fingerprint, parent_map):
+                    parent_map[fp] = cand_sw.fingerprint
+                    continue
+
+        # Case 0b: Starved / degraded factories impacted by a broken diverging rail switch
+        if alert.category == "factory" and alert.code in (
+            "FACTORY_STARVING",
+            "FACTORY_DEGRADED",
+            "FACTORY_WARNING",
+            "FACTORY_CRITICAL",
+        ):
+            fid_sw = alert.related_factory_id or alert.entity_id
+            if fid_sw:
+                cand_sw = switch_direct_by_factory.get(fid_sw) or switch_by_factory.get(fid_sw)
+                if cand_sw is not None and not _creates_cycle(fp, cand_sw.fingerprint, parent_map):
+                    parent_map[fp] = cand_sw.fingerprint
+                    continue
 
         # Case A: FACTORY_UNPOWERED -> circuit POWER_DEFICIT_INFERRED
         if alert.category == "factory" and alert.code == "FACTORY_UNPOWERED":
@@ -1184,6 +1249,15 @@ def _score_action_incident(
         score += 20
         reasons.append("Power-grid stability risk")
 
+    # 3b. Broken diverging rail switch root-cause priority (targets 75..90 when critical)
+    if alert.code == "MISSING_RAILROAD_SWITCH_CONTROL":
+        if alert.severity == "critical":
+            score = min(90, max(75, score + 30))
+            reasons.append("Broken diverging rail switch blocking active trains")
+        else:
+            score += 12
+            reasons.append("Broken diverging rail switch")
+
     # 4. Phase 4 plan high-priority target bonus (+10)
     plan_hit, plan_reason = _matches_high_priority_plan(alert, plan_compare, fac_by_id)
     if plan_hit:
@@ -1194,6 +1268,9 @@ def _score_action_incident(
     if alert.quick_fix_op is not None:
         score += 8
         reasons.append("1-click patch fix available")
+
+    if alert.code == "MISSING_RAILROAD_SWITCH_CONTROL" and alert.severity == "critical":
+        return max(75, min(90, score)), reasons
 
     return max(0, min(100, score)), reasons
 
@@ -1247,6 +1324,8 @@ def build_triage(
     macro_graph: Any | None = None,
     power_res: Any | None = None,
     plan_compare: PlanCompareResponse | Any | None = None,
+    missing_switch_controls: list[MissingSwitchControlDetail] | None = None,
+    switch_direct_factory_ids: dict[str, set[str]] | None = None,
     hide_legacy: bool = True,
     include_muted: bool = False,
     plan_only: bool = False,
@@ -1343,6 +1422,8 @@ def build_triage(
         macro_edges_by_target=macro_edges_by_target,
         balance_res=balance_res,
         machine_to_factory=m2f,
+        missing_switch_controls=missing_switch_controls,
+        switch_direct_factory_ids=switch_direct_factory_ids,
     )
 
     # Step 3: Score & Rank Top Fixes
@@ -1500,6 +1581,7 @@ def build_triage(
         expected_backpressure=expected_bp_incidents,
         expected_overbuild=expected_overbuild_incidents,
         advisory=advisory_incidents,
+        missing_switch_controls=list(missing_switch_controls or []),
     )
 
 
@@ -1612,9 +1694,35 @@ def render_triage_markdown(triage: TriageResponse) -> str:
 
             if a.recommended_actions:
                 lines.append("- **Top Actions:**")
-                for act_idx, act in enumerate(a.recommended_actions[:3], start=1):
+                for act_idx, act in enumerate(a.recommended_actions[:4], start=1):
                     lines.append(f"  {act_idx}. {_sanitize_text(act)}")
             lines.append("")
+
+    if triage.missing_switch_controls:
+        lines.append(
+            f"## Missing Railroad Switch Controls ({len(triage.missing_switch_controls)})"
+        )
+        lines.append("")
+        for sw in triage.missing_switch_controls:
+            reg = f" ({sw.region_label})" if sw.region_label else ""
+            sig_txt = (
+                f", signal `{sw.nearby_signal_ids[0].rsplit('.', 1)[-1]}` on fork"
+                if sw.nearby_signal_ids
+                else ""
+            )
+            cut_txt = ", ".join(sw.cutoff_station_names) if sw.cutoff_station_names else "none"
+            trapped_txt = ", ".join(sw.trapped_train_names) if sw.trapped_train_names else "none"
+            fac_txt = ", ".join(sw.starved_factory_names) if sw.starved_factory_names else "none"
+            lines.append(
+                f"- **[{sw.severity.upper()}] `{sw.switch_id}`** at "
+                f"({sw.pos_m.x:.1f}m, {sw.pos_m.y:.1f}m){reg}{sig_txt}"
+            )
+            lines.append(
+                f"  - Cut-off stations: {_sanitize_text(cut_txt)} | "
+                f"Trapped trains: {_sanitize_text(trapped_txt)} | "
+                f"Starved factories: {_sanitize_text(fac_txt)}"
+            )
+        lines.append("")
 
     if triage.expected_overbuild:
         lines.append(f"## Expected Overbuild ({len(triage.expected_overbuild)})")

@@ -1247,13 +1247,41 @@ def _enrich_train_diagnostic(
         ]
         return diagnosis, actions, hl_cls, hl_name, quick_op, quick_label
 
+    if code == "TRAIN_LOOPING_WITHOUT_DOCKING":
+        diagnosis = (
+            f"Train {tname} has been actively moving across extended unpaused in-game play time without "
+            f"advancing past stop {diag.stop_index} ({st_name}) or changing freight car cargo. "
+            "This usually indicates a diverging Y-switch missing its Railroad Switch Control (forcing the train down Branch 0), "
+            "a reversed station head, or a signal forcing endless detours."
+        )
+        actions = [
+            f"Check the Broken Y-Switches panel in Rail Signals or World Map for any missing Railroad Switch Control along {tname}'s route to {st_name}.",
+            f"Verify station {st_name} faces forward in the direction of arrival and that all diverging switches leading into it display lighted switch arrows.",
+            f"Inspect {tname}'s timetable stop {diag.stop_index} ({st_name}) and confirm nearby signals do not sit directly on top of a 3-way split joint.",
+        ]
+        return diagnosis, actions, hl_cls, hl_name, quick_op, quick_label
+
+    if code == "MISSING_RAILROAD_SWITCH_CONTROL":
+        diagnosis = diag.message
+        actions = [
+            "Delete the Block or Path Signal sitting directly on top of the Y-fork.",
+            "Dismantle the two short branching track pieces leaving the fork.",
+            "Rebuild both branching tracks first and confirm the Railroad Switch Control lighted arrow post appears at the fork.",
+            "Place signals slightly past (or before) the fork rather than directly on the 3-way split joint.",
+        ]
+        return diagnosis, actions, hl_cls, hl_name, quick_op, quick_label
+
     # Fallback for any other train diagnostic
     diagnosis = diag.message
     actions = [f"Inspect train {tname} in the Trains view for full timetable and bay alignment details."]
     return diagnosis, actions, hl_cls, hl_name, quick_op, quick_label
 
 
-def _build_train_alerts(trains_result: Any) -> list[AlertItem]:
+def _build_train_alerts(
+    trains_result: Any,
+    *,
+    skip_missing_switch_codes: bool = False,
+) -> list[AlertItem]:
     alerts: list[AlertItem] = []
     if trains_result is None:
         return alerts
@@ -1267,6 +1295,8 @@ def _build_train_alerts(trains_result: Any) -> list[AlertItem]:
         for diag in getattr(tr, "diagnostics", []) or []:
             # Skip informational DOCKED_AT_SAVE unless warning/critical
             if diag.code == "DOCKED_AT_SAVE" and diag.severity == "info":
+                continue
+            if skip_missing_switch_codes and diag.code == "MISSING_RAILROAD_SWITCH_CONTROL":
                 continue
             target_key = f"{tid}:{diag.stop_index}:{diag.platform_actor_id or diag.station_id or ''}"
             diagnosis, actions, hl_cls, hl_name, quick_op, quick_label = _enrich_train_diagnostic(
@@ -1372,12 +1402,104 @@ def _enrich_rail_issue(issue: Any) -> tuple[str, list[str]]:
     return issue.detail, ["Inspect this rail location on the World Map and verify signal placement."]
 
 
+_MISSING_SWITCH_FIX_ACTIONS: list[str] = [
+    "Delete the Block or Path Signal sitting directly on top of the Y-fork.",
+    "Dismantle the two short branching track pieces leaving the fork.",
+    "Rebuild both branching tracks first and confirm the Railroad Switch Control lighted arrow post appears at the fork.",
+    "Place signals slightly past (or before) the fork rather than directly on the 3-way split joint.",
+]
+
+
 def _build_rail_alerts(rail_diagnostics: Any) -> list[AlertItem]:
     alerts: list[AlertItem] = []
     if rail_diagnostics is None:
         return alerts
 
+    missing_switches = list(getattr(rail_diagnostics, "missing_switch_controls", []) or [])
+    for sw in missing_switches:
+        loc_anchor = (
+            sw.starved_factory_names[0]
+            if sw.starved_factory_names
+            else (
+                sw.cutoff_station_names[0]
+                if sw.cutoff_station_names
+                else (sw.region_label or f"({sw.pos_m.x:.0f}m, {sw.pos_m.y:.0f}m)")
+            )
+        )
+        sig_short = (
+            sw.nearby_signal_ids[0].rsplit(".", 1)[-1]
+            if sw.nearby_signal_ids
+            else None
+        )
+        sig_note = (
+            f"Signal {sig_short} sits directly on top of this 3-way split joint, suppressing the Railroad Switch Control."
+            if sig_short
+            else "No Build_RailroadSwitchControl_C actor exists on this diverging Y-split."
+        )
+        b0_names = (
+            ", ".join(sw.branches[0].sample_station_names[:2])
+            if sw.branches and sw.branches[0].sample_station_names
+            else (sw.branches[0].track_actor_id.rsplit(".", 1)[-1] if sw.branches else "Branch 0")
+        )
+        b1_names = (
+            ", ".join(sw.cutoff_station_names[:3])
+            if sw.cutoff_station_names
+            else (
+                ", ".join(sw.branches[1].sample_station_names[:2])
+                if len(sw.branches) > 1 and sw.branches[1].sample_station_names
+                else "Branch 1+"
+            )
+        )
+        diag_parts = [
+            sig_note,
+            f"Branch 0 (forced default lane) routes toward {b0_names}, while Branch 1+ ({b1_names}) is physically cut off.",
+        ]
+        if sw.trapped_train_names:
+            target_note = (
+                f" (actively targeting now: {', '.join(sw.actively_targeting_train_names[:4])})"
+                if sw.actively_targeting_train_names
+                else ""
+            )
+            diag_parts.append(
+                f"Traps {len(sw.trapped_train_names)} self-driving train(s): "
+                f"{', '.join(sw.trapped_train_names[:5])}{target_note}."
+            )
+        if sw.starved_factory_names:
+            diag_parts.append(
+                f"Starves {len(sw.starved_factory_names)} downstream factory(s): "
+                f"{', '.join(sw.starved_factory_names[:5])}."
+            )
+
+        alerts.append(
+            AlertItem(
+                fingerprint=make_alert_fingerprint(
+                    "rail", "MISSING_RAILROAD_SWITCH_CONTROL", sw.connection_id
+                ),
+                severity=sw.severity,
+                category="rail",
+                code="MISSING_RAILROAD_SWITCH_CONTROL",
+                title=f"Missing Railroad Switch Control near {loc_anchor}",
+                detail=sw.summary,
+                inferred=False,
+                is_legacy=False,
+                entity_type="rail_switch",
+                entity_id=sw.switch_id,
+                pos_m=sw.pos_m,
+                deep_link=f"/map?x={sw.pos_m.x:.1f}&y={sw.pos_m.y:.1f}",
+                diagnosis=" ".join(diag_parts),
+                recommended_actions=list(_MISSING_SWITCH_FIX_ACTIONS),
+                related_factory_id=(
+                    sw.starved_factory_ids[0] if sw.starved_factory_ids else None
+                ),
+                related_train_id=(
+                    sw.trapped_train_ids[0] if sw.trapped_train_ids else None
+                ),
+            )
+        )
+
     for issue in getattr(rail_diagnostics, "issues", []) or []:
+        if issue.code == "MISSING_RAILROAD_SWITCH_CONTROL" and missing_switches:
+            continue
         entity_id = issue.actor_id or issue.station_id or issue.train_id or issue.title
         diagnosis, actions = _enrich_rail_issue(issue)
         alerts.append(
@@ -1506,12 +1628,25 @@ def analyze_alerts(
             trains_result=trains_result,
         )
     )
-    raw_alerts.extend(_build_train_alerts(trains_result))
+    has_rail_missing_switches = bool(
+        rail_diagnostics is not None
+        and getattr(rail_diagnostics, "missing_switch_controls", None)
+    )
+    raw_alerts.extend(
+        _build_train_alerts(
+            trains_result,
+            skip_missing_switch_codes=has_rail_missing_switches,
+        )
+    )
     raw_alerts.extend(_build_rail_alerts(rail_diagnostics))
 
-    # Map rail alert fingerprints back to any originating station_id for plan_only filtering
+    # Map rail alert fingerprints back to any originating station_id / switch metadata for plan_only filtering
     rail_station_by_fp: dict[str, str] = {}
+    rail_switch_by_fp: dict[str, Any] = {}
     if plan_only and rail_diagnostics is not None:
+        for sw in getattr(rail_diagnostics, "missing_switch_controls", []) or []:
+            fp = make_alert_fingerprint("rail", "MISSING_RAILROAD_SWITCH_CONTROL", sw.connection_id)
+            rail_switch_by_fp[fp] = sw
         for issue in getattr(rail_diagnostics, "issues", []) or []:
             st_id = getattr(issue, "station_id", None)
             if st_id:
@@ -1554,6 +1689,16 @@ def analyze_alerts(
                 return alert.entity_id in scope.actor_ids
             return False
         if alert.category == "rail":
+            sw_obj = rail_switch_by_fp.get(alert.fingerprint)
+            if sw_obj is not None:
+                if any(fid in scope.factory_ids for fid in sw_obj.starved_factory_ids):
+                    return True
+                if any(tid in scope.train_ids for tid in sw_obj.trapped_train_ids):
+                    return True
+                if any(sid in scope.station_keys for sid in sw_obj.cutoff_station_ids):
+                    return True
+            if alert.related_factory_id and alert.related_factory_id in scope.factory_ids:
+                return True
             if alert.related_train_id and alert.related_train_id in scope.train_ids:
                 return True
             if alert.entity_id and alert.entity_id in scope.station_keys:

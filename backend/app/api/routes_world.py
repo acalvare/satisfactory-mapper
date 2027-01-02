@@ -991,6 +991,16 @@ async def get_world_map(
         else Bounds2D(min_x=-3250.0, min_y=-3750.0, max_x=4250.0, max_y=3750.0)
     )
 
+    missing_switches = rt.get_missing_switch_controls()
+    if plan_only and missing_switches:
+        missing_switches = [
+            sw
+            for sw in missing_switches
+            if any(tid in plan_scope.train_ids for tid in sw.trapped_train_ids)
+            or any(fid in plan_scope.factory_ids for fid in sw.starved_factory_ids)
+            or any(sid in plan_scope.station_keys for sid in sw.cutoff_station_ids)
+        ]
+
     return WorldMapResponse(
         snapshot_id=rt.active_snapshot_id or 0,
         save_hash=rt.active_save_hash,
@@ -1001,6 +1011,7 @@ async def get_world_map(
         terrain_calibration=cal,
         rail_tracks=map_tracks,
         rail_signals=map_signals,
+        missing_switch_controls=missing_switches,
         stations=map_stations,
         trains=map_trains,
         factories=map_factories,

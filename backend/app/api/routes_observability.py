@@ -191,6 +191,12 @@ async def get_rail_diagnostics() -> RailDiagnosticsResponse:
     return rt.get_rail_diagnostics()
 
 
+@router.get("/rail/signals", response_model=RailDiagnosticsResponse)
+async def get_rail_signals() -> RailDiagnosticsResponse:
+    rt = get_runtime()
+    return rt.get_rail_diagnostics()
+
+
 @router.get("/macro-graph", response_model=MacroGraphResponse)
 async def get_macro_graph(
     hide_legacy: bool = Query(default=True),
@@ -561,6 +567,18 @@ def _compute_triage(
             simulation_paused=simulation_paused,
         )
     plan_compare = rt.get_plan_compare() if rt.plan is not None else None
+    missing_switches = rt.get_missing_switch_controls()
+    if plan_only and missing_switches:
+        scope = _resolve_plan_scope(rt)
+        missing_switches = [
+            sw
+            for sw in missing_switches
+            if any(tid in scope.train_ids for tid in sw.trapped_train_ids)
+            or any(fid in scope.factory_ids for fid in sw.starved_factory_ids)
+            or any(sid in scope.station_keys for sid in sw.cutoff_station_ids)
+        ]
+    rg = rt.get_rail_graph()
+    switch_direct_fids = getattr(rg, "_switch_direct_factory_ids", None) if rg is not None else None
     return build_triage(
         alerts_res,
         factories_res=rt.get_factories(hide_legacy=False),
@@ -569,6 +587,8 @@ def _compute_triage(
         macro_graph=_compute_macro_graph(rt, hide_legacy=hide_legacy, plan_only=plan_only),
         power_res=rt.get_power(),
         plan_compare=plan_compare,
+        missing_switch_controls=missing_switches,
+        switch_direct_factory_ids=switch_direct_fids,
         hide_legacy=hide_legacy,
         include_muted=include_muted,
         plan_only=plan_only,

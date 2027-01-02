@@ -486,6 +486,35 @@ class MapResourceNode(BaseModel):
     extraction_rate_per_min: float = 0.0
 
 
+class MissingSwitchBranchDetail(BaseModel):
+    branch_index: int
+    track_actor_id: str
+    connection_id: str
+    is_forced_default: bool
+    is_blocked: bool
+    polyline_m: list[Vec2M] = Field(default_factory=list)
+    sample_station_names: list[str] = Field(default_factory=list)
+
+
+class MissingSwitchControlDetail(BaseModel):
+    switch_id: str
+    connection_id: str
+    parent_track_id: str
+    pos_m: Vec3M
+    region_label: str | None = None
+    severity: AlertSeverity = "critical"
+    nearby_signal_ids: list[str] = Field(default_factory=list)
+    branches: list[MissingSwitchBranchDetail] = Field(default_factory=list)
+    cutoff_station_ids: list[str] = Field(default_factory=list)
+    cutoff_station_names: list[str] = Field(default_factory=list)
+    trapped_train_ids: list[str] = Field(default_factory=list)
+    trapped_train_names: list[str] = Field(default_factory=list)
+    actively_targeting_train_names: list[str] = Field(default_factory=list)
+    starved_factory_ids: list[str] = Field(default_factory=list)
+    starved_factory_names: list[str] = Field(default_factory=list)
+    summary: str
+
+
 class WorldMapResponse(BaseModel):
     snapshot_id: int
     save_hash: str
@@ -496,6 +525,7 @@ class WorldMapResponse(BaseModel):
     terrain_calibration: TerrainCalibration
     rail_tracks: list[MapRailTrack] = Field(default_factory=list)
     rail_signals: list[MapRailSignal] = Field(default_factory=list)
+    missing_switch_controls: list[MissingSwitchControlDetail] = Field(default_factory=list)
     stations: list[MapTrainStation] = Field(default_factory=list)
     trains: list[MapActiveTrain] = Field(default_factory=list)
     factories: list[MapFactoryFootprint] = Field(default_factory=list)
@@ -981,6 +1011,8 @@ class TrainDiagnostic(BaseModel):
         "DERAILED",
         "STALLED",
         "DOCKED_AT_SAVE",
+        "MISSING_RAILROAD_SWITCH_CONTROL",
+        "TRAIN_LOOPING_WITHOUT_DOCKING",
     ]
     severity: AlertSeverity
     message: str
@@ -1085,6 +1117,7 @@ class TrainSummary(BaseModel):
     docked_station_id: str | None = None
     is_derailed: bool = False
     stalled_inferred: bool = False
+    looping_without_docking: bool = False
     loop_distance_m: float = 0.0
     est_loop_min: float = 0.0
     max_car_fill_pct: float = 0.0
@@ -1611,6 +1644,7 @@ class RailSignalIssue(BaseModel):
         "MISSING_STATION_EXIT_SIGNAL",
         "UNREACHABLE_STOP",
         "AMBIGUOUS_STATION_DIRECTION",
+        "MISSING_RAILROAD_SWITCH_CONTROL",
     ]
     severity: AlertSeverity
     title: str
@@ -1641,6 +1675,10 @@ class RailDiagnosticsResponse(BaseModel):
     stations_count: int
     issues: list[RailSignalIssue] = Field(default_factory=list)
     segments: list[RailSegmentSummary] = Field(default_factory=list)
+    missing_switch_controls: list[MissingSwitchControlDetail] = Field(default_factory=list)
+
+
+RailSignalsResponse = RailDiagnosticsResponse
 
 
 class MacroGraphNode(BaseModel):
@@ -2068,3 +2106,4 @@ class TriageResponse(BaseModel):
     expected_backpressure: list[TriageIncident] = Field(default_factory=list)
     expected_overbuild: list[TriageIncident] = Field(default_factory=list)
     advisory: list[TriageIncident] = Field(default_factory=list)
+    missing_switch_controls: list[MissingSwitchControlDetail] = Field(default_factory=list)
