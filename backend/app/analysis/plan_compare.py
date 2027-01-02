@@ -83,6 +83,8 @@ def _factory_live_output_rate(
         cons_live = 0.0
         matched_any_prod = False
         for m in machines:
+            if getattr(m, "health_status", None) == "standby":
+                continue
             rc = getattr(m, "recipe_class", None)
             if not rc:
                 continue
@@ -253,22 +255,32 @@ def _compare_factories(
         hints = pf.get("match_hints") or {}
         planned_outputs = list(pf.get("outputs", []))
 
-        # Primary output target
+        # Primary output target: keep primary_cls, primary_name, target_rate,
+        # actual_rate, and delta_rate locked to the exact same output item.
+        hint_primary_cls: str | None = hints.get("primary_output_item_class")
         primary_out: dict[str, Any] | None = None
         has_explicit_primary = any(bool(out.get("is_primary")) for out in planned_outputs)
-        for out in planned_outputs:
-            if out.get("is_primary"):
-                primary_out = out
-                break
+        if hint_primary_cls:
+            for out in planned_outputs:
+                if str(out.get("item_class", "")) == hint_primary_cls:
+                    primary_out = out
+                    break
+        if primary_out is None:
+            for out in planned_outputs:
+                if out.get("is_primary"):
+                    primary_out = out
+                    break
         if primary_out is None and planned_outputs:
             primary_out = planned_outputs[0]
 
         primary_cls: str | None = (
-            hints.get("primary_output_item_class")
-            or (primary_out["item_class"] if primary_out else None)
+            str(primary_out["item_class"]) if primary_out else hint_primary_cls
         )
+        match_cls: str | None = hint_primary_cls or primary_cls
         primary_name: str | None = (
-            primary_out.get("display_name") if primary_out else None
+            str(primary_out.get("display_name") or primary_out.get("item") or primary_out["item_class"])
+            if primary_out
+            else None
         )
         target_rate = float(primary_out["target_per_min"]) if primary_out else 0.0
         target_power = (
@@ -303,7 +315,7 @@ def _compare_factories(
                     confidence = "station"
 
         # Priority 3: primary output item + closest coords within radius_m
-        if matched is None and primary_cls:
+        if matched is None and match_cls:
             approx = hints.get("approx_coords_m")
             radius_m = float(hints.get("radius_m", 250.0))
             if isinstance(approx, dict) and "x" in approx and "y" in approx:
@@ -316,7 +328,7 @@ def _compare_factories(
                     rate = _factory_live_output_rate(
                         lf,
                         detail_by_id.get(lf.factory_id),
-                        primary_cls,
+                        match_cls,
                         catalog=catalog,
                         net_item_flows=net_item_flows,
                         balance_result=balance_result,
@@ -330,7 +342,7 @@ def _compare_factories(
                         confidence = "coords"
 
         # Priority 4: primary output item alone (closest rate)
-        if matched is None and primary_cls:
+        if matched is None and match_cls:
             best_diff = float("inf")
             for lf in live_factories:
                 if lf.factory_id in used_live_ids:
@@ -338,7 +350,7 @@ def _compare_factories(
                 rate = _factory_live_output_rate(
                     lf,
                     detail_by_id.get(lf.factory_id),
-                    primary_cls,
+                    match_cls,
                     catalog=catalog,
                     net_item_flows=net_item_flows,
                     balance_result=balance_result,
@@ -357,6 +369,7 @@ def _compare_factories(
             matched_detail = detail_by_id.get(matched.factory_id)
 
             output_comparisons: list[PlanOutputComparison] = []
+            primary_oc: PlanOutputComparison | None = None
             for out in planned_outputs:
                 oc_cls = str(out["item_class"])
                 oc_name = str(out.get("display_name") or out.get("item") or oc_cls)
@@ -391,36 +404,41 @@ def _compare_factories(
                 else:
                     oc_status = "on_target"
 
-                output_comparisons.append(
-                    PlanOutputComparison(
-                        item_class=oc_cls,
-                        item_name=oc_name,
-                        is_primary=oc_is_primary,
-                        target_per_min=round(oc_target, 2),
-                        actual_per_min=round(oc_actual, 2),
-                        delta_per_min=round(oc_delta, 2),
-                        delta_pct=round(oc_delta_pct, 2),
-                        status=oc_status,
-                    )
+                oc_entry = PlanOutputComparison(
+                    item_class=oc_cls,
+                    item_name=oc_name,
+                    is_primary=oc_is_primary,
+                    target_per_min=round(oc_target, 2),
+                    actual_per_min=round(oc_actual, 2),
+                    delta_per_min=round(oc_delta, 2),
+                    delta_pct=round(oc_delta_pct, 2),
+                    status=oc_status,
                 )
+                output_comparisons.append(oc_entry)
+                if out is primary_out:
+                    primary_oc = oc_entry
 
             all_outputs_on_target = bool(output_comparisons) and all(
                 oc.status in ("on_target", "over_producing") for oc in output_comparisons
             )
 
-            actual_rate = (
-                _factory_live_output_rate(
-                    matched,
-                    matched_detail,
-                    primary_cls,
-                    catalog=catalog,
-                    net_item_flows=net_item_flows,
-                    balance_result=balance_result,
+            if primary_oc is not None:
+                actual_rate = float(primary_oc.actual_per_min)
+                delta_rate = float(primary_oc.delta_per_min)
+            else:
+                actual_rate = (
+                    _factory_live_output_rate(
+                        matched,
+                        matched_detail,
+                        primary_cls,
+                        catalog=catalog,
+                        net_item_flows=net_item_flows,
+                        balance_result=balance_result,
+                    )
+                    if primary_cls
+                    else 0.0
                 )
-                if primary_cls
-                else 0.0
-            )
-            delta_rate = actual_rate - target_rate
+                delta_rate = actual_rate - target_rate
             actual_power = round(float(matched.power_mw), 2)
             tol = abs(target_rate) * tol_frac
             if target_rate <= 0.0:

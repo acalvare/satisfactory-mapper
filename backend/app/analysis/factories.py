@@ -3194,6 +3194,7 @@ def analyze_factories(
             for b in core_bldgs
         ]
         machines.sort(key=lambda m: (m.building_name, m.recipe_name or "", m.actor_id))
+        machine_by_id = {m.actor_id: m for m in machines}
 
         # Compute centroid & 2D map footprint polygon
         cx = round(sum(m.pos_m.x for m in machines) / len(machines), 2)
@@ -3211,7 +3212,8 @@ def analyze_factories(
         cons_max: dict[str, float] = defaultdict(float)
         cons_live: dict[str, float] = defaultdict(float)
 
-        for b, md in zip(core_bldgs, machines):
+        for b in core_bldgs:
+            md = machine_by_id[b.actor_id]
             if b.category == "production" and b.recipe_class and not b.is_production_paused:
                 rec = _lookup_recipe(catalog, b.recipe_class)
                 if rec:
@@ -3255,6 +3257,8 @@ def analyze_factories(
 
         # Credit local extractors inside the factory so local ore/water cancels internal consumption
         for ext in local_extractors:
+            if ext.is_production_paused:
+                continue
             ext_item = _infer_extractor_item(ext, pipe_net_fluid_by_actor)
             if not ext_item:
                 continue
