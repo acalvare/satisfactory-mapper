@@ -267,6 +267,7 @@ def _compute_factory_hover_bottlenecks(
     unpowered_ids: set[str],
     sloshing_pairs: set[tuple[str, str]],
     catalog: Any,
+    summary: Any | None = None,
 ) -> tuple[list[FactoryHoverBottleneckItem], list[FactoryHoverBottleneckItem], int, int]:
     """Compute hover bottleneck diagnostics (missing inputs, blocked outputs, unpowered, paused)."""
     if detail is None:
@@ -279,6 +280,47 @@ def _compute_factory_hover_bottlenecks(
     items_map = getattr(catalog, "items", {}) or {}
     recipes_map = getattr(catalog, "recipes", {}) or {}
     buildings_map = getattr(catalog, "buildings", {}) or {}
+
+    raw_outputs = (
+        getattr(summary, "outputs", None)
+        if summary is not None and getattr(summary, "outputs", None) is not None
+        else getattr(detail, "outputs", None)
+    ) or []
+    leaving_output_items: set[str] = {
+        short_class_name(str(getattr(out, "item_class", "")))
+        for out in raw_outputs
+        if getattr(out, "item_class", None)
+    }
+
+    internally_consumed_items: set[str] = set()
+    for m in machines:
+        actor_id = str(getattr(m, "actor_id", ""))
+        b = buildings_by_id.get(actor_id)
+        rc = short_class_name(
+            str(
+                (getattr(b, "recipe_class", None) if b is not None else None)
+                or getattr(m, "recipe_class", None)
+                or ""
+            )
+        )
+        rec = recipes_map.get(rc) if rc else None
+        if rec is not None:
+            for ing in rec.get("ingredients") or []:
+                ic = short_class_name(str(ing.get("item_class", "")))
+                if ic:
+                    internally_consumed_items.add(ic)
+        elif b is not None and str(getattr(b, "category", "")) == "generator":
+            fuel_cls = short_class_name(str(getattr(b, "current_fuel_class", None) or ""))
+            if fuel_cls:
+                internally_consumed_items.add(fuel_cls)
+            short_cls = str(getattr(b, "short_class", ""))
+            bldg_meta = buildings_map.get(short_cls) or {}
+            for f_entry in bldg_meta.get("fuels") or []:
+                if short_class_name(str(f_entry.get("fuel_class", ""))) == fuel_cls:
+                    supp_cls = short_class_name(str(f_entry.get("supplemental_class", "")))
+                    if supp_cls:
+                        internally_consumed_items.add(supp_cls)
+                    break
 
     unpowered_machines = 0
     paused_machines = 0
@@ -429,7 +471,15 @@ def _compute_factory_hover_bottlenecks(
                 if inv_ic:
                     out_buf[inv_ic] += float(getattr(inv, "quantity", 0.0) or 0.0)
 
+            # Skip harmless single-output on-site intermediate backups (never multi-output byproducts!)
+            is_single_output_recipe = rec is not None and len(rec.get("products") or []) == 1
             for ic, per_min, is_fl in prod_specs:
+                if (
+                    is_single_output_recipe
+                    and ic in internally_consumed_items
+                    and ic not in leaving_output_items
+                ):
+                    continue
                 buf_qty = out_buf.get(ic, 0.0)
                 if is_fl:
                     is_full = buf_qty >= 45.0
@@ -903,6 +953,7 @@ async def get_world_map(
                     unpowered_ids,
                     sloshing_pairs,
                     rt.catalog,
+                    summary=summary,
                 )
             )
             map_factories.append(

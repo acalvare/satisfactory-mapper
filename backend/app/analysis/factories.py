@@ -1647,13 +1647,80 @@ def _build_machine_detail(
     )
 
 
+def find_harmless_internal_bp_machine_ids(
+    machines: list[MachineDetail],
+    leaving_output_items: set[str],
+    catalog: Any,
+    internally_consumed_items: set[str] | None = None,
+) -> set[str]:
+    """Identify back-pressured machines that are harmless on-site single-output intermediates.
+
+    A machine is a harmless on-site intermediate backup when:
+      1. Its health_status == "back_pressured",
+      2. Its recipe has exactly 1 product (never multi-output byproduct recipes), and
+      3. That single product is consumed on-site (in internally_consumed_items) and
+         is not in the factory's leaving/terminal outputs (leaving_output_items).
+    """
+    if not machines or catalog is None:
+        return set()
+    recipes_map = getattr(catalog, "recipes", None) or {}
+    if not recipes_map:
+        return set()
+
+    if internally_consumed_items is None:
+        consumed: set[str] = set()
+        for m in machines:
+            rc = getattr(m, "recipe_class", None)
+            if not rc:
+                continue
+            rec = recipes_map.get(short_class_name(str(rc)))
+            if not rec:
+                continue
+            for ing in rec.get("ingredients") or []:
+                ic = short_class_name(str(ing.get("item_class", "")))
+                if ic:
+                    consumed.add(ic)
+    else:
+        consumed = internally_consumed_items
+
+    if not consumed:
+        return set()
+
+    harmless_ids: set[str] = set()
+    for m in machines:
+        if getattr(m, "health_status", "") != "back_pressured":
+            continue
+        rc = getattr(m, "recipe_class", None)
+        if not rc:
+            continue
+        rec = recipes_map.get(short_class_name(str(rc)))
+        if not rec:
+            continue
+        prods = rec.get("products") or []
+        if len(prods) != 1:
+            continue
+        prod_cls = short_class_name(str(prods[0].get("item_class", "")))
+        if prod_cls and prod_cls in consumed and prod_cls not in leaving_output_items:
+            aid = str(getattr(m, "actor_id", ""))
+            if aid:
+                harmless_ids.add(aid)
+    return harmless_ids
+
+
 def _rollup_factory_health(
     machines: list[MachineDetail],
+    harmless_internal_bp_ids: set[str] | None = None,
 ) -> tuple[FactoryHealthStatus, list[str], float, int]:
     if not machines:
         return "idle", [], 0.0, 0
 
+    harmless_bp = harmless_internal_bp_ids or set()
     status_counts = Counter(m.health_status for m in machines)
+    effective_bp_count = sum(
+        1
+        for m in machines
+        if m.health_status == "back_pressured" and m.actor_id not in harmless_bp
+    )
     active_count = sum(1 for m in machines if m.is_producing)
     eff_machines = [
         m for m in machines if m.health_status not in ("standby", "no_recipe")
@@ -1664,6 +1731,20 @@ def _rollup_factory_health(
         else 0.0
     )
 
+    health_eff_machines = [
+        m for m in eff_machines if m.actor_id not in harmless_bp
+    ]
+    health_eff = (
+        round(
+            sum(m.efficiency_5m for m in health_eff_machines) / len(health_eff_machines),
+            2,
+        )
+        if health_eff_machines
+        else avg_eff
+    )
+    non_harmless_count = sum(1 for m in machines if m.actor_id not in harmless_bp)
+    effective_n = non_harmless_count if non_harmless_count > 0 else len(machines)
+
     inferred_flags: list[str] = []
     if status_counts["unpowered"] > 0:
         inferred_flags.append("unpowered_inferred")
@@ -1672,20 +1753,23 @@ def _rollup_factory_health(
     if status_counts["unpowered"] >= max(1, (n + 1) // 2):
         health: FactoryHealthStatus = "unpowered"
     elif status_counts["standby"] + status_counts["no_recipe"] == n or (
-        active_count == 0 and avg_eff < 1.0 and status_counts["starving"] == 0 and status_counts["back_pressured"] == 0
+        active_count == 0
+        and avg_eff < 1.0
+        and status_counts["starving"] == 0
+        and status_counts["back_pressured"] == 0
     ):
         health = "idle"
     elif (
-        avg_eff >= 97.5
+        health_eff >= 97.5
         and status_counts["unpowered"] == 0
-        and status_counts["back_pressured"] < max(1, (n + 1) // 2)
+        and effective_bp_count < max(1, (effective_n + 1) // 2)
     ):
         health = "healthy"
-    elif avg_eff >= 95.0 and status_counts["starving"] == 0 and status_counts["unpowered"] == 0:
+    elif health_eff >= 95.0 and status_counts["starving"] == 0 and status_counts["unpowered"] == 0:
         health = "healthy"
-    elif avg_eff < 50.0 or (status_counts["starving"] + status_counts["unpowered"]) > n * 0.5:
+    elif health_eff < 50.0 or (status_counts["starving"] + status_counts["unpowered"]) > effective_n * 0.5:
         health = "critical"
-    elif avg_eff < 80.0 or status_counts["starving"] > 0 or status_counts["back_pressured"] > 0:
+    elif health_eff < 80.0 or status_counts["starving"] > 0 or effective_bp_count > 0:
         health = "warning"
     else:
         health = "degraded"
@@ -3118,8 +3202,7 @@ def analyze_factories(
         map_pts = [unreal_to_map_2d(b.pos_cm) for b in core_bldgs]
         factory_polygons_m[fkey] = _convex_hull_2d(map_pts, pad_m=14.0)
 
-        # Roll up factory health & power
-        health_status, inferred_flags, avg_eff, active_machines = _rollup_factory_health(machines)
+        # Compute total power (health rollup runs after leaving outputs are resolved)
         total_power_mw = round(sum(m.power_mw for m in machines), 2)
 
         # Compute net boundary inputs & outputs (cancelling intra-factory transfers!)
@@ -3291,6 +3374,18 @@ def analyze_factories(
             "max_outputs": max_out_map,
         }
 
+        leaving_output_items = {short_class_name(r.item_class) for r in outputs}
+        harmless_internal_bp_ids = find_harmless_internal_bp_machine_ids(
+            machines,
+            leaving_output_items,
+            catalog,
+            internally_consumed_items=internally_consumed_items,
+        )
+        health_status, inferred_flags, avg_eff, active_machines = _rollup_factory_health(
+            machines,
+            harmless_internal_bp_ids=harmless_internal_bp_ids,
+        )
+
         # Recipe summary grouped by (recipe_class, building_name)
         recipe_groups: dict[tuple[str | None, str], list[MachineDetail]] = defaultdict(list)
         for m in machines:
@@ -3336,13 +3431,16 @@ def analyze_factories(
                     inferred=False,
                 )
             )
-        if by_status["back_pressured"]:
+        real_bp_machines = [
+            m for m in by_status["back_pressured"] if m.actor_id not in harmless_internal_bp_ids
+        ]
+        if real_bp_machines:
             alerts.append(
                 FactoryAlertRef(
                     fingerprint=f"fac:{fkey}:back_pressured",
                     severity="warning",
                     code="MACHINE_BACK_PRESSURED",
-                    title=f"{len(by_status['back_pressured'])} machine(s) output back-pressured (>=90%)",
+                    title=f"{len(real_bp_machines)} machine(s) output back-pressured (>=90%)",
                     inferred=False,
                 )
             )
@@ -3539,5 +3637,6 @@ __all__ = [
     "compute_physical_direction",
     "compute_plan_scope",
     "compute_platform_fill_pct",
+    "find_harmless_internal_bp_machine_ids",
     "normalize_station_base_name",
 ]

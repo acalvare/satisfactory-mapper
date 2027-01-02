@@ -19,12 +19,18 @@ import re
 from collections import Counter
 from typing import Any
 
-from app.analysis.factories import PlanScope, compute_plan_scope
+from app.analysis.factories import (
+    PlanScope,
+    compute_plan_scope,
+    find_harmless_internal_bp_machine_ids,
+)
 from app.analysis.fluid_diagnostics import (
     analyze_fluid_and_power_diagnostics,
     build_manifold_heat_strip,
 )
+from app.infra.catalog import get_catalog
 from app.infra.db import Database
+from app.parser.domain_extract import short_class_name
 from app.schemas import (
     AlertItem,
     AlertListResponse,
@@ -760,10 +766,13 @@ def _build_factory_alerts(
     *,
     power_result: Any | None = None,
     trains_result: Any | None = None,
+    catalog: Any | None = None,
 ) -> list[AlertItem]:
     alerts: list[AlertItem] = []
     if factories_result is None:
         return alerts
+
+    resolved_catalog = catalog if catalog is not None else get_catalog()
 
     factories = getattr(factories_result, "factories", None) or getattr(
         factories_result, "summaries", []
@@ -792,8 +801,24 @@ def _build_factory_alerts(
         fac_outputs = list(getattr(fac, "outputs", None) or [])
         serving_stations = list(getattr(fac, "serving_stations", None) or [])
 
+        leaving_output_items = {
+            short_class_name(str(getattr(ir, "item_class", "")))
+            for ir in fac_outputs
+            if getattr(ir, "item_class", None)
+        }
+        harmless_internal_bp_ids = find_harmless_internal_bp_machine_ids(
+            machines,
+            leaving_output_items,
+            resolved_catalog,
+        )
+
         starving_machines = [m for m in machines if getattr(m, "health_status", "") == "starving"]
-        bp_machines = [m for m in machines if getattr(m, "health_status", "") == "back_pressured"]
+        bp_machines = [
+            m
+            for m in machines
+            if getattr(m, "health_status", "") == "back_pressured"
+            and str(getattr(m, "actor_id", "")) not in harmless_internal_bp_ids
+        ]
         unpowered_machines = [m for m in machines if getattr(m, "health_status", "") == "unpowered"]
 
         starving_count = len(starving_machines)
@@ -1890,6 +1915,7 @@ def analyze_alerts(
     trains_result: Any | None = None,
     rail_diagnostics: Any | None = None,
     db: Database | None = None,
+    catalog: Any | None = None,
 ) -> AlertListResponse:
     """Aggregate, deduplicate, mute-filter, and sort alerts across all analysis engines."""
     raw_alerts: list[AlertItem] = []
@@ -1902,6 +1928,7 @@ def analyze_alerts(
             factories_result,
             power_result=power_result,
             trains_result=trains_result,
+            catalog=catalog,
         )
     )
     has_rail_missing_switches = bool(
