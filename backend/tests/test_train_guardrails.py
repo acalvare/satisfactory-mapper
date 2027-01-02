@@ -28,6 +28,7 @@ from app.analysis.trains import (
     STALLED_INFERRED_MIN_DT_SEC,
     TrainAnalysisResult,
     _annotate_sibling_bay_imbalances,
+    _compute_car_capacities_and_shortfalls,
     analyze_trains,
     simulate_route,
 )
@@ -35,9 +36,12 @@ from app.api.routes_trains import router as trains_router
 from app.config import Settings, reset_settings_cache
 from app.infra.catalog import GameCatalog
 from app.infra.db import Database
+from app.parser.domain_extract import InventoryItemData, TrainVehicleData
 from app.parser.patcher import preview_patches
 from app.parser.save_model import SaveWorld
 from app.schemas import (
+    DockingRuleSetSchema,
+    InventoryEntry,
     PatchOpCloneTimetable,
     PatchOpSetSelfDriving,
     PatchOpSetTimetable,
@@ -45,6 +49,9 @@ from app.schemas import (
     PlatformBayDetail,
     SimulateRouteRequest,
     StationBayChip,
+    StationDetail,
+    TimetableStopDetail,
+    Vec3M,
 )
 
 
@@ -776,3 +783,220 @@ def test_routes_trains_clock_polylines_simulate_and_preview_guardrails(
     finally:
         monkeypatch.delenv("MAPPER_API_KEY", raising=False)
         reset_settings_cache()
+
+
+# ---------------------------------------------------------------------------
+# Multi-car THROUGHPUT_SHORTFALL aggregation & station demand deduplication
+# ---------------------------------------------------------------------------
+
+
+def test_multicar_throughput_no_false_shortfall_on_real_save(
+    latest_train_analysis: TrainAnalysisResult,
+) -> None:
+    # 0/Alum/Alum carries Aluminum Ingot in 2 cars (~673.7/min each = ~1,347.4/min combined)
+    # against 690/min demand (345/min per car share) -> must emit ZERO THROUGHPUT_SHORTFALL
+    alum = next(t for t in latest_train_analysis.trains if t.name == "0/Alum/Alum")
+    alum_cars = [c for c in alum.car_capacities if c.item_class == "Desc_AluminumIngot_C"]
+    assert len(alum_cars) == 2
+    combined_tp = sum(c.max_throughput_per_min for c in alum_cars)
+    assert combined_tp > 1300.0
+    for c in alum_cars:
+        assert c.max_throughput_per_min == pytest.approx(673.68, abs=5.0)
+        assert c.estimated_demand_per_min == pytest.approx(345.0, abs=1.0)
+        assert combined_tp > (c.estimated_demand_per_min or 0.0) * 2.0
+    alum_shortfalls = [d for d in alum.diagnostics if d.code == "THROUGHPUT_SHORTFALL"]
+    assert alum_shortfalls == []
+
+    # Cat/Cat 1 (2 Caterium Ingot cars, ~588/min combined vs 501/min demand) -> ZERO shortfall
+    cat1 = next(t for t in latest_train_analysis.trains if t.name == "Cat/Cat 1")
+    cat_shortfalls = [d for d in cat1.diagnostics if d.code == "THROUGHPUT_SHORTFALL"]
+    assert cat_shortfalls == []
+
+    # Genuine multi-car shortfall (e.g. Iron/Iron/Iron: 3 Iron Ingot cars) emits ONE diagnostic
+    iron1 = next(t for t in latest_train_analysis.trains if t.name == "Iron/Iron/Iron")
+    iron_shortfalls = [d for d in iron1.diagnostics if d.code == "THROUGHPUT_SHORTFALL"]
+    assert len(iron_shortfalls) == 1
+    assert "3 cars" in iron_shortfalls[0].message
+    assert "combined max rail throughput" in iron_shortfalls[0].message
+
+
+def test_multicar_throughput_synthetic_shortfall_and_station_dedup(
+    catalog: GameCatalog,
+) -> None:
+    def make_veh(slot: int, is_loco: bool, item_cls: str | None = None) -> TrainVehicleData:
+        inv: list[InventoryItemData] = []
+        if item_cls is not None:
+            inv.append(
+                InventoryItemData(
+                    slot_index=0,
+                    item_class_path=f"/Game/FactoryGame/Resource/Parts/{item_cls}.{item_cls}",
+                    item_short_class=item_cls,
+                    raw_num_items=100,
+                    is_fluid=False,
+                    quantity=100.0,
+                    unit="items",
+                )
+            )
+        return TrainVehicleData(
+            actor_id=f"veh_{slot}",
+            class_path="BP_Locomotive_C" if is_loco else "BP_FreightWagon_C",
+            vehicle_kind="locomotive" if is_loco else "freight_wagon",
+            pos_cm=(0.0, 0.0, 0.0),
+            quat=(0.0, 0.0, 0.0, 1.0),
+            is_orientation_reversed=False,
+            is_simulated=True,
+            track_position=None,
+            coupler_0=None,
+            coupler_1=None,
+            inventory=inv,
+        )
+
+    vehicles = [
+        make_veh(0, is_loco=True),
+        make_veh(1, is_loco=False, item_cls="Desc_AluminumIngot_C"),
+        make_veh(2, is_loco=False, item_cls="Desc_AluminumIngot_C"),
+    ]
+    load_stop = TimetableStopDetail(
+        stop_index=0,
+        station_id="ST_LOAD",
+        station_name="Alum Export",
+        station_identifier_path="ST_LOAD",
+        docking_rule_set=DockingRuleSetSchema(
+            load_filter_descriptors=["Desc_AluminumIngot_C"],
+            unload_filter_descriptors=["/Game/FactoryGame/Resource/FilteringRules/Desc_None.Desc_None_C"],
+        ),
+    )
+    unload_stop_1 = TimetableStopDetail(
+        stop_index=1,
+        station_id="ST_UNLOAD",
+        station_name="Alum Import",
+        station_identifier_path="ST_UNLOAD",
+        docking_rule_set=DockingRuleSetSchema(
+            load_filter_descriptors=["/Game/FactoryGame/Resource/FilteringRules/Desc_None.Desc_None_C"],
+            unload_filter_descriptors=["Desc_AluminumIngot_C"],
+        ),
+    )
+    # Visiting the same unload station twice in timetable must NOT double-count demand
+    unload_stop_dup = TimetableStopDetail(
+        stop_index=2,
+        station_id="ST_UNLOAD",
+        station_name="Alum Import",
+        station_identifier_path="ST_UNLOAD",
+        docking_rule_set=DockingRuleSetSchema(
+            load_filter_descriptors=["/Game/FactoryGame/Resource/FilteringRules/Desc_None.Desc_None_C"],
+            unload_filter_descriptors=["Desc_AluminumIngot_C"],
+        ),
+    )
+    stations = {
+        "ST_LOAD": StationDetail(
+            station_id="ST_LOAD",
+            actor_id="ST_LOAD",
+            identifier_path="ST_LOAD",
+            name="Alum Export",
+            pos_m=Vec3M(x=0.0, y=0.0, z=0.0),
+            heading_deg=0.0,
+            platforms=[
+                PlatformBayDetail(
+                    bay_index=1,
+                    actor_id="P_L1",
+                    class_name="Build_TrainDockingStation_C",
+                    platform_kind="freight",
+                    is_load_mode=True,
+                ),
+                PlatformBayDetail(
+                    bay_index=2,
+                    actor_id="P_L2",
+                    class_name="Build_TrainDockingStation_C",
+                    platform_kind="freight",
+                    is_load_mode=True,
+                ),
+            ],
+        ),
+        "ST_UNLOAD": StationDetail(
+            station_id="ST_UNLOAD",
+            actor_id="ST_UNLOAD",
+            identifier_path="ST_UNLOAD",
+            name="Alum Import",
+            pos_m=Vec3M(x=100.0, y=0.0, z=0.0),
+            heading_deg=0.0,
+            platforms=[
+                PlatformBayDetail(
+                    bay_index=1,
+                    actor_id="P_U1",
+                    class_name="Build_TrainDockingStation_C",
+                    platform_kind="freight",
+                    is_load_mode=False,
+                    inventory=[
+                        InventoryEntry(
+                            item_class="Desc_AluminumIngot_C",
+                            display_name="Aluminum Ingot",
+                            quantity=500.0,
+                            unit="items",
+                            is_fluid=False,
+                        )
+                    ],
+                ),
+                PlatformBayDetail(
+                    bay_index=2,
+                    actor_id="P_U2",
+                    class_name="Build_TrainDockingStation_C",
+                    platform_kind="freight",
+                    is_load_mode=False,
+                ),
+            ],
+        ),
+    }
+
+    # Case 1: Combined 2-car capacity (1347.4/min) exceeds 1000/min demand even when
+    # station_id + station_name both exist, unload stop repeats, and load stop has demand.
+    demand_ok = {
+        "ST_LOAD": {"Desc_AluminumIngot_C": 999.0},
+        "ST_UNLOAD": {"Desc_AluminumIngot_C": 1000.0},
+        "Alum Import": {"Desc_AluminumIngot_C": 1000.0},
+    }
+    caps_ok, diags_ok = _compute_car_capacities_and_shortfalls(
+        vehicles=vehicles,
+        is_push_pull=False,
+        catalog=catalog,
+        est_loop_min=4.75,
+        stop_details=[load_stop, unload_stop_1, unload_stop_dup],
+        station_detail_by_id=stations,
+        factory_demand_by_station=demand_ok,
+    )
+    assert len(caps_ok) == 2
+    assert all(c.estimated_demand_per_min == pytest.approx(500.0, abs=0.01) for c in caps_ok)
+    assert diags_ok == []
+
+    # Case 2: Genuine 2-car shortfall (1500/min demand > 1347.4/min combined) -> ONE diagnostic
+    demand_short = {
+        "ST_UNLOAD": {"Desc_AluminumIngot_C": 1500.0},
+        "Alum Import": {"Desc_AluminumIngot_C": 1500.0},
+    }
+    caps_short, diags_short = _compute_car_capacities_and_shortfalls(
+        vehicles=vehicles,
+        is_push_pull=False,
+        catalog=catalog,
+        est_loop_min=4.75,
+        stop_details=[load_stop, unload_stop_1, unload_stop_dup],
+        station_detail_by_id=stations,
+        factory_demand_by_station=demand_short,
+    )
+    assert len(caps_short) == 2
+    assert all(c.estimated_demand_per_min == pytest.approx(750.0, abs=0.01) for c in caps_short)
+    assert len(diags_short) == 1
+    assert diags_short[0].code == "THROUGHPUT_SHORTFALL"
+    assert "2 cars (Aluminum Ingot) combined max rail throughput 1347.4/min" in diags_short[0].message
+    assert "1500.0/min" in diags_short[0].message
+
+    # Case 3: Safe fallback when no bay metadata exists (station_detail_by_id={})
+    caps_fallback, diags_fallback = _compute_car_capacities_and_shortfalls(
+        vehicles=vehicles,
+        is_push_pull=False,
+        catalog=catalog,
+        est_loop_min=4.75,
+        stop_details=[load_stop, unload_stop_1],
+        station_detail_by_id={},
+        factory_demand_by_station=demand_short,
+    )
+    assert len(diags_fallback) == 1
+    assert all(c.estimated_demand_per_min == pytest.approx(750.0, abs=0.01) for c in caps_fallback)

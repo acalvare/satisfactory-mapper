@@ -1196,6 +1196,232 @@ def _infer_wagon_planned_item(
     return None, "empty"
 
 
+@dataclass(slots=True)
+class _RawCarCap:
+    slot_index: int
+    item_class: str | None
+    item_name: str | None
+    cargo_type: Literal["empty", "solid", "fluid"]
+    stack_size: int | None
+    car_capacity_units: float
+    unit: Literal["items", "m3"]
+    max_throughput_per_min: float
+
+
+def _estimate_train_item_demand(
+    item_cls: str,
+    cargo_role: Literal["empty", "solid", "fluid"],
+    item_slots: set[int],
+    n_vehicles: int,
+    is_push_pull: bool,
+    stop_details: list[TimetableStopDetail],
+    station_detail_by_id: dict[str, StationDetail],
+    factory_demand_by_station: dict[str, dict[str, float]],
+) -> float | None:
+    """Estimate deduplicated factory demand (units/min) unloaded by this train for `item_cls`.
+
+    - Deduplicates by canonical `station_id` and resolves at most one demand entry per station
+      (checking `station_id`, short station id, then `station_name`) so visiting a station twice
+      or matching both `station_id` and `station_name` never double-counts demand.
+    - Scopes demand to stops where the train actually unloads `item_cls` (unload filter permits
+      `item_cls` and, when bay metadata exists, an aligned or item-matching UNLOAD bay exists).
+      Falls back to unload-allowed stops when no bay metadata exists for a stop.
+    """
+    if not item_cls or not factory_demand_by_station:
+        return None
+
+    expected_plat_kind = "fluid" if cargo_role == "fluid" else "freight"
+    aligned_slots = set(item_slots)
+    if is_push_pull and n_vehicles > 0:
+        aligned_slots |= {n_vehicles - 1 - s for s in item_slots}
+
+    seen_stations: set[str] = set()
+    demand_sum = 0.0
+
+    for s_stop in stop_details:
+        canonical_sid = s_stop.station_id or s_stop.station_name
+        if not canonical_sid or canonical_sid in seen_stations:
+            continue
+
+        # Resolve at most one demand entry for this station (prevent id + name double-counting)
+        st_demand = 0.0
+        for key in (s_stop.station_id, short_class_name(s_stop.station_id), s_stop.station_name):
+            if not key:
+                continue
+            bucket = factory_demand_by_station.get(key)
+            if bucket:
+                val = float(bucket.get(item_cls, 0.0) or 0.0)
+                if val > 0.0:
+                    st_demand = val
+                    break
+        if st_demand <= 0.0:
+            continue
+
+        if not _filter_allows_item(s_stop.docking_rule_set.unload_filter_descriptors, item_cls):
+            continue
+
+        station = station_detail_by_id.get(s_stop.station_id)
+        if station is not None and station.platforms:
+            has_matching_unload_bay = any(
+                p.platform_kind == expected_plat_kind
+                and p.is_load_mode is False
+                and (
+                    (
+                        p.bay_index in aligned_slots
+                        and (
+                            not p.inventory
+                            or any(inv.item_class == item_cls for inv in p.inventory)
+                        )
+                    )
+                    or any(inv.item_class == item_cls for inv in p.inventory)
+                )
+                for p in station.platforms
+            )
+            if not has_matching_unload_bay:
+                continue
+
+        seen_stations.add(canonical_sid)
+        demand_sum += st_demand
+
+    return round(demand_sum, 2) if demand_sum > 0.0 else None
+
+
+def _compute_car_capacities_and_shortfalls(
+    vehicles: list[TrainVehicleData],
+    is_push_pull: bool,
+    catalog: GameCatalog,
+    est_loop_min: float,
+    stop_details: list[TimetableStopDetail],
+    station_detail_by_id: dict[str, StationDetail],
+    factory_demand_by_station: dict[str, dict[str, float]],
+) -> tuple[list[CarCapacityDetail], list[TrainDiagnostic]]:
+    """Compute per-car capacity details and multi-car aggregated THROUGHPUT_SHORTFALL diagnostics."""
+    raw_cars: list[_RawCarCap] = []
+    cars_per_item: dict[str, int] = {}
+    total_tp_per_item: dict[str, float] = {}
+    slots_per_item: dict[str, list[int]] = {}
+    item_meta: dict[str, tuple[str | None, Literal["empty", "solid", "fluid"]]] = {}
+
+    for slot_idx, raw_veh in enumerate(vehicles):
+        if raw_veh.vehicle_kind != "freight_wagon":
+            continue
+        item_cls, cargo_role = _infer_wagon_planned_item(
+            slot_idx, raw_veh, stop_details, station_detail_by_id
+        )
+        if item_cls is not None:
+            is_fl = _safe_is_fluid(catalog, item_cls, fallback=(cargo_role == "fluid"))
+            cargo_role = "fluid" if is_fl else "solid"
+            stack_sz: int | None = 50000 if is_fl else _safe_stack_size(catalog, item_cls)
+            cap_units = (
+                FLUID_CAR_CAPACITY_M3 if is_fl else float(FREIGHT_WAGON_SLOTS * (stack_sz or 100))
+            )
+            unit: Literal["items", "m3"] = "m3" if is_fl else "items"
+            item_name: str | None = _safe_item_display_name(catalog, item_cls)
+        else:
+            stack_sz = None
+            cap_units = 0.0
+            unit = "items"
+            item_name = None
+
+        max_tp = (
+            round(cap_units / est_loop_min, 2)
+            if (est_loop_min > 0.0 and cap_units > 0.0)
+            else 0.0
+        )
+
+        raw_cars.append(
+            _RawCarCap(
+                slot_index=slot_idx,
+                item_class=item_cls,
+                item_name=item_name,
+                cargo_type=cargo_role,
+                stack_size=stack_sz,
+                car_capacity_units=round(cap_units, 2),
+                unit=unit,
+                max_throughput_per_min=max_tp,
+            )
+        )
+
+        if item_cls is not None:
+            cars_per_item[item_cls] = cars_per_item.get(item_cls, 0) + 1
+            total_tp_per_item[item_cls] = total_tp_per_item.get(item_cls, 0.0) + max_tp
+            slots_per_item.setdefault(item_cls, []).append(slot_idx)
+            item_meta.setdefault(item_cls, (item_name, cargo_role))
+
+    # Deduplicated unload-scoped demand per item class
+    demand_per_item: dict[str, float | None] = {}
+    n_vehicles = len(vehicles)
+    for item_cls, slots in slots_per_item.items():
+        _, cargo_role = item_meta[item_cls]
+        demand_per_item[item_cls] = _estimate_train_item_demand(
+            item_cls=item_cls,
+            cargo_role=cargo_role,
+            item_slots=set(slots),
+            n_vehicles=n_vehicles,
+            is_push_pull=is_push_pull,
+            stop_details=stop_details,
+            station_detail_by_id=station_detail_by_id,
+            factory_demand_by_station=factory_demand_by_station,
+        )
+
+    # Emit ONE THROUGHPUT_SHORTFALL diagnostic per item_cls when demand exceeds combined capacity
+    shortfall_diags: list[TrainDiagnostic] = []
+    for item_cls, car_count in cars_per_item.items():
+        est_demand = demand_per_item.get(item_cls)
+        total_tp = total_tp_per_item.get(item_cls, 0.0)
+        if est_demand is None or total_tp <= 0.0:
+            continue
+        if est_demand > total_tp * 1.02:
+            item_name, _ = item_meta[item_cls]
+            first_slot = slots_per_item[item_cls][0]
+            label = item_name or item_cls
+            if car_count > 1:
+                msg = (
+                    f"{car_count} cars ({label}) combined max rail throughput "
+                    f"{total_tp:.1f}/min is below estimated demand {est_demand:.1f}/min."
+                )
+            else:
+                msg = (
+                    f"Car slot {first_slot} ({label}) max rail throughput "
+                    f"{total_tp:.1f}/min is below estimated demand {est_demand:.1f}/min."
+                )
+            shortfall_diags.append(
+                TrainDiagnostic(
+                    code="THROUGHPUT_SHORTFALL",
+                    severity="warning",
+                    message=msg,
+                    inferred=True,
+                    slot_index=first_slot,
+                )
+            )
+
+    # Build CarCapacityDetail entries with per-car demand share
+    car_capacities: list[CarCapacityDetail] = []
+    for rc in raw_cars:
+        per_car_demand: float | None = None
+        if rc.item_class is not None:
+            est_demand = demand_per_item.get(rc.item_class)
+            car_count = cars_per_item.get(rc.item_class, 0)
+            if est_demand is not None and car_count >= 1:
+                per_car_demand = round(est_demand / car_count, 2)
+
+        car_capacities.append(
+            CarCapacityDetail(
+                slot_index=rc.slot_index,
+                item_class=rc.item_class,
+                item_name=rc.item_name,
+                cargo_type=rc.cargo_type,
+                stack_size=rc.stack_size,
+                car_capacity_units=rc.car_capacity_units,
+                unit=rc.unit,
+                max_throughput_per_min=rc.max_throughput_per_min,
+                estimated_demand_per_min=per_car_demand,
+            )
+        )
+
+    return car_capacities, shortfall_diags
+
+
 def _build_stop_sim_profiles(
     stops: list[TimetableStopDetail],
     vehicles: list[TrainVehicleSlot],
@@ -1996,69 +2222,17 @@ def analyze_trains(
                 )
             )
 
-        # Per-car capacities & throughput vs demand
-        car_capacities: list[CarCapacityDetail] = []
-        for slot_idx, raw_veh in enumerate(tr.vehicles):
-            if raw_veh.vehicle_kind != "freight_wagon":
-                continue
-            item_cls, cargo_role = _infer_wagon_planned_item(
-                slot_idx, raw_veh, stop_details, station_detail_by_id
-            )
-            if item_cls is not None:
-                is_fl = _safe_is_fluid(catalog, item_cls, fallback=(cargo_role == "fluid"))
-                cargo_role = "fluid" if is_fl else "solid"
-                stack_sz = 50000 if is_fl else _safe_stack_size(catalog, item_cls)
-                cap_units = (
-                    FLUID_CAR_CAPACITY_M3 if is_fl else float(FREIGHT_WAGON_SLOTS * stack_sz)
-                )
-                unit: Literal["items", "m3"] = "m3" if is_fl else "items"
-                item_name = _safe_item_display_name(catalog, item_cls)
-            else:
-                stack_sz = None
-                cap_units = 0.0
-                unit = "items"
-                item_name = None
-
-            max_tp = round(cap_units / est_loop_min, 2) if (est_loop_min > 0 and cap_units > 0) else 0.0
-
-            # Estimate demand from connected factories (if available)
-            est_demand: float | None = None
-            if item_cls is not None and factory_demand_by_station:
-                demand_sum = 0.0
-                for s_stop in stop_details:
-                    for key in (s_stop.station_id, s_stop.station_name):
-                        if key in factory_demand_by_station:
-                            demand_sum += factory_demand_by_station[key].get(item_cls, 0.0)
-                if demand_sum > 0.0:
-                    est_demand = round(demand_sum, 2)
-
-            if est_demand is not None and max_tp > 0.0 and est_demand > max_tp * 1.02:
-                tr_diags.append(
-                    TrainDiagnostic(
-                        code="THROUGHPUT_SHORTFALL",
-                        severity="warning",
-                        message=(
-                            f"Car slot {slot_idx} ({item_name or item_cls}) max rail throughput "
-                            f"{max_tp:.1f}/min is below estimated demand {est_demand:.1f}/min."
-                        ),
-                        inferred=True,
-                        slot_index=slot_idx,
-                    )
-                )
-
-            car_capacities.append(
-                CarCapacityDetail(
-                    slot_index=slot_idx,
-                    item_class=item_cls,
-                    item_name=item_name,
-                    cargo_type=cargo_role,
-                    stack_size=stack_sz,
-                    car_capacity_units=round(cap_units, 2),
-                    unit=unit,
-                    max_throughput_per_min=max_tp,
-                    estimated_demand_per_min=est_demand,
-                )
-            )
+        # Per-car capacities & multi-car throughput vs demand
+        car_capacities, shortfall_diags = _compute_car_capacities_and_shortfalls(
+            vehicles=tr.vehicles,
+            is_push_pull=tr.is_push_pull,
+            catalog=catalog,
+            est_loop_min=est_loop_min,
+            stop_details=stop_details,
+            station_detail_by_id=station_detail_by_id,
+            factory_demand_by_station=factory_demand_by_station,
+        )
+        tr_diags.extend(shortfall_diags)
 
         # Diagnostics: SELF_DRIVING_DISABLED, DERAILED, DOCKED_AT_SAVE, STALLED (inferred)
         if not tr.is_self_driving_enabled and n_stops >= 2:
